@@ -18,6 +18,25 @@ const PF_MOE_BN_LARGE: u32 = 64;
 const PF_MOE_16_THRESH: usize = 64;
 const PF_MOE_64_THRESH: usize = 768;
 
+/// Grouped-MoE tile width (tokens per expert tile) for an `n`-token prefill chunk.
+/// `QWEN4_MOE_BN=16|32|64` overrides it for tuning (16 only where the BN=16 pipelines exist: macOS).
+fn moe_bn_for(n: usize) -> u32 {
+    let forced = std::env::var("QWEN4_MOE_BN").ok().and_then(|s| s.parse::<u32>().ok());
+    match forced {
+        Some(bn @ (PF_MOE_BN_SMALL | PF_MOE_BN_LARGE)) => return bn,
+        Some(PF_MOE_BN_TINY) if cfg!(target_os = "macos") => return PF_MOE_BN_TINY,
+        _ => {}
+    }
+    // Metal: BN=64 is slower than BN=32 at every chunk size measured (M3 Max, 769..4096 tokens).
+    if n > PF_MOE_64_THRESH && !cfg!(target_os = "macos") {
+        PF_MOE_BN_LARGE
+    } else if cfg!(target_os = "macos") && n <= PF_MOE_16_THRESH {
+        PF_MOE_BN_TINY
+    } else {
+        PF_MOE_BN_SMALL
+    }
+}
+
 fn push_pipe(pipes: &mut Vec<Pipe>, p: Pipe) -> usize {
     pipes.push(p);
     pipes.len() - 1
@@ -167,7 +186,10 @@ impl Qwen4Prefill {
         let nv = cfg.dt_rank as usize;
         let nk = cfg.n_group as usize;
         let d_state = cfg.d_state as usize;
-        let n_cap = (ctx as usize).min(PF_CHUNK).max(64);
+        // QWEN4_PF_NCAP raises the chunk buffer size above PF_CHUNK (tuning; scratch grows linearly).
+        let pf_chunk = std::env::var("QWEN4_PF_NCAP").ok().and_then(|s| s.parse::<usize>().ok())
+            .filter(|&v| (64..=4096).contains(&v)).unwrap_or(PF_CHUNK);
+        let n_cap = (ctx as usize).min(pf_chunk).max(64);
 
         let mut bufs: Vec<Buf> = Vec::new();
         let mut pipes: Vec<Pipe> = Vec::new();
@@ -828,15 +850,8 @@ impl Qwen4Prefill {
             let mut pushes: Vec<Vec<u8>> = Vec::with_capacity(self.trunk_steps.len() + 96);
             let mut meta: Vec<(usize, u32, u32, u32, bool)> = Vec::with_capacity(self.trunk_steps.len() + 96);
             let n32 = n as u32;
-            let use_bn16 = cfg!(target_os = "macos") && n <= PF_MOE_16_THRESH;
-            let use_bn64 = n > PF_MOE_64_THRESH;
-            let moe_bn = if use_bn64 {
-                PF_MOE_BN_LARGE
-            } else if use_bn16 {
-                PF_MOE_BN_TINY
-            } else {
-                PF_MOE_BN_SMALL
-            };
+            let moe_bn = moe_bn_for(n);
+            let (use_bn16, use_bn64) = (moe_bn == PF_MOE_BN_TINY, moe_bn == PF_MOE_BN_LARGE);
             let moe_bm = 128u32;
             let hc_sk = if n <= 512 { PF_SPLIT_K } else { 1u32 };
             let max_pool = self.ctx / 4;
@@ -1002,15 +1017,8 @@ impl Qwen4Prefill {
         let _ = self.run_chunk(gpu, pos0, n, false)?;
         let base = self.run_chunk(gpu, pos0, n, false)?;
         let n32 = n as u32;
-        let use_bn16 = cfg!(target_os = "macos") && n <= PF_MOE_16_THRESH;
-        let use_bn64 = n > PF_MOE_64_THRESH;
-        let moe_bn = if use_bn64 {
-            PF_MOE_BN_LARGE
-        } else if use_bn16 {
-            PF_MOE_BN_TINY
-        } else {
-            PF_MOE_BN_SMALL
-        };
+        let moe_bn = moe_bn_for(n);
+        let (use_bn16, use_bn64) = (moe_bn == PF_MOE_BN_TINY, moe_bn == PF_MOE_BN_LARGE);
         let moe_bm = 128u32;
         let hc_sk = if n <= 512 { PF_SPLIT_K } else { 1u32 };
         let use_sparse = self.allow_sparse && (pos0 + n) > (self.top_blk as usize * 4 + 2);
@@ -1163,3 +1171,26 @@ impl Qwen4Prefill {
 }
 
 fn pipes_ref(p: &mut Vec<Pipe>) -> &mut Vec<Pipe> { p }
+
+#[cfg(test)]
+mod moe_bn_tests {
+    use super::*;
+
+    #[test]
+    fn default_moe_tile_width_follows_chunk_size() {
+        if std::env::var("QWEN4_MOE_BN").is_ok() {
+            return; // an explicit override is in force
+        }
+        assert_eq!(moe_bn_for(768), PF_MOE_BN_SMALL);
+        if cfg!(target_os = "macos") {
+            // M3 Max, pp4096 / pp8192: BN=32 reads 904 / 919 tok/s against BN=64's 826 / 780, with
+            // bit-identical logits (the tile width only groups tokens). Metal never takes BN=64.
+            assert_eq!(moe_bn_for(64), PF_MOE_BN_TINY);
+            assert_eq!(moe_bn_for(769), PF_MOE_BN_SMALL);
+            assert_eq!(moe_bn_for(4096), PF_MOE_BN_SMALL);
+        } else {
+            assert_eq!(moe_bn_for(769), PF_MOE_BN_LARGE);
+            assert_eq!(moe_bn_for(2048), PF_MOE_BN_LARGE);
+        }
+    }
+}
