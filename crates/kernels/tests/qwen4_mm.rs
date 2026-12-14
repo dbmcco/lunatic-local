@@ -71,6 +71,40 @@ fn make_synth_tensor(canon: Canonical, rows: usize, k: usize) -> (Vec<u8>, Vec<u
     (codes, params, f32_w)
 }
 
+// A partial second tile leaves some SIMD groups with no valid output rows.
+// All tokens have identical inputs, so every output must match, including the tail.
+#[cfg(target_os = "macos")]
+#[test]
+fn hc_up_mix_partial_tile() {
+    let gpu = Gpu::new().unwrap();
+    let (hc, m, n, k) = (4usize, 2048usize, 65usize, 256usize);
+    let (codes, params, _) = make_synth_tensor(Canonical::Q8, hc * m, k);
+    let row: Vec<_> = (0..k)
+        .map(|i| half::f16::from_f32((i as f32 * 0.023).sin() * 0.3).to_bits())
+        .collect();
+    let upload = |bytes: &[u8]| {
+        let buf = gpu.alloc(bytes.len() as u64).unwrap();
+        gpu.write_buf(&buf, bytes).unwrap();
+        buf
+    };
+    let w = upload(&codes);
+    let scales = upload(&params);
+    let x = upload(bytemuck::cast_slice(&row.repeat(n)));
+    let xn = upload(bytemuck::cast_slice(&vec![half::f16::ONE.to_bits(); n * hc * m]));
+    let y = gpu.alloc((n * m * 4) as u64).unwrap();
+    let y16 = gpu.alloc((n * m * 2) as u64).unwrap();
+    let pipe = pipe_q4_mm(&gpu, Q4_MM_Q8, true, 2, 64, 64, &w, &scales, &x, &y, &xn, &y16).unwrap();
+    let pc = PcQ4Mm { m: m as u32, n: n as u32, k: k as u32, split_k: 1, hc: hc as u32 };
+    let mut result = vec![0f32; n * m];
+    for _ in 0..8 {
+        gpu.run_items(&[Item::Dispatch3(&pipe, bytemuck::bytes_of(&pc), m as u32 / 64, 2, 1, false)], 1).unwrap();
+        gpu.read_buf(&y, bytemuck::cast_slice_mut(&mut result)).unwrap();
+        for (i, &v) in result.iter().enumerate() {
+            assert!((v - result[i % m]).abs() < 1e-5, "token {}, col {}: {v} vs {}", i / m, i % m, result[i % m]);
+        }
+    }
+}
+
 #[test]
 fn qwen4_coopmat_dense_gemm_parity_and_speed() {
     let gpu = match Gpu::new() {

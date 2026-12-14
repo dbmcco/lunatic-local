@@ -964,6 +964,9 @@ kernel void main0(
                 simdgroup_barrier(mem_flags::mem_threadgroup);
             }
         }
+        // The next stream reloads sh_a across the entire threadgroup.
+        // Wait for every SIMD group to finish reading its staging slice.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     uint sub_col = lane >> 2u;
