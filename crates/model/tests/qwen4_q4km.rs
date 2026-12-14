@@ -476,7 +476,7 @@ fn interleaved_metal_slots_restore_logits() -> Result<()> {
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "run separately with LUNATIC_SLOTS=8"]
-fn metal_slots_branch_retry_and_shared_prefix_hit_boundary_checkpoints() -> Result<()> {
+fn metal_slots_branch_retry_and_shared_prefix_resume_without_changing_outputs() -> Result<()> {
     let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(std::env::var("LUNATIC_SLOTS")?, "8");
     let gpu = Gpu::new()?;
@@ -487,13 +487,22 @@ fn metal_slots_branch_retry_and_shared_prefix_hit_boundary_checkpoints() -> Resu
     sidecar::build(&g, &path, 16384)?;
     let sc = Sidecar::open(&path)?;
     let cfg = Qwen4Config::from_gguf(&g)?;
-    // Token 100 stands in for the chat template's message-start token.
+    // 64-token prefill chunks give the toy several chunk ends; token 100 marks message starts.
     const B: u32 = 100;
-    let mut eng = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 512, 1, None, false)?;
-    eng.set_boundary_tokens(&[B]);
-    // Uncached reference: same weights, nothing retained.
-    let mut fresh = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 512, 1, None, false)?;
-    let reference = |fresh: &mut Qwen4Gpu, ids: &[u32]| -> Result<Vec<f32>> {
+    let engine = |ckpts: Option<&str>| -> Result<Qwen4Gpu> {
+        match ckpts {
+            Some(v) => std::env::set_var("QWEN4_BRANCH_CKPTS", v),
+            None => std::env::remove_var("QWEN4_BRANCH_CKPTS"),
+        }
+        let mut e = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 1024, 1, None, false)?;
+        std::env::remove_var("QWEN4_BRANCH_CKPTS");
+        e.set_prefill_chunk_cap(Some(64));
+        Ok(e)
+    };
+    let mut eng = engine(None)?;
+    let mut plain = engine(Some("0"))?; // the same retained histories, no branch checkpoints
+    let mut fresh = engine(Some("0"))?; // nothing retained between prompts
+    let cold = |fresh: &mut Qwen4Gpu, ids: &[u32]| -> Result<Vec<f32>> {
         fresh.reset_state(&gpu)?;
         let (l, hit) = fresh.eval_logits(&gpu, ids)?;
         assert_eq!(hit, 0);
@@ -501,34 +510,40 @@ fn metal_slots_branch_retry_and_shared_prefix_hit_boundary_checkpoints() -> Resu
     };
     let msg = |seed: u32, n: u32| -> Vec<u32> { (0..n).map(|i| (i * 11 + seed * 17) % 97).collect() };
     let gen = [B, 7, 9];
-    // System message (with its own boundary), then two exchanges.
-    let sys: Vec<u32> = [vec![B], msg(1, 47)].concat();
+    let sys: Vec<u32> = [vec![B], msg(1, 150)].concat(); // spans two chunk ends (64, 128)
     let turn1: Vec<u32> = [sys.clone(), vec![B], msg(2, 30), gen.to_vec()].concat();
     let tool2_start = turn1.len() + 20; // after the re-rendered reply
     let turn2: Vec<u32> = [turn1.clone(), msg(3, 20), vec![B], msg(4, 30), gen.to_vec()].concat();
     assert_eq!(turn2[tool2_start], B);
 
-    assert_eq!(eng.prime_prefix(&gpu, &turn1)?, 0);
-    assert_eq!(eng.prime_prefix(&gpu, &turn2)?, turn1.len());
+    // Ordinary turns: branch checkpoints must not change a single logit.
+    for ids in [&turn1, &turn2] {
+        let (a, _) = eng.eval_logits(&gpu, ids)?;
+        let (b, _) = plain.eval_logits(&gpu, ids)?;
+        assert!(a == b, "branch checkpoints changed ordinary outputs");
+        eng.save_prefix_ckpt(&gpu, false)?;
+        plain.save_prefix_ckpt(&gpu, false)?;
+    }
     // Another conversation takes the live cache.
     assert_eq!(eng.prime_prefix(&gpu, &[vec![B], msg(9, 90)].concat())?, 0);
 
-    // 1. Branch: same history up to the second tool message, then different content.
+    // 1. Branch from the second tool message resumes at the end of the earlier turn's prompt.
     let branch: Vec<u32> = [turn2[..tool2_start + 1].to_vec(), msg(5, 30), gen.to_vec()].concat();
     let (logits, hit) = eng.eval_logits(&gpu, &branch)?;
-    assert_eq!(hit, tool2_start & !3, "branch should restore at the boundary before the changed message");
-    assert!(cosine(&reference(&mut fresh, &branch)?, &logits) > 0.9999);
+    assert_eq!(hit, turn1.len(), "branch should resume at the earlier turn");
+    assert!(cosine(&cold(&mut fresh, &branch)?, &logits) > 0.9999);
 
-    // 2. Identical retry of a saved prompt restores just before its end.
+    // 2. An identical retry of the latest prompt resumes where its prefill started.
     let (logits, hit) = eng.eval_logits(&gpu, &turn2)?;
-    assert_eq!(hit, (turn2.len() - 8) & !3, "identical retry should not be cold");
-    assert!(cosine(&reference(&mut fresh, &turn2)?, &logits) > 0.9999);
+    assert_eq!(hit, turn1.len(), "identical retry should not be cold");
+    assert!(cosine(&cold(&mut fresh, &turn2)?, &logits) > 0.9999);
 
-    // 3. A new conversation with the same system message reuses it.
+    // 3. A new conversation with the same system message resumes at the chunk end inside it,
+    // and matches a cold prefill exactly: the cold run stops at the same place.
     let other: Vec<u32> = [sys.clone(), vec![B], msg(6, 30), gen.to_vec()].concat();
     let (logits, hit) = eng.eval_logits(&gpu, &other)?;
-    assert_eq!(hit, sys.len() & !3, "shared system message should be reused");
-    assert!(cosine(&reference(&mut fresh, &other)?, &logits) > 0.9999);
+    assert_eq!(hit, 128, "shared system message should resume at its last chunk end");
+    assert!(logits == cold(&mut fresh, &other)?, "resuming at a chunk end should match a cold prefill");
 
     // Explicit reset forgets every branch checkpoint.
     eng.reset_state(&gpu)?;

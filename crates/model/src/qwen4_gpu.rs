@@ -780,8 +780,6 @@ pub struct Qwen4Gpu {
     prefix_slots: Vec<PrefixSlot>,
     // Least recently used first; only allocated with more than one retained history.
     branch_ckpts: Vec<BranchCkpt>,
-    // Message-start tokens (the chat template's `<|im_start|>`): fork points worth a checkpoint.
-    boundary_toks: Vec<u32>,
     next_prefix_evict: usize,
     gpu_kv_tokens: Vec<u32>,
     gpu_mtp_kv_tokens: Vec<u32>,
@@ -2188,10 +2186,6 @@ impl Qwen4Gpu {
                 tail_base_slot: 0,
             });
         }
-        let boundary_toks: Vec<u32> = g.meta.get_str_array("tokenizer.ggml.tokens")
-            .and_then(|t| t.iter().position(|s| s == "<|im_start|>"))
-            .map(|i| vec![i as u32])
-            .unwrap_or_default();
         let n_prefix_slots = if slots > 1 { slots } else if ctx_aligned <= 65536 { 3 } else { 2 };
         let mut prefix_slots = Vec::with_capacity(n_prefix_slots);
         let df2_snap_bytes = dflash2.as_ref().map(|d| d.kv_snapshot_bytes());
@@ -2290,7 +2284,6 @@ impl Qwen4Gpu {
             kv_token_bytes: (2 * nkv * kv_head_u32 * 4) as u64,
             prefix_slots,
             branch_ckpts,
-            boundary_toks,
             next_prefix_evict: 0,
             gpu_kv_tokens: Vec::new(),
             gpu_mtp_kv_tokens: Vec::new(),
@@ -2331,33 +2324,6 @@ impl Qwen4Gpu {
             ck.tokens.clear();
         }
         Ok(())
-    }
-
-    /// Message-start tokens at which prefill keeps branch checkpoints (default: the GGUF's `<|im_start|>`).
-    pub fn set_boundary_tokens(&mut self, ids: &[u32]) {
-        self.boundary_toks = ids.to_vec();
-    }
-
-    /// Absolute positions inside `[start, start + n)` where prefill stops to keep a branch checkpoint:
-    /// each message start, moved back so the following segment has at least 8 tokens (shorter ones
-    /// fall back to single-token steps), rounded down to a pooled-index group, at least 8 apart.
-    fn branch_points(&self, start: usize, prompt: &[u32]) -> Vec<usize> {
-        let mut out: Vec<usize> = Vec::new();
-        if self.branch_ckpts.is_empty() || self.boundary_toks.is_empty() || !self.banked() {
-            return out;
-        }
-        let end = start + prompt.len();
-        for (i, t) in prompt.iter().enumerate() {
-            if !self.boundary_toks.contains(t) {
-                continue;
-            }
-            let q = (start + i).min(end.saturating_sub(8)) & !3;
-            let after = out.last().copied().unwrap_or(start);
-            if q >= 16 && q >= after + 8 && end >= q + 8 {
-                out.push(q);
-            }
-        }
-        out
     }
 
     /// Keep the live recurrent state at the current position as a branch checkpoint.
@@ -2964,7 +2930,12 @@ impl Qwen4Gpu {
         let mut total_gpu_secs = 0.0f64;
         let mut off = 0usize;
         let chunk_cap = self.prefill.as_ref().map(|pf| pf.chunk_cap()).unwrap_or(PF_CHUNK);
-        let mut branch_points = self.branch_points(pos, prompt);
+        // Branch checkpoints sit where this prefill starts (the previous turn's prompt end) and at
+        // its chunk ends: resuming there replays the same chunks a cold prefill would run.
+        let keep_ckpts = self.banked() && !self.branch_ckpts.is_empty();
+        if keep_ckpts && pos > 0 {
+            self.save_branch_ckpt(gpu)?;
+        }
 
         while off < prompt.len() {
             let rem = prompt.len() - off;
@@ -2994,9 +2965,7 @@ impl Qwen4Gpu {
                 continue;
             }
 
-            // Stop at the next branch point; drop one that would leave a segment under 8 tokens.
-            branch_points.retain(|&q| q >= pos + 8);
-            let chunk_n = branch_points.first().map_or(rem.min(chunk_cap), |&q| rem.min(chunk_cap).min(q - pos));
+            let chunk_n = rem.min(chunk_cap);
             let slice = &prompt[off..off + chunk_n];
             let is_middle_chunk = off + chunk_n < prompt.len();
 
@@ -3071,7 +3040,7 @@ impl Qwen4Gpu {
             self.record_kv_written(pos, slice, with_mtp && self.has_mtp);
             pos += chunk_n;
             off += chunk_n;
-            if branch_points.first() == Some(&pos) {
+            if keep_ckpts && off < prompt.len() {
                 self.save_branch_ckpt(gpu)?;
             }
         }
