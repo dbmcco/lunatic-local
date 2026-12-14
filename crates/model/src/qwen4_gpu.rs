@@ -653,6 +653,21 @@ struct PrefixSlot {
     tail_base_slot: u32,
 }
 
+/// Recurrent state at a message boundary inside a retained history. A later prompt that forks there
+/// (a branch, an identical retry, a new conversation with the same system message) resumes from it.
+/// It holds no attention rows: those come from any history bank whose tokens share the prefix.
+struct BranchCkpt {
+    tokens: Vec<u32>,
+    i_gdn: usize,
+    i_gconv: usize,
+    i_pconv: usize,
+    i_idx_tail: usize,
+    tail_base_slot: u32,
+}
+
+/// Default branch checkpoints per retained history (`QWEN4_BRANCH_CKPTS`, 0 disables).
+const BRANCH_CKPTS_PER_SLOT: usize = 16;
+
 /// Auto-discover an external sibling `mtp-*.gguf` (or `LUNATIC_QWEN4_MTP` / `../MTP/mtp-*.gguf`)
 /// holding `blk.{n_layer}.nextn.eh_proj.weight` (used by `ggml-org`, `unsloth`, and `OpenUncensored`).
 fn find_external_mtp_gguf(model_path: &Path, n_layer: usize) -> Option<std::path::PathBuf> {
@@ -763,6 +778,10 @@ pub struct Qwen4Gpu {
     i_idx_pool: usize,
     kv_token_bytes: u64,
     prefix_slots: Vec<PrefixSlot>,
+    // Least recently used first; only allocated with more than one retained history.
+    branch_ckpts: Vec<BranchCkpt>,
+    // Message-start tokens (the chat template's `<|im_start|>`): fork points worth a checkpoint.
+    boundary_toks: Vec<u32>,
     next_prefix_evict: usize,
     gpu_kv_tokens: Vec<u32>,
     gpu_mtp_kv_tokens: Vec<u32>,
@@ -2137,14 +2156,42 @@ impl Qwen4Gpu {
 
         // Size independent histories only after weights, live state and prefill scratch are resident.
         let idx_tail_bytes = (n_qsa_total * 4 * idx_hd * 2) as u64;
+        let branch_per_slot = if slots > 1 {
+            std::env::var("QWEN4_BRANCH_CKPTS").ok()
+                .map(|s| s.parse::<usize>()).transpose().context("invalid QWEN4_BRANCH_CKPTS")?
+                .unwrap_or(BRANCH_CKPTS_PER_SLOT)
+        } else {
+            0
+        };
+        let branch_ckpt_bytes = idx_tail_bytes + (gdn_state_bytes + gdn_conv_bytes + ple_conv_bytes) as u64;
         #[cfg(target_os = "macos")]
         if slots > 1 {
             let per_slot = keep[i_kv_cache].size + keep[i_idx_pool].size + idx_tail_bytes
-                + (gdn_state_bytes + gdn_conv_bytes + ple_conv_bytes + hc_dim * 4) as u64;
+                + (gdn_state_bytes + gdn_conv_bytes + ple_conv_bytes + hc_dim * 4) as u64
+                + branch_per_slot as u64 * branch_ckpt_bytes;
             let used = gpu.allocated.load(std::sync::atomic::Ordering::Relaxed);
             check_metal_slots(slots, used, gpu.device_local_heap_bytes(), per_slot)?;
-            eprintln!("Qwen4 Metal: {slots} serial prompt histories, {:.2} GiB each", per_slot as f64 / (1u64 << 30) as f64);
+            eprintln!(
+                "Qwen4 Metal: {slots} serial prompt histories, {:.2} GiB each incl. {branch_per_slot} branch checkpoints of {:.1} MiB",
+                per_slot as f64 / (1u64 << 30) as f64,
+                branch_ckpt_bytes as f64 / (1u64 << 20) as f64
+            );
         }
+        let mut branch_ckpts = Vec::with_capacity(slots * branch_per_slot);
+        for _ in 0..slots * branch_per_slot {
+            branch_ckpts.push(BranchCkpt {
+                tokens: Vec::new(),
+                i_gdn: alloc_bytes(&mut keep, gpu, gdn_state_bytes as u64)?,
+                i_gconv: alloc_bytes(&mut keep, gpu, gdn_conv_bytes as u64)?,
+                i_pconv: alloc_bytes(&mut keep, gpu, ple_conv_bytes as u64)?,
+                i_idx_tail: alloc_bytes(&mut keep, gpu, idx_tail_bytes)?,
+                tail_base_slot: 0,
+            });
+        }
+        let boundary_toks: Vec<u32> = g.meta.get_str_array("tokenizer.ggml.tokens")
+            .and_then(|t| t.iter().position(|s| s == "<|im_start|>"))
+            .map(|i| vec![i as u32])
+            .unwrap_or_default();
         let n_prefix_slots = if slots > 1 { slots } else if ctx_aligned <= 65536 { 3 } else { 2 };
         let mut prefix_slots = Vec::with_capacity(n_prefix_slots);
         let df2_snap_bytes = dflash2.as_ref().map(|d| d.kv_snapshot_bytes());
@@ -2242,6 +2289,8 @@ impl Qwen4Gpu {
             i_idx_pool,
             kv_token_bytes: (2 * nkv * kv_head_u32 * 4) as u64,
             prefix_slots,
+            branch_ckpts,
+            boundary_toks,
             next_prefix_evict: 0,
             gpu_kv_tokens: Vec::new(),
             gpu_mtp_kv_tokens: Vec::new(),
@@ -2278,7 +2327,103 @@ impl Qwen4Gpu {
             ps.has_mtp = false;
             ps.has_df2 = false;
         }
+        for ck in &mut self.branch_ckpts {
+            ck.tokens.clear();
+        }
         Ok(())
+    }
+
+    /// Message-start tokens at which prefill keeps branch checkpoints (default: the GGUF's `<|im_start|>`).
+    pub fn set_boundary_tokens(&mut self, ids: &[u32]) {
+        self.boundary_toks = ids.to_vec();
+    }
+
+    /// Absolute positions inside `[start, start + n)` where prefill stops to keep a branch checkpoint:
+    /// each message start, moved back so the following segment has at least 8 tokens (shorter ones
+    /// fall back to single-token steps), rounded down to a pooled-index group, at least 8 apart.
+    fn branch_points(&self, start: usize, prompt: &[u32]) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        if self.branch_ckpts.is_empty() || self.boundary_toks.is_empty() || !self.banked() {
+            return out;
+        }
+        let end = start + prompt.len();
+        for (i, t) in prompt.iter().enumerate() {
+            if !self.boundary_toks.contains(t) {
+                continue;
+            }
+            let q = (start + i).min(end.saturating_sub(8)) & !3;
+            let after = out.last().copied().unwrap_or(start);
+            if q >= 16 && q >= after + 8 && end >= q + 8 {
+                out.push(q);
+            }
+        }
+        out
+    }
+
+    /// Keep the live recurrent state at the current position as a branch checkpoint.
+    fn save_branch_ckpt(&mut self, gpu: &Gpu) -> Result<()> {
+        let q = self.tok_hist.len();
+        let ci = self.branch_ckpts.iter().position(|c| c.tokens == self.tok_hist)
+            .or_else(|| self.branch_ckpts.iter().position(|c| c.tokens.is_empty()))
+            .unwrap_or(0);
+        self.branch_ckpts[ci].tokens.clear();
+        let idx_hd_bytes = (self.cfg.idx_head_dim as u64) * 2;
+        let ring_layer_bytes = 4096 * idx_hd_bytes;
+        let tail_layer_bytes = 4 * idx_hd_bytes;
+        let tail_base = ((q & !3) & 4095) as u64;
+        let ck = &self.branch_ckpts[ci];
+        let mut items = vec![
+            Item::Copy(&self.keep[self.i_gdn_state], (self.live_slot * self.gdn_state_bytes) as u64,
+                       &self.keep[ck.i_gdn], 0, self.gdn_state_bytes as u64),
+            Item::Copy(&self.keep[self.i_gdn_conv], (self.live_slot * self.gdn_conv_bytes) as u64,
+                       &self.keep[ck.i_gconv], 0, self.gdn_conv_bytes as u64),
+            Item::Copy(&self.keep[self.i_ple_conv], (self.live_slot * self.ple_conv_bytes) as u64,
+                       &self.keep[ck.i_pconv], 0, self.ple_conv_bytes as u64),
+        ];
+        for l in 0..self.n_qsa_total as u64 {
+            items.push(Item::Copy(&self.keep[self.i_idx_raw], l * ring_layer_bytes + tail_base * idx_hd_bytes,
+                                  &self.keep[ck.i_idx_tail], l * tail_layer_bytes, tail_layer_bytes));
+        }
+        gpu.run_items(&items, 1)?;
+        let ck = &mut self.branch_ckpts[ci];
+        ck.tokens.extend_from_slice(&self.tok_hist);
+        ck.tail_base_slot = tail_base as u32;
+        self.branch_ckpts[ci..].rotate_left(1);
+        Ok(())
+    }
+
+    /// Resume at branch checkpoint `ci` (`q` tokens), taking attention rows from bank `bi`.
+    fn restore_branch_ckpt(&mut self, gpu: &Gpu, prompt: &[u32], ci: usize, bi: usize, q: usize) -> Result<usize> {
+        if let Some(ref mut ple) = self.ple_table {
+            ple.finish_prefetch();
+        }
+        let idx_hd_bytes = (self.cfg.idx_head_dim as u64) * 2;
+        let ring_layer_bytes = 4096 * idx_hd_bytes;
+        let tail_layer_bytes = 4 * idx_hd_bytes;
+        let ck = &self.branch_ckpts[ci];
+        let bank = self.prefix_slots[bi].bank.as_ref().expect("branch checkpoints need history banks");
+        let mut items = Vec::with_capacity(2 * self.n_qsa_total + 3 + self.n_qsa_total);
+        self.copy_attention(bank, q, false, &mut items);
+        items.push(Item::Copy(&self.keep[ck.i_gdn], 0, &self.keep[self.i_gdn_state], 0, self.gdn_state_bytes as u64));
+        items.push(Item::Copy(&self.keep[ck.i_gconv], 0, &self.keep[self.i_gdn_conv], 0, self.gdn_conv_bytes as u64));
+        items.push(Item::Copy(&self.keep[ck.i_pconv], 0, &self.keep[self.i_ple_conv], 0, self.ple_conv_bytes as u64));
+        for l in 0..self.n_qsa_total as u64 {
+            items.push(Item::Copy(&self.keep[ck.i_idx_tail], l * tail_layer_bytes, &self.keep[self.i_idx_raw],
+                                  l * ring_layer_bytes + (ck.tail_base_slot as u64) * idx_hd_bytes, tail_layer_bytes));
+        }
+        gpu.run_items(&items, 1)?;
+        self.live_slot = 0;
+        self.tok_hist.clear();
+        self.tok_hist.extend_from_slice(&prompt[..q]);
+        self.gpu_kv_tokens.clear();
+        self.gpu_kv_tokens.extend_from_slice(&prompt[..q]);
+        self.gpu_mtp_kv_tokens.clear();
+        self.mtp_kv_len = 0;
+        self.ple_io_secs = 0.0;
+        self.last_prefix_hit = q;
+        self.prefix_slots[bi..].rotate_left(1);
+        self.branch_ckpts[ci..].rotate_left(1);
+        Ok(q)
     }
 
     fn banked(&self) -> bool {
@@ -2478,6 +2623,27 @@ impl Qwen4Gpu {
             }
             if best.map(|(_, bl)| l > bl).unwrap_or(true) {
                 best = Some((si, l));
+            }
+        }
+
+        // A branch checkpoint wins when it covers more of the prompt than any history's saved end.
+        if self.banked() && !need_mtp && !need_df2 {
+            let mut best_ck: Option<(usize, usize, usize)> = None; // (checkpoint, bank, length)
+            for (ci, ck) in self.branch_ckpts.iter().enumerate() {
+                let q = ck.tokens.len();
+                let floor = best.map(|(_, l)| l).unwrap_or(0).max(best_ck.map(|(_, _, b)| b).unwrap_or(0));
+                if q <= floor || q >= prompt.len() || !prompt.starts_with(&ck.tokens) {
+                    continue;
+                }
+                let bank = self.prefix_slots.iter().position(|s| {
+                    s.bank.is_some() && s.tokens.len() >= q && s.tokens[..q] == ck.tokens[..]
+                });
+                if let Some(bi) = bank {
+                    best_ck = Some((ci, bi, q));
+                }
+            }
+            if let Some((ci, bi, q)) = best_ck {
+                return self.restore_branch_ckpt(gpu, prompt, ci, bi, q);
             }
         }
 
@@ -2798,6 +2964,7 @@ impl Qwen4Gpu {
         let mut total_gpu_secs = 0.0f64;
         let mut off = 0usize;
         let chunk_cap = self.prefill.as_ref().map(|pf| pf.chunk_cap()).unwrap_or(PF_CHUNK);
+        let mut branch_points = self.branch_points(pos, prompt);
 
         while off < prompt.len() {
             let rem = prompt.len() - off;
@@ -2827,7 +2994,9 @@ impl Qwen4Gpu {
                 continue;
             }
 
-            let chunk_n = rem.min(chunk_cap);
+            // Stop at the next branch point; drop one that would leave a segment under 8 tokens.
+            branch_points.retain(|&q| q >= pos + 8);
+            let chunk_n = branch_points.first().map_or(rem.min(chunk_cap), |&q| rem.min(chunk_cap).min(q - pos));
             let slice = &prompt[off..off + chunk_n];
             let is_middle_chunk = off + chunk_n < prompt.len();
 
@@ -2902,6 +3071,9 @@ impl Qwen4Gpu {
             self.record_kv_written(pos, slice, with_mtp && self.has_mtp);
             pos += chunk_n;
             off += chunk_n;
+            if branch_points.first() == Some(&pos) {
+                self.save_branch_ckpt(gpu)?;
+            }
         }
 
         // Compute logits + argmax ONLY for the final prompt token (already copied to i_res_hc[0]!)
