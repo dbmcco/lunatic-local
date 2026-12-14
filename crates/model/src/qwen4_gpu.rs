@@ -634,10 +634,17 @@ pub(crate) struct MtpW {
     pub w_hc_head_up: DenseW,
 }
 
+/// A history's attention rows, packed at the bank's own capacity (rows `[0, cap)` per layer). Empty until the
+/// first save; sized to the saved history plus headroom, so idle slots and short histories hold little memory.
 struct AttentionBank {
-    kv: Buf,
-    pool: Buf,
+    store: Option<(Buf, Buf)>, // (kv, index pool)
+    cap: usize,
 }
+
+/// History banks grow in steps of this many tokens, with `BANK_HEADROOM` spare so a conversation's next turns
+/// reuse the same buffers.
+const BANK_STEP: usize = 4096;
+const BANK_HEADROOM: usize = 8192;
 
 struct PrefixSlot {
     bank: Option<AttentionBank>,
@@ -2201,10 +2208,7 @@ impl Qwen4Gpu {
                 None
             };
             let bank = if slots > 1 {
-                Some(AttentionBank {
-                    kv: gpu.alloc(keep[i_kv_cache].size)?,
-                    pool: gpu.alloc(keep[i_idx_pool].size)?,
-                })
+                Some(AttentionBank { store: None, cap: 0 })
             } else {
                 None
             };
@@ -2392,21 +2396,63 @@ impl Qwen4Gpu {
         Ok(q)
     }
 
+    /// Bytes one history bank would need at the full context (0 without history banks).
+    pub fn full_bank_bytes(&self) -> u64 {
+        if !self.banked() {
+            return 0;
+        }
+        self.keep[self.i_kv_cache].size + self.keep[self.i_idx_pool].size
+    }
+
+    /// Bytes the history banks hold now.
+    pub fn history_bank_bytes(&self) -> u64 {
+        self.prefix_slots.iter().filter_map(|s| s.bank.as_ref()?.store.as_ref()).map(|(kv, pool)| kv.size + pool.size).sum()
+    }
+
+    /// Make slot `si`'s bank hold at least `len` tokens. Its old rows are dropped: every save rewrites `[0, len)`.
+    fn reserve_bank(&mut self, gpu: &Gpu, si: usize, len: usize) -> Result<()> {
+        let ctx = self.ctx as usize;
+        let (kv_token, idx_group) = (self.kv_token_bytes, self.cfg.idx_head_dim as u64 * 2);
+        let layers = self.n_qsa_total as u64;
+        let Some(bank) = self.prefix_slots[si].bank.as_mut() else { return Ok(()) };
+        if bank.store.is_some() && bank.cap >= len {
+            return Ok(());
+        }
+        let cap = (len + BANK_HEADROOM).div_ceil(BANK_STEP) * BANK_STEP;
+        let cap = cap.min(ctx).max(len);
+        bank.store = None; // free the old buffers before allocating the new ones
+        bank.cap = 0;
+        let kv = gpu.alloc(layers * cap as u64 * kv_token)?;
+        let pool = gpu.alloc(layers * cap.div_ceil(4) as u64 * idx_group)?;
+        bank.store = Some((kv, pool));
+        bank.cap = cap;
+        Ok(())
+    }
+
     fn banked(&self) -> bool {
         self.prefix_slots.first().is_some_and(|ps| ps.bank.is_some())
     }
 
     fn copy_attention<'a>(&'a self, bank: &'a AttentionBank, len: usize, save: bool, items: &mut Vec<Item<'a>>) {
         // Layer-major buffers: copy occupied rows only, including the partial index pool.
+        // The bank packs rows at its own capacity, the live cache at the full context.
         let idx_bytes = self.cfg.idx_head_dim as u64 * 2;
-        for (live, saved, stride, bytes) in [
-            (&self.keep[self.i_kv_cache], &bank.kv, self.ctx as u64 * self.kv_token_bytes, len as u64 * self.kv_token_bytes),
-            (&self.keep[self.i_idx_pool], &bank.pool, self.ctx as u64 / 4 * idx_bytes, len.div_ceil(4) as u64 * idx_bytes),
+        let (kv, pool) = bank.store.as_ref().expect("history bank used before its first save");
+        debug_assert!(len <= bank.cap);
+        let cap = bank.cap as u64;
+        for (live, saved, live_stride, bank_stride, bytes) in [
+            (&self.keep[self.i_kv_cache], kv, self.ctx as u64 * self.kv_token_bytes, cap * self.kv_token_bytes,
+             len as u64 * self.kv_token_bytes),
+            (&self.keep[self.i_idx_pool], pool, self.ctx as u64 / 4 * idx_bytes, cap / 4 * idx_bytes,
+             len.div_ceil(4) as u64 * idx_bytes),
         ] {
-            let (src, dst) = if save { (live, saved) } else { (saved, live) };
             for layer in 0..self.n_qsa_total as u64 {
-                let off = layer * stride;
-                items.push(Item::Copy(src, off, dst, off, bytes));
+                let (lo, bo) = (layer * live_stride, layer * bank_stride);
+                if save {
+                    items.push(Item::Copy(live, lo, saved, bo, bytes));
+                } else {
+                    items.push(Item::Copy(saved, bo, live, lo, bytes));
+                }
             }
         }
     }
@@ -2501,6 +2547,7 @@ impl Qwen4Gpu {
             })
         };
 
+        self.reserve_bank(gpu, slot_idx, len)?;
         let hc_bytes = (self.cfg.hc_dim() as u64) * 4;
         let idx_hd_bytes = (self.cfg.idx_head_dim as u64) * 2;
         let tail_base = ((len & !3) & 4095) as u64;

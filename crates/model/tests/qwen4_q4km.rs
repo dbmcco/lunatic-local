@@ -420,6 +420,45 @@ static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(target_os = "macos")]
 #[test]
 #[ignore = "run separately with LUNATIC_SLOTS=8"]
+fn metal_history_banks_hold_only_what_they_save() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(std::env::var("LUNATIC_SLOTS")?, "8");
+    let gpu = Gpu::new()?;
+    let tmp = std::env::temp_dir().join(format!("lunatic_q4_compact_{}", std::process::id()));
+    std::fs::create_dir(&tmp)?;
+    let g = Gguf::open(&build_single_file_qwen4_q4km(&tmp)?)?;
+    let path = tmp.join("toy.qsc");
+    sidecar::build(&g, &path, 16384)?;
+    let sc = Sidecar::open(&path)?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let ctx = 65536;
+    let mut eng = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, ctx, 1, None, false)?;
+    let full = eng.full_bank_bytes();
+    assert!(full > 0);
+    // No history saved yet: no bank memory.
+    assert_eq!(eng.history_bank_bytes(), 0);
+    let short: Vec<u32> = (0..200).map(|i| (i * 7) % 120).collect();
+    assert_eq!(eng.prime_prefix(&gpu, &short)?, 0);
+    let one = eng.history_bank_bytes();
+    assert!(one > 0 && one * 4 <= full, "a 200-token history should not hold a {ctx}-token bank ({one} of {full})");
+    // The saved history still restores exactly, and a longer one grows its bank.
+    let mut turn = short.clone();
+    turn.push(11);
+    let (logits, hit) = eng.eval_logits(&gpu, &turn)?;
+    assert_eq!(hit, short.len());
+    let mut fresh = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, ctx, 1, None, false)?;
+    let (cold, _) = fresh.eval_logits(&gpu, &turn)?;
+    assert!(cosine(&cold, &logits) > 0.9999);
+    let long: Vec<u32> = (0..20_000).map(|i| (i * 11 + 3) % 120).collect();
+    eng.prime_prefix(&gpu, &long)?;
+    assert!(eng.history_bank_bytes() > one, "a 20k-token history needs a bigger bank");
+    assert!(eng.history_bank_bytes() < 2 * full);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "run separately with LUNATIC_SLOTS=8"]
 fn interleaved_metal_slots_restore_logits() -> Result<()> {
     let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     assert_eq!(std::env::var("LUNATIC_SLOTS")?, "8");
