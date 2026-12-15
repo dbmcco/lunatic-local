@@ -1641,14 +1641,16 @@ pub struct QueuedGenReq {
 
 /// One line per finished request, counts and milliseconds only (no text): where a request's time went.
 /// `first_ms` is to the first generated token (prefill, restore and bank growth included); `None` if none came.
-/// `gone`: nobody was reading any more (a router timeout, a caller giving up, or the handler matched a text stop), so the
+/// `decode_ms` is from the first to the last generated token, so `total_ms - first_ms - decode_ms` is the work after
+/// the last token (saving the turn's history and anchors). `gone`: nobody was reading any more (a router timeout, a caller giving up, or the handler matched a text stop), so the
 /// run stopped at its next prefill chunk
 /// or token.
 pub fn done_line(unix_ms: u128, agent: &str, prompt: usize, cached: usize, first_ms: Option<u128>, gen: usize, total_ms: u128,
-                 gone: bool) -> String {
-    let first = first_ms.map(|m| m.to_string()).unwrap_or_else(|| "-".into());
+                 decode_ms: Option<u128>, gone: bool) -> String {
+    let ms = |m: Option<u128>| m.map(|m| m.to_string()).unwrap_or_else(|| "-".into());
+    let (first, decode) = (ms(first_ms), ms(decode_ms));
     let gone = if gone { " gone=1" } else { "" };
-    format!("lunatic: done {unix_ms} agent={agent} prompt={prompt} cached={cached} first_ms={first} gen={gen} total_ms={total_ms}{gone}")
+    format!("lunatic: done {unix_ms} agent={agent} prompt={prompt} cached={cached} first_ms={first} gen={gen} total_ms={total_ms} decode_ms={decode}{gone}")
 }
 
 /// A queued request whose client left before it ran: skipped, no work done.
@@ -1662,16 +1664,18 @@ mod done_line_tests {
 
     #[test]
     fn counts_and_milliseconds_only() {
-        assert_eq!(done_line(17, "companion-vera", 21_103, 21_007, Some(310), 46, 1_150, false),
-                   "lunatic: done 17 agent=companion-vera prompt=21103 cached=21007 first_ms=310 gen=46 total_ms=1150");
-        assert_eq!(done_line(17, "-", 10, 0, None, 0, 5, false), "lunatic: done 17 agent=- prompt=10 cached=0 first_ms=- gen=0 total_ms=5");
+        // decode_ms: first to last generated token, so total_ms - first_ms - decode_ms is the work after the last token.
+        assert_eq!(done_line(17, "companion-vera", 21_103, 21_007, Some(310), 46, 1_150, Some(690), false),
+                   "lunatic: done 17 agent=companion-vera prompt=21103 cached=21007 first_ms=310 gen=46 total_ms=1150 decode_ms=690");
+        assert_eq!(done_line(17, "-", 10, 0, None, 0, 5, None, false),
+                   "lunatic: done 17 agent=- prompt=10 cached=0 first_ms=- gen=0 total_ms=5 decode_ms=-");
     }
 
     #[test]
     fn a_cut_off_caller_is_visible() {
         // The client left mid-run (router timeout, caller gave up): the run stopped at its next chunk or token.
-        assert_eq!(done_line(17, "companion-vera-slow", 4_000, 0, None, 0, 2_400, true),
-                   "lunatic: done 17 agent=companion-vera-slow prompt=4000 cached=0 first_ms=- gen=0 total_ms=2400 gone=1");
+        assert_eq!(done_line(17, "companion-vera-slow", 4_000, 0, None, 0, 2_400, None, true),
+                   "lunatic: done 17 agent=companion-vera-slow prompt=4000 cached=0 first_ms=- gen=0 total_ms=2400 decode_ms=- gone=1");
         // It left while still queued: never ran.
         assert_eq!(dropped_line(17, "companion-vera-line", 900), "lunatic: dropped 17 agent=companion-vera-line prompt=900 (client gone before it ran)");
     }
@@ -2011,6 +2015,7 @@ pub fn drain_generation_queue(
             let t_run = std::time::Instant::now();
             let mut first_tok: Option<u128> = None;
             let mut n_gen = 0usize;
+            let mut last_tok: Option<u128> = None;
             let res = eng.chat_tokens_with_opts(
                 &item.ids,
                 item.max_new,
@@ -2021,7 +2026,9 @@ pub fn drain_generation_queue(
                     if stops.contains(&t) || cancel.load(std::sync::atomic::Ordering::Acquire) {
                         return false;
                     }
-                    first_tok.get_or_insert_with(|| t_run.elapsed().as_millis());
+                    let now_ms = t_run.elapsed().as_millis();
+                    first_tok.get_or_insert(now_ms);
+                    last_tok = Some(now_ms);
                     n_gen += 1;
                     if tx.send(t).is_err() {
                         cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -2043,7 +2050,7 @@ pub fn drain_generation_queue(
             if !yielded {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
                 eprintln!("{}", done_line(now, &item.agent, item.ids.len(), item.first_cached.unwrap_or(0), first_tok, n_gen,
-                                          t_run.elapsed().as_millis(), client_gone));
+                                          t_run.elapsed().as_millis(), first_tok.zip(last_tok).map(|(f, l)| l - f), client_gone));
             }
             match after_run(yielded, client_gone) {
                 AfterRun::Requeue => {
