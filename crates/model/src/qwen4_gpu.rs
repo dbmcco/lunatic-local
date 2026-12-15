@@ -922,17 +922,34 @@ struct BankView {
     batch: bool,
     pinned: bool,
     tick: u64,
+    /// One of the `protected_banks()` most recently used interactive banks (`mark_protected`).
+    protected: bool,
 }
 
-/// A batch request (an eval or replay harness) may take only free banks or banks batch requests last wrote, so it
-/// never evicts an interactive conversation; an interactive request may take any bank.
+/// How many of the most recently used interactive banks batch callers may not take (`LUNATIC_PROTECTED_BANKS`,
+/// default half the banks): interactive conversations stay warm and batch callers always keep the rest.
+fn protected_banks(n_banks: usize) -> usize {
+    std::env::var("LUNATIC_PROTECTED_BANKS").ok().and_then(|s| s.parse().ok()).unwrap_or(n_banks / 2).min(n_banks)
+}
+
+/// Marks the `keep` most recently used non-empty interactive banks protected.
+fn mark_protected(banks: &mut [BankView], keep: usize) {
+    let mut inter: Vec<usize> = (0..banks.len()).filter(|&i| !banks[i].empty && !banks[i].batch).collect();
+    inter.sort_by_key(|&i| std::cmp::Reverse(banks[i].tick));
+    for (rank, &i) in inter.iter().enumerate() {
+        banks[i].protected = rank < keep;
+    }
+}
+
+/// A batch request (an eval or replay harness) may not take a protected interactive bank; an interactive request may
+/// take any bank.
 fn may_take_bank(request_batch: bool, b: BankView) -> bool {
-    !request_batch || b.empty || b.batch
+    !request_batch || !b.protected
 }
 
 /// The bank a new conversation or true branch is saved into: a free bank, else the least recently used bank the
 /// request may take (not the live one, not pinned), interactive requests evicting batch banks first; else any bank it
-/// may take, pinned ones last. `None`: a batch request found only interactive banks, so its prompt isn't saved.
+/// may take, pinned ones last. `None`: a batch request found only protected banks, so its prompt isn't saved.
 /// With no batch callers configured every bank is interactive and this is plain LRU, as before.
 fn victim_bank(banks: &[BankView], live: Option<usize>, request_batch: bool) -> Option<usize> {
     if let Some(i) = banks.iter().position(|b| b.empty) {
@@ -956,23 +973,37 @@ fn victim_bank(banks: &[BankView], live: Option<usize>, request_batch: bool) -> 
 mod bank_class_tests {
     use super::*;
     fn bank(batch: bool, tick: u64) -> BankView {
-        BankView { empty: false, batch, pinned: false, tick }
+        BankView { empty: false, batch, pinned: false, tick, protected: false }
+    }
+    fn marked(mut v: Vec<BankView>, keep: usize) -> Vec<BankView> {
+        mark_protected(&mut v, keep);
+        v
     }
 
     #[test]
     fn a_free_bank_goes_first_for_either_class() {
-        let free = BankView { empty: true, batch: true, pinned: false, tick: 0 };
+        let free = BankView { empty: true, batch: true, pinned: false, tick: 0, protected: false };
         assert_eq!(victim_bank(&[bank(false, 1), free], None, true), Some(1));
         assert_eq!(victim_bank(&[bank(false, 1), free], None, false), Some(1));
     }
 
     #[test]
-    fn a_batch_request_never_evicts_an_interactive_bank() {
+    fn a_batch_request_never_evicts_a_protected_interactive_bank() {
         // Bank 0 is interactive and least recently used; the batch request takes batch bank 2.
-        assert_eq!(victim_bank(&[bank(false, 1), bank(false, 5), bank(true, 9)], None, true), Some(2));
-        // Only interactive banks left: nothing is evicted and the prompt goes unsaved.
-        assert_eq!(victim_bank(&[bank(false, 1), bank(false, 5)], None, true), None);
-        assert_eq!(victim_bank(&[bank(false, 1)], None, true), None);
+        let v = marked(vec![bank(false, 1), bank(false, 5), bank(true, 9)], 2);
+        assert_eq!(victim_bank(&v, None, true), Some(2));
+        // Only protected banks left: nothing is evicted and the prompt goes unsaved.
+        assert_eq!(victim_bank(&marked(vec![bank(false, 1), bank(false, 5)], 2), None, true), None);
+        assert_eq!(victim_bank(&marked(vec![bank(false, 1)], 1), None, true), None);
+    }
+
+    #[test]
+    fn only_the_most_recent_interactive_banks_are_protected_so_batch_is_never_starved() {
+        // Four interactive banks, two protected: the batch request takes the older unprotected one (tick 1).
+        let v = marked(vec![bank(false, 4), bank(false, 1), bank(false, 9), bank(false, 2)], 2);
+        assert!(v[0].protected && v[2].protected && !v[1].protected && !v[3].protected);
+        assert_eq!(victim_bank(&v, None, true), Some(1));
+        assert_eq!(protected_banks(8), 4);
     }
 
     #[test]
@@ -2849,6 +2880,7 @@ impl Qwen4Gpu {
         if let Some(i) = self.prefix_slots.iter().position(|s| s.tokens.is_empty()) {
             return Some(i);
         }
+        let views = self.bank_views();
         if self.banked() {
             let mut bank_counts = vec![0usize; self.attn_banks.len()];
             for s in &self.prefix_slots {
@@ -2863,7 +2895,7 @@ impl Qwen4Gpu {
             // and each conversation keeps fork points spread over its whole history (branches from older turns).
             if anchor_thinning() {
                 if let Some(i) = self.thinnest_anchor_in_fullest_bank(&bank_counts) {
-                    if !self.anchor_protected(&self.prefix_slots[i]) {
+                    if !self.anchor_protected(&self.prefix_slots[i], &views) {
                         return Some(i);
                     }
                 }
@@ -2874,7 +2906,7 @@ impl Qwen4Gpu {
                 .prefix_slots
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| !s.pinned && !self.anchor_protected(s))
+                .filter(|(_, s)| !s.pinned && !self.anchor_protected(s, &views))
                 .filter(|(_, s)| match s.bank {
                     AnchorBank::Bank(bi) => bank_counts[bi] >= 2,
                     AnchorBank::PendingLive | AnchorBank::Unbanked => true,
@@ -2887,7 +2919,7 @@ impl Qwen4Gpu {
                 .prefix_slots
                 .iter()
                 .enumerate()
-                .filter(|(_, s)| !self.anchor_protected(s))
+                .filter(|(_, s)| !self.anchor_protected(s, &views))
                 .min_by_key(|(_, s)| (s.pinned, s.last_used_tick))
                 .map(|(i, _)| i)
                 .or_else(|| (!self.request_batch).then_some(0));
@@ -3059,6 +3091,7 @@ impl Qwen4Gpu {
 
         // 1. Select `(target_bank, sync_from)` for `attn_banks` (append-only delta copy on extensions,
         //    separate bank allocation on new agents or true branches so parent histories stay warm!).
+        let views = self.bank_views();
         let bank_plan: Option<(usize, usize)> = if self.banked() {
             // (a) Pure extension of an existing bank (`self.tok_hist` starts with `b.tokens`):
             let pure_ext = self
@@ -3066,7 +3099,7 @@ impl Qwen4Gpu {
                 .iter()
                 .enumerate()
                 .filter(|(_, b)| !b.tokens.is_empty() && b.tokens.len() <= len && self.tok_hist[..b.tokens.len()] == b.tokens[..])
-                .filter(|(_, b)| may_take_bank(self.request_batch, self.bank_view(b)))
+                .filter(|(i, _)| may_take_bank(self.request_batch, views[*i]))
                 .max_by_key(|(_, b)| (b.tokens.len(), b.last_used_tick))
                 .map(|(bi, b)| (bi, b.tokens.len()));
             if let Some(plan) = pure_ext {
@@ -3074,7 +3107,7 @@ impl Qwen4Gpu {
             } else if let Some(bi) = self
                 .live_bank_idx
                 .filter(|&bi| !self.pinned_bank(bi))
-                .filter(|&bi| may_take_bank(self.request_batch, self.bank_view(&self.attn_banks[bi])))
+                .filter(|&bi| may_take_bank(self.request_batch, views[bi]))
                 .filter(|&bi| {
                 let r = self.live_restored_len;
                 let b = &self.attn_banks[bi];
@@ -3090,9 +3123,8 @@ impl Qwen4Gpu {
                 // (c) Brand-new conversation OR true branch from an older turn (`> 1024` tokens prior to bank tip):
                 //     a free bank or the LRU one this request may take (`victim_bank`; the live bank last, so the
                 //     parent stays intact). A batch request that finds only interactive banks saves nothing.
-                let views: Vec<BankView> = (0..self.attn_banks.len()).map(|i| self.bank_view_at(i)).collect();
                 let Some(bi) = victim_bank(&views, self.live_bank_idx, self.request_batch) else {
-                    eprintln!("Qwen4: batch request left the {} interactive banks alone; prompt not saved", views.len());
+                    eprintln!("Qwen4: batch request left the protected interactive banks alone; prompt not saved");
                     return Ok(());
                 };
                 Some((bi, 0))
@@ -3861,12 +3893,17 @@ impl Qwen4Gpu {
         }
     }
 
-    fn bank_view(&self, b: &AttentionBank) -> BankView {
-        BankView { empty: b.tokens.is_empty(), batch: b.batch, pinned: false, tick: b.last_used_tick }
-    }
-
-    fn bank_view_at(&self, bi: usize) -> BankView {
-        BankView { pinned: self.pinned_bank(bi), ..self.bank_view(&self.attn_banks[bi]) }
+    /// Every bank as eviction sees it, protection marked.
+    fn bank_views(&self) -> Vec<BankView> {
+        let mut v: Vec<BankView> = (0..self.attn_banks.len())
+            .map(|i| {
+                let b = &self.attn_banks[i];
+                BankView { empty: b.tokens.is_empty(), batch: b.batch, pinned: self.pinned_bank(i), tick: b.last_used_tick, protected: false }
+            })
+            .collect();
+        let keep = protected_banks(v.len());
+        mark_protected(&mut v, keep);
+        v
     }
 
     /// Marks the next request batch or interactive (the server sets it per request from `LUNATIC_BATCH_AGENTS`).
@@ -3875,10 +3912,8 @@ impl Qwen4Gpu {
     }
 
     /// An anchor a batch request must not evict: one bound to a bank an interactive request last wrote.
-    fn anchor_protected(&self, s: &PrefixSlot) -> bool {
-        self.request_batch
-            && !s.tokens.is_empty()
-            && matches!(s.bank, AnchorBank::Bank(bi) if !self.attn_banks[bi].batch && !self.attn_banks[bi].tokens.is_empty())
+    fn anchor_protected(&self, s: &PrefixSlot, views: &[BankView]) -> bool {
+        self.request_batch && !s.tokens.is_empty() && matches!(s.bank, AnchorBank::Bank(bi) if views[bi].protected)
     }
 
     fn pinned_bank(&self, bi: usize) -> bool {
