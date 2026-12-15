@@ -151,3 +151,77 @@ fn m1_vs_m2_steps_in_block() -> Result<()> {
     }
     Ok(())
 }
+
+/// Exact verify on the routes the server takes besides the dedicated k=1 loop (Astra's gates): the spec route with
+/// prediction bursts (verify widths up to 8, padded, replay at capacity 8), clean and corrupted, and a warm second
+/// turn with a short (8-15 token) suffix after a restored prefix. Every output must equal plain greedy's, in full.
+/// QWEN4_EXACT_VERIFY=1 LUNATIC_MTL_MATH=safe QWEN4_GGUF=.. MTP_IDS=.. [MTP_NEW=200]
+#[test]
+#[ignore = "requires Qwen4 weights and exclusive GPU access"]
+fn spec_bursts_and_short_warm_suffix_match_plain() -> Result<()> {
+    let path = PathBuf::from(std::env::var("QWEN4_GGUF")?);
+    let ids: Vec<u32> = serde_json::from_str(&std::fs::read_to_string(std::env::var("MTP_IDS")?)?)?;
+    let n_new: usize = std::env::var("MTP_NEW").ok().map(|s| s.parse()).transpose()?.unwrap_or(200);
+    let g = Gguf::open(&path)?;
+    let sc = Sidecar::open(&path.with_extension("qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let gpu = Gpu::new()?;
+    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 8192, 8, None, true, None, 2)?;
+    let collect = |eng: &mut Qwen4Gpu, prompt: &[u32], route: &str, pred: Option<&[u32]>| -> Result<(Vec<u32>, usize, usize)> {
+        let mut out = Vec::new();
+        let mut sink = |t: u32| {
+            out.push(t);
+            true
+        };
+        let (acc, drafted) = match route {
+            "plain" => {
+                eng.generate_stream(&gpu, prompt, n_new, None, &mut sink)?;
+                (0, 0)
+            }
+            "mtp" => {
+                let st = eng.generate_stream_mtp(&gpu, prompt, n_new, 1, &mut sink)?;
+                (st.accepted, st.drafted)
+            }
+            _ => {
+                let st = eng.generate_stream_spec(&gpu, Some(&sc), prompt, n_new, 1, None, pred, &[], &mut sink)?;
+                (st.accepted, st.drafted)
+            }
+        };
+        Ok((out, acc, drafted))
+    };
+    eng.reset_state(&gpu)?;
+    let (plain, _, _) = collect(&mut eng, &ids, "plain", None)?;
+    let mut bad = plain.clone();
+    for (i, t) in bad.iter_mut().enumerate() {
+        if i % 5 == 4 {
+            *t = (*t + 1) % cfg.vocab_size;
+        }
+    }
+    for (name, route, pred) in [("mtp", "mtp", None), ("spec, clean prediction", "spec", Some(plain.as_slice())),
+                                ("spec, every 5th predicted token wrong", "spec", Some(bad.as_slice())),
+                                ("spec, no prediction", "spec", None)] {
+        eng.reset_state(&gpu)?;
+        let (out, acc, drafted) = collect(&mut eng, &ids, route, pred)?;
+        eprintln!("{name}: {} tokens, accepted {acc}/{drafted}, identical to plain: {}", out.len(), out == plain);
+        assert_eq!(out, plain, "{name}: output differs from plain greedy");
+    }
+    // Warm second turn with a short suffix: turn 1 = ids, turn 2 = ids + reply + suffix(L) through each route.
+    for l in [8usize, 11, 15] {
+        let suffix: Vec<u32> = ids[..l].to_vec();
+        let turn2: Vec<u32> = ids.iter().chain(&plain).chain(&suffix).copied().collect();
+        let mut outs = Vec::new();
+        for route in ["plain", "mtp", "spec"] {
+            eng.reset_state(&gpu)?;
+            let _ = collect(&mut eng, &ids, route, None)?;
+            let hit = eng.restore_prefix_or_reset(&gpu, &turn2, false)?;
+            let (out, _, _) = collect(&mut eng, &turn2[hit..], route, None)?;
+            eprintln!("warm suffix {l}: {route} restored {hit}, {} tokens", out.len());
+            outs.push((route, hit, out));
+        }
+        for (route, hit, out) in &outs[1..] {
+            assert_eq!(*hit, outs[0].1, "warm suffix {l}: {route} restored at {hit}, plain at {}", outs[0].1);
+            assert_eq!(out, &outs[0].2, "warm suffix {l}: {route} output differs from plain");
+        }
+    }
+    Ok(())
+}
