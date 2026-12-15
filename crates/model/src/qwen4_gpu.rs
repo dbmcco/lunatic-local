@@ -237,6 +237,8 @@ struct QuantCtx {
     /// Pre-built `[1, 0, m, 0, 1, ..., m-1]` dedup descriptors for `m in 1..=8` so `DenseW::pipe_m`
     /// streams dense weights ONCE (`gy = 1`) across all `m` tokens instead of `m` separate times!
     i_dense_dedup: [usize; 9],
+    /// Exact verify (`QWEN4_EXACT_VERIFY=1`, read when the engine is built): batched kernels keep M=1's shape.
+    exact: bool,
 }
 
 fn misc_fmt(c: Canonical) -> Result<u32> {
@@ -362,7 +364,7 @@ impl DenseW {
             Canonical::Q8 => {
                 // For M >= 2 on Apple Silicon, `one_row = false` caches both K=8192 Hyper-Connection
                 // activation vectors in 18 KiB threadgroup SRAM across 8 rows/WG (8x less activation traffic!).
-                let one_row = if cfg!(target_os = "macos") && m >= 2 {
+                let one_row = if cfg!(target_os = "macos") && m >= 2 && !qctx.exact {
                     self.rows < 128 && self.k >= 2048
                 } else {
                     self.rows <= 512 && self.k >= 2048
@@ -399,7 +401,7 @@ impl DenseW {
                 // For M >= 4 on Apple Silicon, `one_row = false` on `rows >= 128` (`w_router` 256x2048,
                 // `output_hc_down` 256x8192, `indexer.k_proj` 128x2048) caches activations in 8 KiB `sh_x`
                 // across 8 rows/WG (8x less activation DRAM traffic and zero 256-thread barrier per row!).
-                let one_row = if cfg!(target_os = "macos") && m >= 4 {
+                let one_row = if cfg!(target_os = "macos") && m >= 4 && !qctx.exact {
                     self.rows < 128 && self.k >= 1024
                 } else {
                     self.rows <= 264 && self.k >= 1024
@@ -676,6 +678,12 @@ struct PrefixSlot {
 /// Auto-discover an external sibling `mtp-*.gguf` (or `LUNATIC_QWEN4_MTP` / `../MTP/mtp-*.gguf`)
 /// holding `blk.{n_layer}.nextn.eh_proj.weight` (used by `ggml-org`, `unsloth`, and `OpenUncensored`).
 /// History banks start at this many token rows and grow in steps of it (`QWEN4_FULL_BANKS=1`: full ctx up front).
+/// `QWEN4_EXACT_VERIFY=1`: batched (M>1) kernels compute every row exactly as M=1 decode does, so MTP's verify
+/// gives plain greedy decoding's tokens bit for bit. Costs some batched speed.
+fn exact_verify() -> bool {
+    std::env::var("QWEN4_EXACT_VERIFY").as_deref() == Ok("1")
+}
+
 const BANK_STEP: usize = 4096;
 /// Rows of headroom a growing bank gets beyond what it needs now, so a conversation grows every few turns, not each.
 const BANK_HEADROOM: usize = 8192;
@@ -806,6 +814,11 @@ pub struct Qwen4Gpu {
     n_qsa_total: usize,
     // key buffer indices in `keep`
     i_res_hc: usize,
+    /// `QWEN4_DEBUG_LAYER_DUMP=1` only: the residual after every block, M=1 rows then M=2 rows.
+    dbg_layers: Option<usize>,
+    /// `QWEN4_DEBUG_STEP_DUMP=<block>` only: every small buffer each step of that block touches, after the step.
+    /// (buffer, [M=1 entries, M=2 entries] of (step, keep index, byte offset, bytes)).
+    dbg_steps: Option<(usize, [Vec<(usize, usize, u64, u64)>; 2])>,
     i_ple_emb: usize,
     i_frame: usize,
     i_gdn_state: usize,
@@ -1091,7 +1104,7 @@ impl Qwen4Gpu {
             keep.push(b);
             i_dense_dedup[dm] = keep.len() - 1;
         }
-        let qctx = QuantCtx { i_dummy, i_tab, i_zero_ids, i_ones_rw, i_dense_dedup };
+        let qctx = QuantCtx { i_dummy, i_tab, i_zero_ids, i_ones_rw, i_dense_dedup, exact: exact_verify() };
 
         // ---- Upload weights ----
         let load_block = |bg: &Gguf, bsc: &Sidecar, is_recr: bool, il: usize, gdn_idx: &mut u32, qsa_idx: &mut u32, keep: &mut Vec<Buf>| -> Result<BlockW> {
@@ -1337,6 +1350,17 @@ impl Qwen4Gpu {
 
         let i_frame = alloc_f32(&mut keep, gpu, 8)?;
         let i_res_hc = alloc_f32(&mut keep, gpu, m_cap * hc_dim)?;
+        const DBG_STEP_HALF: u64 = 192 << 20;
+        let dbg_step_block: Option<usize> = std::env::var("QWEN4_DEBUG_STEP_DUMP").ok().and_then(|v| v.parse().ok());
+        let dbg_step_buf = match dbg_step_block {
+            Some(_) => Some(alloc_f32(&mut keep, gpu, (2 * DBG_STEP_HALF / 4) as usize)?),
+            None => None,
+        };
+        let dbg_layers = if dbg_step_block.is_some() || std::env::var("QWEN4_DEBUG_LAYER_DUMP").as_deref() == Ok("1") {
+            Some(alloc_f32(&mut keep, gpu, 3 * n_layer * hc_dim)?)
+        } else {
+            None
+        };
         let ple_dim = cfg.ple_emb_dim().max(32) as usize;
         let i_ple_emb = alloc_f32(&mut keep, gpu, m_cap * ple_dim)?;
         let i_ple_q8 = alloc_bytes(&mut keep, gpu, (m_cap * ple_dim) as u64)?;
@@ -1919,11 +1943,56 @@ impl Qwen4Gpu {
             gpu.record_items(&items)
         };
 
-        let cmd_m1 = record_steps(&steps_m1, &pipes)?;
-        let cmd_batch = if let Some(ref sb) = steps_batch { Some(record_steps(sb, &pipes)?) } else { None };
+        // Debug: the same trunk, with the residual copied out after every block (M=1 at 0, M=2 after it).
+        let dbg_meta: std::cell::RefCell<[Vec<(usize, usize, u64, u64)>; 2]> = Default::default();
+        let record_dump = |m: u32, pipes: &mut Vec<Pipe>| -> Result<RecordedCmd> {
+            let i_dbg = dbg_layers.context("layer dump not allocated")?;
+            let row = (hc_dim * 4) as u64;
+            let base = if m == 1 { 0 } else { n_layer as u64 * row };
+            let mut steps = Vec::new();
+            let mut ends = Vec::new();
+            for (il, blk) in blocks.iter().enumerate() {
+                append_block(&mut steps, pipes, m, Some(il), blk, i_res_hc, i_frame, false, false, il > 0)?;
+                ends.push(steps.len());
+            }
+            steps.extend(build_out_head(m, true, pipes)?);
+            let mut items = Vec::with_capacity(steps.len() + ends.len());
+            let mut e = 0;
+            let (blk_lo, blk_hi) = match dbg_step_block {
+                Some(b) if b < ends.len() => (if b == 0 { 0 } else { ends[b - 1] }, ends[b]),
+                _ => (0, 0),
+            };
+            let half = usize::from(m != 1);
+            let mut off = half as u64 * DBG_STEP_HALF;
+            for (k, Q4Step(pi, push, gx, gy, bar)) in steps.iter().enumerate() {
+                items.push(Item::Dispatch2(&pipes[*pi], push, *gx, *gy, *bar));
+                if (blk_lo..blk_hi).contains(&k) {
+                    for &(_, host, size) in &pipes[*pi].binds {
+                        let Some(bi) = keep.iter().position(|b| b.ptr as usize == host && b.size == size) else { continue };
+                        if size > (8 << 20) || off + size > (half as u64 + 1) * DBG_STEP_HALF {
+                            continue;
+                        }
+                        items.push(Item::Copy(&keep[bi], 0, &keep[dbg_step_buf.unwrap()], off, size));
+                        dbg_meta.borrow_mut()[half].push((k - blk_lo, bi, off, size));
+                        off += size.next_multiple_of(256);
+                    }
+                }
+                if e < ends.len() && ends[e] == k + 1 {
+                    items.push(Item::Copy(&keep[i_res_hc], 0, &keep[i_dbg], base + e as u64 * m as u64 * row, m as u64 * row));
+                    e += 1;
+                }
+            }
+            gpu.record_items(&items)
+        };
+        let dump = dbg_layers.is_some();
+        let cmd_m1 = if dump { record_dump(1, &mut pipes)? } else { record_steps(&steps_m1, &pipes)? };
+        let cmd_batch = if let Some(ref sb) = steps_batch {
+            Some(if dump && m_cap == 2 { record_dump(2, &mut pipes)? } else { record_steps(sb, &pipes)? })
+        } else {
+            None
+        };
         let cmd_m2 = if m_cap > 2 {
-            let s2 = build_trunk(2, &mut pipes)?;
-            Some(record_steps(&s2, &pipes)?)
+            Some(if dump { record_dump(2, &mut pipes)? } else { record_steps(&build_trunk(2, &mut pipes)?, &pipes)? })
         } else {
             None
         };
@@ -2356,6 +2425,8 @@ impl Qwen4Gpu {
             live_slot: 0,
             n_qsa_total,
             i_res_hc,
+            dbg_layers,
+            dbg_steps: dbg_step_buf.map(|b| (b, dbg_meta.into_inner())),
             i_ple_emb,
             i_frame,
             i_gdn_state,
@@ -3295,6 +3366,29 @@ impl Qwen4Gpu {
         self.tok_hist[pos as usize] = tok;
         self.record_kv_written(pos as usize, &[tok], false);
         Ok((out_tok[0], secs))
+    }
+
+    /// Debug (`QWEN4_DEBUG_LAYER_DUMP=1`): the residual after each block from the last M=1 step and the last M=2
+    /// verify, as `(m1[layer][hc_dim], m2[layer][2][hc_dim])`, for finding where the two paths' numerics part.
+    pub fn debug_layer_dump(&self, gpu: &Gpu) -> Result<(Vec<f32>, Vec<f32>)> {
+        let i = self.dbg_layers.context("set QWEN4_DEBUG_LAYER_DUMP=1 before loading")?;
+        let n = self.cfg.n_layer() as usize * self.cfg.hc_dim() as usize;
+        let mut all = vec![0.0f32; 3 * n];
+        gpu.read_buf(&self.keep[i], bytemuck::cast_slice_mut(&mut all))?;
+        let m2 = all.split_off(n);
+        Ok((all, m2))
+    }
+
+    /// Debug (`QWEN4_DEBUG_STEP_DUMP=<block>`): for M=1 then M=2, `(step in block, keep index, bytes)` of every small
+    /// buffer each step of that block binds, copied right after the step. Bytes are the whole buffer (all M rows).
+    pub fn debug_step_dump(&self, gpu: &Gpu) -> Result<[Vec<(usize, usize, Vec<u8>)>; 2]> {
+        let (i, meta) = self.dbg_steps.as_ref().context("set QWEN4_DEBUG_STEP_DUMP=<block> before loading")?;
+        let mut all = vec![0u8; self.keep[*i].size as usize];
+        gpu.read_buf(&self.keep[*i], &mut all)?;
+        let pick = |v: &Vec<(usize, usize, u64, u64)>| {
+            v.iter().map(|&(k, b, o, n)| (k, b, all[o as usize..(o + n) as usize].to_vec())).collect::<Vec<_>>()
+        };
+        Ok([pick(&meta[0]), pick(&meta[1])])
     }
 
     fn read_full_logits(&self, gpu: &Gpu, dst: &mut [f32]) -> Result<()> {

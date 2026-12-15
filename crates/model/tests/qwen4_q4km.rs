@@ -3526,3 +3526,88 @@ fn qwen4_compact_banks_grow_on_demand_and_restore_exactly() -> Result<()> {
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+/// Exact verify: row 0 of an M=2 verify batch must leave every block's residual bit-identical to M=1 decode of the
+/// same token from the same state, so MTP under greedy emits plain decoding's tokens exactly. With QWEN4_EXACT_VERIFY
+/// and LUNATIC_MTL_MATH=safe unset, the batched kernels change reduction order and this fails.
+#[test]
+fn qwen4_exact_verify_rows_match_m1_bit_for_bit() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let off = std::env::var("EXACT_VERIFY_TEST_OFF").as_deref() == Ok("1"); // red check
+    for (k, v) in [("QWEN4_EXACT_VERIFY", "1"), ("LUNATIC_MTL_MATH", "safe"), ("QWEN4_DEBUG_LAYER_DUMP", "1")] {
+        if off && k != "QWEN4_DEBUG_LAYER_DUMP" {
+            std::env::remove_var(k);
+        } else {
+            std::env::set_var(k, v);
+        }
+    }
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_exact_verify")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut eng = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 512, 2, None, true)?;
+    let hc = cfg.hc_dim() as usize;
+    let prompt: Vec<u32> = (0..40u32).map(|i| (i * 7 + 3) % 200).collect();
+    let (logits, _) = eng.eval_logits(&gpu, &prompt)?;
+    let mut tok = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+    let mut pos = prompt.len() as u32;
+    for step in 0..6 {
+        let (v, _) = eng.step_verify_slice(&gpu, &[tok, tok], pos, None)?;
+        let (_, m2) = eng.debug_layer_dump(&gpu)?;
+        let (a, _) = eng.step(&gpu, tok, pos)?;
+        let (m1, _) = eng.debug_layer_dump(&gpu)?;
+        for il in 0..cfg.n_layer() as usize {
+            let x = &m1[il * hc..(il + 1) * hc];
+            let y = &m2[il * 2 * hc..il * 2 * hc + hc];
+            let differ = x.iter().zip(y).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+            assert_eq!(differ, 0, "step {step}: block {il} residual differs in {differ}/{hc} floats (M=1 vs M=2 row 0)");
+        }
+        assert_eq!(a, v[0], "step {step}: next token differs");
+        tok = a;
+        pos += 1;
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+/// One prefill policy for every greedy route (Astra's challenge, 14 Dec): plain `generate_stream`, dedicated
+/// `generate_stream_mtp` and `generate_stream_spec` must leave the same state after a prompt of any length, so the next
+/// M=1 logits match bit for bit. Fails while the routes switch to the chunked fast prefill at different lengths (8 vs 16).
+#[test]
+fn qwen4_greedy_routes_prefill_identically_around_the_fast_prefill_threshold() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("QWEN4_EXACT_VERIFY", "1");
+    std::env::set_var("LUNATIC_MTL_MATH", "safe");
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_route_prefill")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut plain = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 1, None, false, None, 1)?;
+    let mut spec = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 8, None, true, None, 1)?;
+    for len in 7usize..=17 {
+        let prompt: Vec<u32> = (0..len as u32).map(|i| (i * 11 + 2) % 150).collect();
+        let mut after = |eng: &mut Qwen4Gpu, route: &str| -> Result<(u32, Vec<f32>)> {
+            eng.reset_state(&gpu)?;
+            let mut first = None;
+            let mut sink = |t: u32| {
+                first.get_or_insert(t);
+                false
+            };
+            match route {
+                "plain" => drop(eng.generate_stream(&gpu, &prompt, 1, None, &mut sink)?),
+                "mtp" => drop(eng.generate_stream_mtp(&gpu, &prompt, 1, 1, &mut sink)?),
+                _ => drop(eng.generate_stream_spec(&gpu, Some(&sc), &prompt, 1, 1, None, None, &[], &mut sink)?),
+            }
+            let t = first.expect("a first token");
+            let (_, logits, _) = eng.step_logits(&gpu, t, len as u32)?;
+            Ok((t, logits))
+        };
+        let (t0, l0) = after(&mut plain, "plain")?;
+        for route in ["mtp", "spec"] {
+            let (t, l) = after(&mut spec, route)?;
+            assert_eq!(t, t0, "len {len}: {route} first token differs from plain");
+            let differ = l.iter().zip(&l0).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+            assert_eq!(differ, 0, "len {len}: {route} next logits differ from plain in {differ}/{} entries", l.len());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}

@@ -1,0 +1,153 @@
+//! MTP losslessness probe (copy-only, not for upstream). Under greedy, MTP speculative decoding should emit exactly
+//! the target's argmax at every step; it runs the target on [next, draft] as one M=2 batch, so outputs can only
+//! differ from plain M=1 decoding through numerics. This finds the first token where `generate_stream_mtp` and
+//! plain `generate_stream` part, rebuilds plain's logits there (prefill + M=1 steps over the shared prefix), and
+//! reports where MTP's token ranks and the logit margin. Near-tie (rank 2, small margin) = numeric drift; MTP's token
+//! far down the list = a check bug.
+//!   QWEN4_GGUF=<gguf with .qsc>  MTP_IDS=<json token ids>  [MTP_NEW=300] [MTP_CTX=8192]
+#![cfg(target_os = "macos")]
+
+use anyhow::Result;
+use gguf::Gguf;
+use model::qwen4::Qwen4Config;
+use model::qwen4_gpu::Qwen4Gpu;
+use sidecar::Sidecar;
+use std::path::PathBuf;
+use vk::Gpu;
+
+fn argmax(l: &[f32]) -> usize {
+    l.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0
+}
+
+#[test]
+#[ignore = "requires Qwen4 weights and exclusive GPU access"]
+fn mtp_vs_plain_first_divergence() -> Result<()> {
+    let path = PathBuf::from(std::env::var("QWEN4_GGUF")?);
+    let ids: Vec<u32> = serde_json::from_str(&std::fs::read_to_string(std::env::var("MTP_IDS")?)?)?;
+    let n_new: usize = std::env::var("MTP_NEW").ok().map(|s| s.parse()).transpose()?.unwrap_or(300);
+    let ctx: u32 = std::env::var("MTP_CTX").ok().map(|s| s.parse()).transpose()?.unwrap_or(8192);
+    let g = Gguf::open(&path)?;
+    let sc = Sidecar::open(&path.with_extension("qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let gpu = Gpu::new()?;
+    let mut eng = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, ctx, 2, None, true)?;
+    assert!(eng.has_mtp, "MTP block not loaded");
+
+    let mut run = |eng: &mut Qwen4Gpu, mtp: bool| -> Result<(Vec<u32>, usize, usize)> {
+        eng.reset_state(&gpu)?;
+        let mut out = Vec::new();
+        let mut sink = |t: u32| {
+            out.push(t);
+            true
+        };
+        let st = if mtp {
+            eng.generate_stream_mtp(&gpu, &ids, n_new, 1, &mut sink)?
+        } else {
+            eng.generate_stream(&gpu, &ids, n_new, None, &mut sink)?
+        };
+        Ok((out, st.accepted, st.drafted))
+    };
+    let (plain, _, _) = run(&mut eng, false)?;
+    let (plain2, _, _) = run(&mut eng, false)?;
+    let (spec, acc, drafted) = run(&mut eng, true)?;
+    let (spec2, _, _) = run(&mut eng, true)?;
+    eprintln!("prompt {} tokens; plain repeatable: {}; spec repeatable: {}; accepted {acc}/{drafted}",
+              ids.len(), plain == plain2, spec == spec2);
+    let Some(i) = plain.iter().zip(&spec).position(|(a, b)| a != b) else {
+        eprintln!("IDENTICAL over {} tokens", plain.len().min(spec.len()));
+        return Ok(());
+    };
+    eprintln!("first divergence at generated token {i}: plain {} vs spec {}", plain[i], spec[i]);
+
+    // Plain's logits at the divergence: prefill the prompt, then M=1 steps over the shared prefix.
+    eng.reset_state(&gpu)?;
+    let (mut logits, _) = eng.eval_logits(&gpu, &ids)?;
+    let mut replay_ok = argmax(&logits) as u32 == plain[0];
+    for (k, &t) in plain[..i].iter().enumerate() {
+        logits = eng.step_logits(&gpu, t, (ids.len() + k) as u32)?.1;
+        replay_ok &= argmax(&logits) as u32 == plain[k + 1];
+    }
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
+    let rank = order.iter().position(|&t| t as u32 == spec[i]).unwrap() + 1;
+    let (lp, ls) = (logits[plain[i] as usize], logits[spec[i] as usize]);
+    let top: Vec<String> = order[..5].iter().map(|&t| format!("{t}:{:.3}", logits[t])).collect();
+    eprintln!("replay reproduces plain up to the divergence: {replay_ok}");
+    eprintln!("at divergence (M=1 logits): plain token {:.4}, spec token {:.4}, margin {:.4}, spec rank {rank}; top5 {top:?}",
+              lp, ls, lp - ls);
+    Ok(())
+}
+
+/// Where do M=1 decode and row 0 of the M=2 verify part? Same token, same position, same state: the residual after
+/// every block, compared. Needs `QWEN4_DEBUG_LAYER_DUMP=1`.  QWEN4_GGUF=..  MTP_IDS=..  [MTP_STEPS=4]
+#[test]
+#[ignore = "requires Qwen4 weights and exclusive GPU access"]
+fn m1_vs_m2_per_layer() -> Result<()> {
+    let path = PathBuf::from(std::env::var("QWEN4_GGUF")?);
+    let ids: Vec<u32> = serde_json::from_str(&std::fs::read_to_string(std::env::var("MTP_IDS")?)?)?;
+    let steps: usize = std::env::var("MTP_STEPS").ok().map(|s| s.parse()).transpose()?.unwrap_or(4);
+    let g = Gguf::open(&path)?;
+    let sc = Sidecar::open(&path.with_extension("qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let gpu = Gpu::new()?;
+    let mut eng = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 8192, 2, None, true)?;
+    let hc = cfg.hc_dim() as usize;
+    let kinds: Vec<&str> = (0..cfg.n_layer() as usize).map(|il| if (il + 1) % 4 == 0 { "attn" } else { "gdn" }).collect();
+    let (logits, _) = eng.eval_logits(&gpu, &ids)?;
+    let mut tok = argmax(&logits) as u32;
+    let mut pos = ids.len() as u32;
+    for s in 0..steps {
+        let (v, _) = eng.step_verify_slice(&gpu, &[tok, tok], pos, None)?;
+        let (_, m2) = eng.debug_layer_dump(&gpu)?;
+        let (a, _) = eng.step(&gpu, tok, pos)?;
+        let (m1, _) = eng.debug_layer_dump(&gpu)?;
+        eprintln!("step {s} pos {pos} tok {tok}: M=1 next {a}, M=2 row0 next {}", v[0]);
+        for (il, kind) in kinds.iter().enumerate() {
+            let x = &m1[il * hc..(il + 1) * hc];
+            let y = &m2[il * 2 * hc..il * 2 * hc + hc];
+            let differ = x.iter().zip(y).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+            let max = x.iter().zip(y).map(|(p, q)| (p - q).abs()).fold(0.0f32, f32::max);
+            let norm = x.iter().map(|p| p * p).sum::<f32>().sqrt();
+            eprintln!("  blk {il:2} {kind:4}  differ {differ:5}/{hc}  max|d| {max:.3e}  |x| {norm:.3e}");
+        }
+        tok = a;
+        pos += 1;
+    }
+    Ok(())
+}
+
+/// Inside one block (`QWEN4_DEBUG_STEP_DUMP=<block>`): after each step, every small buffer it binds, M=1 vs row 0 of
+/// the M=2 verify. Row 0 is taken as the first 1/m_cap of each buffer (row-major [m_cap, ..]); m_cap is 2 here.
+#[test]
+#[ignore = "requires Qwen4 weights and exclusive GPU access"]
+fn m1_vs_m2_steps_in_block() -> Result<()> {
+    let path = PathBuf::from(std::env::var("QWEN4_GGUF")?);
+    let ids: Vec<u32> = serde_json::from_str(&std::fs::read_to_string(std::env::var("MTP_IDS")?)?)?;
+    let g = Gguf::open(&path)?;
+    let sc = Sidecar::open(&path.with_extension("qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let gpu = Gpu::new()?;
+    let mut eng = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 8192, 2, None, true)?;
+    let (logits, _) = eng.eval_logits(&gpu, &ids)?;
+    let tok = argmax(&logits) as u32;
+    let pos = ids.len() as u32;
+    eng.step_verify_slice(&gpu, &[tok, tok], pos, None)?;
+    let [_, m2] = eng.debug_step_dump(&gpu)?;
+    eng.step(&gpu, tok, pos)?;
+    let [m1, _] = eng.debug_step_dump(&gpu)?;
+    eprintln!("steps dumped: M=1 {} entries over {} steps, M=2 {} entries over {} steps",
+              m1.len(), m1.last().map_or(0, |e| e.0 + 1), m2.len(), m2.last().map_or(0, |e| e.0 + 1));
+    for (k, b, x) in &m1 {
+        let Some((_, _, y)) = m2.iter().find(|(k2, b2, _)| k2 == k && b2 == b) else {
+            eprintln!("  step {k:2} buf {b:4}: not bound at this step in M=2");
+            continue;
+        };
+        let row = x.len() / 2;
+        let f = |v: &[u8]| v[..row - row % 4].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect::<Vec<_>>();
+        let (xf, yf) = (f(x), f(y));
+        let bytes_differ = x[..row].iter().zip(&y[..row]).filter(|(p, q)| p != q).count();
+        let max = xf.iter().zip(yf).filter(|(p, q)| p.is_finite() && q.is_finite()).map(|(p, q)| (p - q).abs()).fold(0.0f32, f32::max);
+        eprintln!("  step {k:2} buf {b:4} ({:7} B/row): bytes differ {bytes_differ:7}  max|d| as f32 {max:.3e}", row);
+    }
+    Ok(())
+}
