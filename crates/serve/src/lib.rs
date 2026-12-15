@@ -1635,6 +1635,27 @@ pub struct QueuedGenReq {
     pub first_cached: Option<usize>,
     /// From a batch caller (`LUNATIC_BATCH_AGENTS`): it may not evict an interactive conversation's history bank.
     pub batch: bool,
+    /// The caller's name (`x-gw-agent`, else user-agent), for the `done` line.
+    pub agent: String,
+}
+
+/// One line per finished request, counts and milliseconds only (no text): where a request's time went.
+/// `first_ms` is to the first generated token (prefill, restore and bank growth included); `None` if none came.
+pub fn done_line(unix_ms: u128, agent: &str, prompt: usize, cached: usize, first_ms: Option<u128>, gen: usize, total_ms: u128) -> String {
+    let first = first_ms.map(|m| m.to_string()).unwrap_or_else(|| "-".into());
+    format!("lunatic: done {unix_ms} agent={agent} prompt={prompt} cached={cached} first_ms={first} gen={gen} total_ms={total_ms}")
+}
+
+#[cfg(test)]
+mod done_line_tests {
+    use super::done_line;
+
+    #[test]
+    fn counts_and_milliseconds_only() {
+        assert_eq!(done_line(17, "companion-vera", 21_103, 21_007, Some(310), 46, 1_150),
+                   "lunatic: done 17 agent=companion-vera prompt=21103 cached=21007 first_ms=310 gen=46 total_ms=1150");
+        assert_eq!(done_line(17, "-", 10, 0, None, 0, 5), "lunatic: done 17 agent=- prompt=10 cached=0 first_ms=- gen=0 total_ms=5");
+    }
 }
 
 /// Is this caller batch? `list` is comma-separated names (`LUNATIC_BATCH_AGENTS`); one `*` in an entry matches any
@@ -1927,6 +1948,9 @@ pub fn drain_generation_queue(
                 }
                 continue;
             }
+            let t_run = std::time::Instant::now();
+            let mut first_tok: Option<u128> = None;
+            let mut n_gen = 0usize;
             let res = eng.chat_tokens_with_opts(
                 &item.ids,
                 item.max_new,
@@ -1937,6 +1961,8 @@ pub fn drain_generation_queue(
                     if stops.contains(&t) || cancel.load(std::sync::atomic::Ordering::Acquire) {
                         return false;
                     }
+                    first_tok.get_or_insert_with(|| t_run.elapsed().as_millis());
+                    n_gen += 1;
                     if tx.send(t).is_err() {
                         cancel.store(true, std::sync::atomic::Ordering::Release);
                         return false;
@@ -1953,6 +1979,11 @@ pub fn drain_generation_queue(
             }
             let yielded = matches!(&res, Err(e) if e.downcast_ref::<model::qwen4_gpu::Yielded>().is_some());
             let client_gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
+            if !yielded {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+                eprintln!("{}", done_line(now, &item.agent, item.ids.len(), item.first_cached.unwrap_or(0), first_tok, n_gen,
+                                          t_run.elapsed().as_millis()));
+            }
             match after_run(yielded, client_gone) {
                 AfterRun::Requeue => {
                     if let Err(e) = &res {
