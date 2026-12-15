@@ -1633,6 +1633,39 @@ pub struct QueuedGenReq {
     /// Prompt tokens already cached when the request first ran; kept across prefill yields so `cached_out`
     /// reports the first segment, not the resume's restore (qwen4-local DESIGN-interleave §7).
     pub first_cached: Option<usize>,
+    /// From a batch caller (`LUNATIC_BATCH_AGENTS`): it may not evict an interactive conversation's history bank.
+    pub batch: bool,
+}
+
+/// Is this caller batch? `list` is comma-separated names (`LUNATIC_BATCH_AGENTS`); an entry ending in `*` matches
+/// by prefix. The caller is its `x-gw-agent` header, else its user-agent. Empty list: every caller is interactive.
+pub fn is_batch_agent(agent: Option<&str>, list: &str) -> bool {
+    let Some(a) = agent else { return false };
+    list.split(',').map(str::trim).filter(|e| !e.is_empty()).any(|e| match e.strip_suffix('*') {
+        Some(pre) => a.starts_with(pre),
+        None => a == e,
+    })
+}
+
+pub fn batch_agents() -> String {
+    std::env::var("LUNATIC_BATCH_AGENTS").unwrap_or_default()
+}
+
+#[cfg(test)]
+mod batch_agent_tests {
+    use super::is_batch_agent;
+
+    #[test]
+    fn names_match_exactly_or_by_star_prefix() {
+        let list = "qwen4-local, persona-evals,curl/*";
+        assert!(is_batch_agent(Some("qwen4-local"), list));
+        assert!(is_batch_agent(Some("persona-evals"), list));
+        assert!(is_batch_agent(Some("curl/8.7.1"), list));
+        assert!(!is_batch_agent(Some("companion-ava"), list));
+        assert!(!is_batch_agent(Some("qwen4-local-x"), list));
+        assert!(!is_batch_agent(None, list));
+        assert!(!is_batch_agent(Some("qwen4-local"), ""));
+    }
 }
 
 /// Queue order (`LUNATIC_QUEUE`): `fifo` (default) or `sjf`, least uncached prefill first. The server runs one
@@ -1764,6 +1797,7 @@ pub fn drain_generation_queue(
             #[cfg(feature = "vulkan")]
             if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
                 q4.set_cancel_flag(Some(item.cancel.clone()));
+                q4.set_request_batch(item.batch);
                 q4.set_yield_probe(if preempt_prefill() && item.mm.is_none() { yield_probe.clone() } else { None });
             }
             if item.first_cached.is_none() {
@@ -1826,6 +1860,7 @@ pub fn drain_generation_queue(
             if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
                 q4.set_cancel_flag(None);
                 q4.set_yield_probe(None);
+                q4.set_request_batch(false);
             }
             let yielded = matches!(&res, Err(e) if e.downcast_ref::<model::qwen4_gpu::Yielded>().is_some());
             let client_gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
