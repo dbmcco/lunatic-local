@@ -1936,6 +1936,7 @@ pub fn drain_generation_queue(
             if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
                 q4.set_cancel_flag(Some(item.cancel.clone()));
                 q4.set_request_batch(item.batch);
+                q4.set_request_agent(&item.agent);
                 q4.set_anchor_points(anchor_pts.clone());
                 let batch_yields = preempt_batch() && item.batch && item.mm.is_none();
                 q4.set_yield_probe(if batch_yields {
