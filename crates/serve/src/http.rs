@@ -174,6 +174,14 @@ struct SrvCtx {
     default_effort: Option<String>,
     queue: Mutex<VecDeque<QueuedGenReq>>,
     worker_active: AtomicBool,
+    /// When this server started serving (unix ms): a caller that sees it change knows lunatic restarted and its
+    /// prompt caches are empty, even if it never saw /health fail.
+    started_ms: u128,
+}
+
+/// `/health`: `started_ms` changes on every restart (caches empty), so a router can warm up after one it missed.
+fn health_body(model: &str, vision: bool, started_ms: u128) -> Value {
+    json!({ "status": "ok", "model": model, "vision": vision, "started_ms": started_ms })
 }
 
 /// The queued prompts a running prefill compares itself with at chunk ends (multimodal requests never count).
@@ -213,6 +221,7 @@ impl SrvCtx {
             default_effort,
             queue: Mutex::new(VecDeque::new()),
             worker_active: AtomicBool::new(false),
+            started_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
         })
     }
 }
@@ -317,11 +326,7 @@ async fn handle_request(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Resp
         Err(_) => Bytes::new(),
     };
     let res = match (method.as_str(), path.as_str()) {
-        ("GET", "/health") => Ok(full_json(json!({
-            "status": "ok",
-            "model": ctx.model_name,
-            "vision": ctx.supports_vision,
-        }))),
+        ("GET", "/health") => Ok(full_json(health_body(&ctx.model_name, ctx.supports_vision, ctx.started_ms))),
         ("GET", "/v1/models") => Ok(full_json(format_models_list(
             &ctx.model_name,
             ctx.created,
@@ -2525,6 +2530,13 @@ async fn decisions_systemone(
 #[cfg(test)]
 mod access_log_tests {
     use super::access_line;
+
+    #[test]
+    fn health_carries_the_start_time_so_a_restart_is_visible() {
+        let h = super::health_body("m", false, 1_797_350_000_123);
+        assert_eq!(h["status"], "ok");
+        assert_eq!(h["started_ms"], 1_797_350_000_123u64);
+    }
 
     #[test]
     fn names_the_caller_by_gateway_agent_then_user_agent() {
