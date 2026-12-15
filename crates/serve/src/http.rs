@@ -181,6 +181,11 @@ fn queued_prompts(ctx: Arc<SrvCtx>) -> model::qwen4_gpu::YieldProbe {
     Arc::new(move || ctx.queue.lock().unwrap().iter().filter(|r| r.mm.is_none()).map(|r| r.ids.clone()).collect())
 }
 
+/// The waiting interactive prompts (not batch, not multimodal): a running batch prefill yields to any of them.
+fn queued_interactive(ctx: Arc<SrvCtx>) -> model::qwen4_gpu::YieldProbe {
+    Arc::new(move || ctx.queue.lock().unwrap().iter().filter(|r| r.mm.is_none() && !r.batch).map(|r| r.ids.clone()).collect())
+}
+
 impl SrvCtx {
     fn new(engine: SharedEngine, default_effort: Option<String>) -> Arc<Self> {
         let (tok, model_name, max_model_len, dialect, supports_vision, is_qwen4, extra_stops) = {
@@ -1007,7 +1012,8 @@ fn enqueue_prepared(
         let ctx_w = ctx.clone();
         tokio::task::spawn_blocking(move || {
             loop {
-                drain_generation_queue(&ctx_w.engine, &ctx_w.queue, Some(queued_prompts(ctx_w.clone())));
+                drain_generation_queue(&ctx_w.engine, &ctx_w.queue, Some(queued_prompts(ctx_w.clone())),
+                                       Some(queued_interactive(ctx_w.clone())));
                 ctx_w.worker_active.store(false, Ordering::Release);
                 if ctx_w.queue.lock().unwrap().is_empty() {
                     break;

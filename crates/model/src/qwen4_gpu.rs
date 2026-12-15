@@ -897,6 +897,8 @@ pub struct Qwen4Gpu {
     request_batch: bool,
     /// Absolute prompt positions where prefill splits a chunk and saves an anchor (`set_anchor_points`).
     anchor_points: Vec<usize>,
+    /// Yield to any prompt the probe lists, whatever its size (`set_yield_any`: a batch request, interactive waiting).
+    yield_any: bool,
     restored_exact_logits: Option<Vec<f32>>,
     gpu_kv_tokens: Vec<u32>,
     gpu_mtp_kv_tokens: Vec<u32>,
@@ -2616,6 +2618,7 @@ impl Qwen4Gpu {
             restored_exact_pred: None,
             request_batch: false,
             anchor_points: Vec::new(),
+            yield_any: false,
             restored_exact_logits: None,
             gpu_kv_tokens: Vec::new(),
             gpu_mtp_kv_tokens: Vec::new(),
@@ -3932,6 +3935,11 @@ impl Qwen4Gpu {
         v
     }
 
+    /// With a probe that lists only waiting interactive prompts: yield at the next chunk end if any is waiting.
+    pub fn set_yield_any(&mut self, any: bool) {
+        self.yield_any = any;
+    }
+
     /// The longest prefix `ids` shares with any history bank (what the closest cached conversation can give it).
     pub fn best_prefix_len(&self, ids: &[u32]) -> usize {
         self.attn_banks.iter().map(|b| b.tokens.iter().zip(ids).take_while(|(a, b)| a == b).count()).max().unwrap_or(0)
@@ -3967,6 +3975,9 @@ impl Qwen4Gpu {
         let Some(probe) = self.yield_probe.as_ref() else { return false };
         if !self.banked() || self.pinned_bank_count() + 2 >= self.attn_banks.len() {
             return false;
+        }
+        if self.yield_any {
+            return !probe().is_empty();
         }
         let margin = yield_margin();
         probe().iter().any(|p| p.len() - self.reusable_prefix_len(p).min(p.len()) + margin < own_remaining)
