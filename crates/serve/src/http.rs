@@ -270,7 +270,19 @@ fn access_line(unix_ms: u128, path: &str, agent: Option<&str>, user_agent: Optio
     format!("lunatic: request {unix_ms} {path} agent={who}")
 }
 
+tokio::task_local! {
+    /// The request being handled comes from a batch caller (`crate::is_batch_agent`); read where it is queued.
+    static REQUEST_BATCH: bool;
+}
+
 async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
+    let h = req.headers();
+    let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
+    let batch = crate::is_batch_agent(get("x-gw-agent").or(get("user-agent")), &crate::batch_agents());
+    REQUEST_BATCH.scope(batch, handle_request(ctx, req)).await
+}
+
+async fn handle_request(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     if method == hyper::Method::POST {
@@ -975,6 +987,7 @@ fn enqueue_prepared(
         shadow_views: prepared.shadow_views,
         cached_out: Some(cached_tokens),
         first_cached: None,
+        batch: REQUEST_BATCH.try_with(|b| *b).unwrap_or(false),
         cancel,
         max_new,
         sample,
