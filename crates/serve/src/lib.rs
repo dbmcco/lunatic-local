@@ -1637,12 +1637,13 @@ pub struct QueuedGenReq {
     pub batch: bool,
 }
 
-/// Is this caller batch? `list` is comma-separated names (`LUNATIC_BATCH_AGENTS`); an entry ending in `*` matches
-/// by prefix. The caller is its `x-gw-agent` header, else its user-agent. Empty list: every caller is interactive.
+/// Is this caller batch? `list` is comma-separated names (`LUNATIC_BATCH_AGENTS`); one `*` in an entry matches any
+/// run of characters (`curl/*`, `companion-*-check`). The caller is its `x-gw-agent` header, else its user-agent.
+/// Empty list: every caller is interactive.
 pub fn is_batch_agent(agent: Option<&str>, list: &str) -> bool {
     let Some(a) = agent else { return false };
-    list.split(',').map(str::trim).filter(|e| !e.is_empty()).any(|e| match e.strip_suffix('*') {
-        Some(pre) => a.starts_with(pre),
+    list.split(',').map(str::trim).filter(|e| !e.is_empty()).any(|e| match e.split_once('*') {
+        Some((pre, suf)) => a.len() >= pre.len() + suf.len() && a.starts_with(pre) && a.ends_with(suf),
         None => a == e,
     })
 }
@@ -1665,6 +1666,16 @@ mod batch_agent_tests {
         assert!(!is_batch_agent(Some("qwen4-local-x"), list));
         assert!(!is_batch_agent(None, list));
         assert!(!is_batch_agent(Some("qwen4-local"), ""));
+    }
+
+    #[test]
+    fn a_star_in_the_middle_matches_prefix_and_suffix() {
+        let list = "companion-*-check,companion-*-facts";
+        assert!(is_batch_agent(Some("companion-vera-check"), list));
+        assert!(is_batch_agent(Some("companion-mary-jane-facts"), list));
+        assert!(!is_batch_agent(Some("companion-vera"), list));
+        assert!(!is_batch_agent(Some("companion-check"), list)); // prefix and suffix may not overlap
+        assert!(!is_batch_agent(Some("companion-vera-checker"), list));
     }
 }
 
