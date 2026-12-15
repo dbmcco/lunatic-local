@@ -751,6 +751,24 @@ fn anchor_thinning() -> bool {
 /// Periodic prefill anchors at every chunk end by default (`QWEN4_ANCHOR_STRIDE` overrides): prefill already splits
 /// there, so an anchor costs one recurrent-state copy and never changes the floating-point path. A second agent
 /// sharing a long system prefix then resumes within one chunk of where the prefixes part.
+/// The next prefill chunk's length at absolute position `pos` with `rem` tokens left: `chunk_cap`, cut short to end
+/// at the first anchor point inside it (`set_anchor_points`) so an anchor can be saved exactly there. A point closer
+/// than 8 tokens is skipped (chunked prefill needs 8 rows).
+fn split_chunk(pos: usize, rem: usize, chunk_cap: usize, points: &[usize]) -> usize {
+    let n = rem.min(chunk_cap);
+    points.iter().find(|&&b| b >= pos + 8 && b < pos + n).map(|&b| b - pos).unwrap_or(n)
+}
+
+#[cfg(test)]
+#[test]
+fn chunks_end_at_anchor_points() {
+    assert_eq!(split_chunk(0, 10_000, 2048, &[]), 2048);
+    assert_eq!(split_chunk(8192, 2233, 2048, &[10_001]), 1809); // the fixed opening ends inside this chunk
+    assert_eq!(split_chunk(10_001, 424, 2048, &[10_001, 10_380]), 379); // a point at pos itself is behind us
+    assert_eq!(split_chunk(100, 500, 2048, &[104]), 500); // closer than 8: no split
+    assert_eq!(split_chunk(0, 300, 2048, &[400]), 300); // beyond the prompt
+}
+
 fn anchor_stride(chunk_cap: usize) -> usize {
     std::env::var("QWEN4_ANCHOR_STRIDE").ok().and_then(|s| s.parse().ok()).unwrap_or(chunk_cap).clamp(16, 8192)
 }
@@ -877,6 +895,8 @@ pub struct Qwen4Gpu {
     restored_exact_pred: Option<u32>,
     /// The running request is batch (`set_request_batch`): it saves only into free or batch banks.
     request_batch: bool,
+    /// Absolute prompt positions where prefill splits a chunk and saves an anchor (`set_anchor_points`).
+    anchor_points: Vec<usize>,
     restored_exact_logits: Option<Vec<f32>>,
     gpu_kv_tokens: Vec<u32>,
     gpu_mtp_kv_tokens: Vec<u32>,
@@ -2595,6 +2615,7 @@ impl Qwen4Gpu {
             live_restored_len: 0,
             restored_exact_pred: None,
             request_batch: false,
+            anchor_points: Vec::new(),
             restored_exact_logits: None,
             gpu_kv_tokens: Vec::new(),
             gpu_mtp_kv_tokens: Vec::new(),
@@ -3764,7 +3785,7 @@ impl Qwen4Gpu {
                 continue;
             }
 
-            let chunk_n = rem.min(chunk_cap);
+            let chunk_n = split_chunk(pos, rem, chunk_cap, &self.anchor_points);
             let slice = &prompt[off..off + chunk_n];
             let is_middle_chunk = off + chunk_n < prompt.len();
 
@@ -3796,7 +3817,7 @@ impl Qwen4Gpu {
                 if is_middle_chunk {
                     let next_off = off + chunk_n;
                     let next_rem = prompt.len() - next_off;
-                    let next_n = next_rem.min(chunk_cap);
+                    let next_n = split_chunk(pos + chunk_n, next_rem, chunk_cap, &self.anchor_points);
                     let next_slice = &prompt[next_off..next_off + next_n];
                     let mut pf_hist: Vec<u32> = tmp_hist[tmp_hist.len().saturating_sub(2)..].to_vec();
                     let mut next_rows = Vec::with_capacity(next_n * self.cfg.ple_n_heads as usize);
@@ -3839,7 +3860,8 @@ impl Qwen4Gpu {
             self.record_kv_written(pos, slice, with_mtp && self.has_mtp);
             pos += chunk_n;
             off += chunk_n;
-            if is_middle_chunk && pos.saturating_sub(last_periodic_pos) >= periodic_stride {
+            let at_point = self.anchor_points.contains(&pos);
+            if is_middle_chunk && (at_point || pos.saturating_sub(last_periodic_pos) >= periodic_stride) {
                 if with_mtp && self.has_mtp {
                     self.mtp_kv_len = pos as u32;
                 }
@@ -3904,6 +3926,12 @@ impl Qwen4Gpu {
         let keep = protected_banks(v.len());
         mark_protected(&mut v, keep);
         v
+    }
+
+    /// Message starts in the next prompt where prefill should end a chunk and save an anchor (the server sets them
+    /// for interactive requests; empty leaves chunking exactly as before).
+    pub fn set_anchor_points(&mut self, points: Vec<usize>) {
+        self.anchor_points = points;
     }
 
     /// Marks the next request batch or interactive (the server sets it per request from `LUNATIC_BATCH_AGENTS`).
