@@ -225,3 +225,51 @@ fn spec_bursts_and_short_warm_suffix_match_plain() -> Result<()> {
     }
     Ok(())
 }
+
+/// Where a fresh turn's MTP cost goes (copy-only probe): prefill with and without the MTP head, and a whole short
+/// fresh turn through each route, alternating, REPS times. QWEN4_GGUF=.. MTP_IDS=.. [FRESH_REPEAT=3] [MTP_NEW=16]
+#[test]
+#[ignore = "requires Qwen4 weights and exclusive GPU access"]
+fn fresh_turn_cost() -> Result<()> {
+    let path = PathBuf::from(std::env::var("QWEN4_GGUF")?);
+    let base: Vec<u32> = serde_json::from_str(&std::fs::read_to_string(std::env::var("MTP_IDS")?)?)?;
+    let rep: usize = std::env::var("FRESH_REPEAT").ok().map(|s| s.parse()).transpose()?.unwrap_or(3);
+    let n_new: usize = std::env::var("MTP_NEW").ok().map(|s| s.parse()).transpose()?.unwrap_or(16);
+    let ids: Vec<u32> = (0..rep).flat_map(|_| base.iter().copied()).collect();
+    let g = Gguf::open(&path)?;
+    let sc = Sidecar::open(&path.with_extension("qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let gpu = Gpu::new()?;
+    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 16384, 8, None, true, None, 2)?;
+    eprintln!("prompt {} tokens, {n_new} new", ids.len());
+    let mut t: std::collections::BTreeMap<&str, Vec<f64>> = Default::default();
+    let reps: usize = std::env::var("FRESH_REPS").ok().map(|s| s.parse()).transpose()?.unwrap_or(8);
+    for _ in 0..reps {
+        for case in ["prefill", "prefill+mtp", "turn plain", "turn mtp", "turn spec"] {
+            eng.reset_state(&gpu)?;
+            let t0 = std::time::Instant::now();
+            let mut sink = |_t: u32| true;
+            let (part, pre) = match case {
+                "prefill" => ("gpu", eng.prefill_fast(&gpu, &ids, false)?.1),
+                "prefill+mtp" => ("gpu", eng.prefill_fast(&gpu, &ids, true)?.1),
+                "turn plain" => ("prefill", eng.generate_stream(&gpu, &ids, n_new, None, &mut sink)?.prefill_secs),
+                "turn mtp" => ("prefill", eng.generate_stream_mtp(&gpu, &ids, n_new, 1, &mut sink)?.prefill_secs),
+                _ => ("prefill", eng.generate_stream_spec(&gpu, Some(&sc), &ids, n_new, 1, None, None, &[], &mut sink)?.prefill_secs),
+            };
+            let wall = t0.elapsed().as_secs_f64();
+            t.entry(case).or_default().push(wall);
+            let k: &'static str = Box::leak(format!("{case} [{part}]").into_boxed_str());
+            t.entry(k).or_default().push(pre);
+            if part == "prefill" {
+                let k: &'static str = Box::leak(format!("{case} [after prefill]").into_boxed_str());
+                t.entry(k).or_default().push(wall - pre);
+            }
+        }
+    }
+    for (k, v) in &t {
+        let mut s = v.clone();
+        s.sort_by(|a, b| a.total_cmp(b));
+        eprintln!("{k:12} median {:.3}s  all {:?}", s[s.len() / 2], v.iter().map(|x| (x * 1000.0).round() / 1000.0).collect::<Vec<_>>());
+    }
+    Ok(())
+}
