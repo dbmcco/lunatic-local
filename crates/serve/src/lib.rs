@@ -1630,6 +1630,9 @@ pub struct QueuedGenReq {
     pub sample: Option<(SampleCfg, u64)>,
     pub stops: Vec<u32>,
     pub tx: tokio::sync::mpsc::UnboundedSender<u32>,
+    /// Prompt tokens already cached when the request first ran; kept across prefill yields so `cached_out`
+    /// reports the first segment, not the resume's restore (qwen4-local DESIGN-interleave §7).
+    pub first_cached: Option<usize>,
 }
 
 /// Queue order (`LUNATIC_QUEUE`): `fifo` (default) or `sjf`, least uncached prefill first. The server runs one
@@ -1637,6 +1640,28 @@ pub struct QueuedGenReq {
 /// prefill and decode (qwen4-local DESIGN-interleave.md). Ranking only reorders; it never changes a request's tokens.
 pub fn queue_policy_sjf() -> bool {
     std::env::var("LUNATIC_QUEUE").map(|v| v == "sjf").unwrap_or(false)
+}
+
+/// Prefill yields (`LUNATIC_PREEMPT=prefill`): a running prefill parks at a chunk end when a queued request needs less
+/// uncached prefill, and resumes later from its saved point. Off by default (`off`) until measured.
+pub fn preempt_prefill() -> bool {
+    std::env::var("LUNATIC_PREEMPT").map(|v| v == "prefill").unwrap_or(false)
+}
+
+/// What the drain loop does with a request after it ran.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AfterRun {
+    Done,
+    Requeue,
+}
+
+/// A prefill yield re-queues the request (unless its client has gone); anything else finishes it.
+pub fn after_run(yielded: bool, client_gone: bool) -> AfterRun {
+    if yielded && !client_gone {
+        AfterRun::Requeue
+    } else {
+        AfterRun::Done
+    }
 }
 
 /// Index of the request to run next: the least uncached work, ties to the earliest queued.
@@ -1663,6 +1688,7 @@ fn pop_next(eng: &Engine, queue: &Mutex<std::collections::VecDeque<QueuedGenReq>
 pub fn drain_generation_queue(
     engine: &SharedEngine,
     queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>,
+    #[allow(unused_variables)] yield_probe: Option<model::qwen4_gpu::YieldProbe>,
 ) {
     loop {
         // Brief coalescing window when idle so simultaneous client bursts (c4/c8/c32) batch together
@@ -1727,19 +1753,27 @@ pub fn drain_generation_queue(
             break;
         }
         if front_is_mm || max_slots <= 1 || (q_len == 1 && !front_is_sampled_cuda) {
-            let Some(item) = pop_next(&eng, queue, queue_policy_sjf() && !front_is_mm) else { continue };
+            let Some(mut item) = pop_next(&eng, queue, queue_policy_sjf() && !front_is_mm) else { continue };
+            #[cfg(feature = "vulkan")]
+            if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+                q4.release_park(&item.ids); // a parked request runs (or is dropped) now: its yield point may go
+            }
             if item.tx.is_closed() || item.cancel.load(std::sync::atomic::Ordering::Acquire) {
                 continue;
             }
             #[cfg(feature = "vulkan")]
             if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
                 q4.set_cancel_flag(Some(item.cancel.clone()));
+                q4.set_yield_probe(if preempt_prefill() && item.mm.is_none() { yield_probe.clone() } else { None });
+            }
+            if item.first_cached.is_none() {
+                item.first_cached = Some(item.ids.len() - eng.uncached_tokens(&item.ids));
             }
             let sample_ref = item.sample.as_ref().map(|(c, s)| (c, *s));
-            let stops = item.stops;
-            let tx = item.tx;
-            let cancel = item.cancel;
-            if let Some((prompt_str, img_bytes_list)) = item.mm {
+            let stops = item.stops.clone();
+            let tx = item.tx.clone();
+            let cancel = item.cancel.clone();
+            if let Some((prompt_str, img_bytes_list)) = item.mm.take() {
                 let res = (|| -> Result<usize> {
                     let mut enc_imgs = Vec::with_capacity(img_bytes_list.len());
                     for b in &img_bytes_list {
@@ -1771,7 +1805,7 @@ pub fn drain_generation_queue(
                 }
                 continue;
             }
-            if let Ok((_, cached)) = eng.chat_tokens_with_opts(
+            let res = eng.chat_tokens_with_opts(
                 &item.ids,
                 item.max_new,
                 sample_ref,
@@ -1787,14 +1821,29 @@ pub fn drain_generation_queue(
                     }
                     true
                 },
-            ) {
-                if let Some(ref c_out) = item.cached_out {
-                    c_out.store(cached, std::sync::atomic::Ordering::Release);
-                }
-            }
+            );
             #[cfg(feature = "vulkan")]
             if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
                 q4.set_cancel_flag(None);
+                q4.set_yield_probe(None);
+            }
+            let yielded = matches!(&res, Err(e) if e.downcast_ref::<model::qwen4_gpu::Yielded>().is_some());
+            let client_gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
+            match after_run(yielded, client_gone) {
+                AfterRun::Requeue => {
+                    queue.lock().unwrap().push_back(item);
+                }
+                AfterRun::Done => {
+                    if yielded {
+                        #[cfg(feature = "vulkan")]
+                        if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+                            q4.release_park(&item.ids);
+                        }
+                    }
+                    if let (Ok((_, cached)), Some(c_out)) = (&res, item.cached_out.as_ref()) {
+                        c_out.store(item.first_cached.unwrap_or(*cached), std::sync::atomic::Ordering::Release);
+                    }
+                }
             }
             continue;
         }
@@ -2113,5 +2162,13 @@ mod queue_order_tests {
     #[test]
     fn empty_queue_picks_nothing() {
         assert_eq!(pick_next(&[]), None);
+    }
+
+    #[test]
+    fn a_yield_requeues_unless_the_client_is_gone() {
+        use super::{after_run, AfterRun};
+        assert_eq!(after_run(true, false), AfterRun::Requeue);
+        assert_eq!(after_run(true, true), AfterRun::Done);
+        assert_eq!(after_run(false, false), AfterRun::Done);
     }
 }
