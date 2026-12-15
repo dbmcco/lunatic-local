@@ -1304,6 +1304,16 @@ impl Engine {
             .map(|(n, _)| n)
     }
 
+    /// Prompt tokens a request would have to prefill if it ran now (prompt minus the reusable cached prefix).
+    /// Only Metal/Vulkan Qwen4 keeps a queryable prefix cache; elsewhere the whole prompt counts.
+    pub fn uncached_tokens(&self, ids: &[u32]) -> usize {
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &self.backend {
+            return ids.len() - q4.reusable_prefix_len(ids).min(ids.len());
+        }
+        ids.len()
+    }
+
     /// Generate up to `max_new` tokens, returning `(generated_count, cached_prefix_tokens)`.
     pub fn chat_tokens_with_opts(
         &mut self,
@@ -1622,6 +1632,30 @@ pub struct QueuedGenReq {
     pub tx: tokio::sync::mpsc::UnboundedSender<u32>,
 }
 
+/// Queue order (`LUNATIC_QUEUE`): `fifo` (default) or `sjf`, least uncached prefill first. The server runs one
+/// request at a time on Metal Qwen4, so a short tool return otherwise waits behind every earlier request's whole
+/// prefill and decode (qwen4-local DESIGN-interleave.md). Ranking only reorders; it never changes a request's tokens.
+pub fn queue_policy_sjf() -> bool {
+    std::env::var("LUNATIC_QUEUE").map(|v| v == "sjf").unwrap_or(false)
+}
+
+/// Index of the request to run next: the least uncached work, ties to the earliest queued.
+pub fn pick_next(uncached: &[usize]) -> Option<usize> {
+    uncached.iter().enumerate().min_by_key(|(i, u)| (**u, *i)).map(|(i, _)| i)
+}
+
+/// Pop the next request: the front (FIFO), or under `sjf` the one with the least uncached prefill. Multimodal
+/// requests rank by their full prompt (their prefix cache isn't consulted).
+fn pop_next(eng: &Engine, queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>, sjf: bool) -> Option<QueuedGenReq> {
+    let mut q = queue.lock().unwrap();
+    if !sjf || q.len() < 2 {
+        return q.pop_front();
+    }
+    let uncached: Vec<usize> = q.iter().map(|r| if r.mm.is_some() { usize::MAX } else { eng.uncached_tokens(&r.ids) }).collect();
+    let i = pick_next(&uncached)?;
+    q.remove(i)
+}
+
 /// Drain `queue` continuously:
 /// - Single request alone -> runs full single-stream `chat_tokens` (adaptive DSpark + PLD!).
 /// - 2..=N concurrent requests -> packs them into `InklingGpu`'s multi-slot continuous batcher
@@ -1693,7 +1727,7 @@ pub fn drain_generation_queue(
             break;
         }
         if front_is_mm || max_slots <= 1 || (q_len == 1 && !front_is_sampled_cuda) {
-            let item = queue.lock().unwrap().pop_front().unwrap();
+            let Some(item) = pop_next(&eng, queue, queue_policy_sjf() && !front_is_mm) else { continue };
             if item.tx.is_closed() || item.cancel.load(std::sync::atomic::Ordering::Acquire) {
                 continue;
             }
@@ -2058,5 +2092,26 @@ pub fn drain_generation_queue(
                 active = next_active;
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod queue_order_tests {
+    use super::pick_next;
+
+    #[test]
+    fn least_uncached_goes_first() {
+        assert_eq!(pick_next(&[30_000, 1_200, 9_000]), Some(1));
+    }
+
+    #[test]
+    fn ties_go_to_the_earliest_queued() {
+        assert_eq!(pick_next(&[500, 500, 800]), Some(0));
+    }
+
+    #[test]
+    fn empty_queue_picks_nothing() {
+        assert_eq!(pick_next(&[]), None);
     }
 }
