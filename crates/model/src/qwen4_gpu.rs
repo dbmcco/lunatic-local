@@ -2960,9 +2960,14 @@ impl Qwen4Gpu {
     }
 
     /// Tokens of `prompt` a restore would reuse right now (CPU only; what `restore_prefix_or_reset` would pick).
-    /// The server ranks queued requests by `prompt.len() - reusable_prefix_len(prompt)`.
+    /// The server ranks queued requests by `prompt.len() - reusable_prefix_len_with_mtp(prompt, use_mtp)`.
     pub fn reusable_prefix_len(&self, prompt: &[u32]) -> usize {
-        self.best_prefix(prompt, self.has_mtp).map(|(_, l)| l).unwrap_or(0)
+        let need_mtp = self.dflash2.is_none() && self.has_mtp && self.batch_m >= 2;
+        self.reusable_prefix_len_with_mtp(prompt, need_mtp)
+    }
+
+    pub fn reusable_prefix_len_with_mtp(&self, prompt: &[u32], need_mtp: bool) -> usize {
+        self.best_prefix(prompt, need_mtp).map(|(_, l)| l).unwrap_or(0)
     }
 
     /// Restore the longest valid cached prefix of `prompt` (`<= prompt.len()`, allowing `l == prompt.len()`
