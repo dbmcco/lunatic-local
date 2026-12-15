@@ -346,7 +346,7 @@ async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Bod
     let h = req.headers();
     let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
     let who = get("x-gw-agent").or(get("user-agent"));
-    let batch = crate::is_batch_agent(who, &crate::batch_agents());
+    let batch = crate::request_is_batch(get("x-gw-agent"), get("user-agent"), &crate::batch_agents());
     let agent: String = who.unwrap_or("-").chars().map(|c| if c.is_whitespace() { '_' } else { c }).collect();
     REQUEST_AGENT.scope(agent, REQUEST_BATCH.scope(batch, handle_request(ctx, req))).await
 }

@@ -1714,7 +1714,7 @@ mod done_line_tests {
 }
 
 /// Is this caller batch? `list` is comma-separated names (`LUNATIC_BATCH_AGENTS`); one `*` in an entry matches any
-/// run of characters (`curl/*`, `companion-*-check`). The caller is its `x-gw-agent` header, else its user-agent.
+/// run of characters (`curl/*`, `companion-*-check`). `request_is_batch` applies it to a request's `x-gw-agent`.
 /// Empty list: every caller is interactive.
 pub fn is_batch_agent(agent: Option<&str>, list: &str) -> bool {
     let Some(a) = agent else { return false };
@@ -1785,13 +1785,38 @@ mod anchor_point_tests {
     }
 }
 
+/// Is this request batch? A caller that names itself (`x-gw-agent`) is matched against `list` (`is_batch_agent`);
+/// one that doesn't is batch whenever there is a list, whatever its user-agent: interactive priority is for the
+/// router's named callers only. An empty list switches batch off, and every caller is served alike.
+pub fn request_is_batch(gw_agent: Option<&str>, user_agent: Option<&str>, list: &str) -> bool {
+    let _ = user_agent; // names the caller in the log only; it never earns interactive priority
+    match gw_agent {
+        Some(a) => is_batch_agent(Some(a), list),
+        None => list.split(',').any(|e| !e.trim().is_empty()),
+    }
+}
+
 pub fn batch_agents() -> String {
     std::env::var("LUNATIC_BATCH_AGENTS").unwrap_or_default()
 }
 
 #[cfg(test)]
 mod batch_agent_tests {
-    use super::is_batch_agent;
+    use super::{is_batch_agent, request_is_batch};
+
+    #[test]
+    fn a_caller_without_a_name_is_batch_once_there_is_a_batch_list() {
+        // 15 Dec: a pi client sent no x-gw-agent; its user-agent (pi/1.10.0 ...) matched nothing, so 10k-token test
+        // prompts ran at his companions' priority. Only the router's named callers may be interactive.
+        let list = "qwen4-local,curl/*";
+        assert!(request_is_batch(None, Some("pi/1.10.0 (darwin; node/v24.22.2; arm64)"), list));
+        assert!(request_is_batch(None, None, list));
+        assert!(!request_is_batch(Some("companion-vera"), Some("pi/1.10.0"), list)); // named: the list decides
+        assert!(request_is_batch(Some("qwen4-local"), None, list));
+        assert!(request_is_batch(Some("curl/anchorcheck"), Some("Python-urllib/3.12"), list));
+        // No batch list: the feature is off and every caller is served alike, named or not.
+        assert!(!request_is_batch(None, Some("pi/1.10.0"), ""));
+    }
 
     #[test]
     fn names_match_exactly_or_by_star_prefix() {
