@@ -3468,6 +3468,48 @@ fn qwen4_issue27_ud_q6k_xl_gt80_gt512_prefill_and_q8_hc_mtp_parity() -> Result<(
     })?;
     assert_eq!(mtp_b2_out, no_draft_out, "Issue #27 UD-Q6_K_XL MTP (batch_m=2) diverged from --no-draft");
 
+    // Exact verify on the Q8 hyper-connection fixture (Astra, 14 Dec): the toy model's HC down is BF16, so only this
+    // fixture (Q8 output_hc_down 8192x256, like the real model's 260x8192 HC down) guards the Q8 shape switch.
+    // EXACT_VERIFY_TEST_MODE: "" (both switches: must be exact), "shape_off" (safe math only), "fast" (shape only).
+    // The two partial modes are for red checks in separate processes; they are expected to fail.
+    {
+        let mode = std::env::var("EXACT_VERIFY_TEST_MODE").unwrap_or_default();
+        if mode == "shape_off" {
+            std::env::remove_var("QWEN4_EXACT_VERIFY");
+        } else {
+            std::env::set_var("QWEN4_EXACT_VERIFY", "1");
+        }
+        if mode == "fast" {
+            std::env::remove_var("LUNATIC_MTL_MATH");
+        } else {
+            std::env::set_var("LUNATIC_MTL_MATH", "safe");
+        }
+        std::env::set_var("QWEN4_DEBUG_LAYER_DUMP", "1");
+        let mut ex = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 1024, 2, None, true)?;
+        for k in ["QWEN4_EXACT_VERIFY", "LUNATIC_MTL_MATH", "QWEN4_DEBUG_LAYER_DUMP"] {
+            std::env::remove_var(k);
+        }
+        let hcd = cfg.hc_dim() as usize;
+        let prompt: Vec<u32> = (0..24u32).map(|i| (i * 29 + 5) % 200).collect();
+        let (logits, _) = ex.eval_logits(&gpu, &prompt)?;
+        let mut tok = logits.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0 as u32;
+        let mut pos = prompt.len() as u32;
+        for step in 0..4 {
+            let (v, _) = ex.step_verify_slice(&gpu, &[tok, tok], pos, None)?;
+            let (_, m2) = ex.debug_layer_dump(&gpu)?;
+            let (a, _) = ex.step(&gpu, tok, pos)?;
+            let (m1, _) = ex.debug_layer_dump(&gpu)?;
+            for il in 0..cfg.n_layer() as usize {
+                let x = &m1[il * hcd..(il + 1) * hcd];
+                let y = &m2[il * 2 * hcd..il * 2 * hcd + hcd];
+                let differ = x.iter().zip(y).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+                assert_eq!(differ, 0, "exact verify ({mode:?}) step {step}: block {il} residual differs in {differ}/{hcd}");
+            }
+            assert_eq!(a, v[0], "exact verify step {step}: next token differs");
+            tok = a;
+            pos += 1;
+        }
+    }
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
@@ -3575,8 +3617,13 @@ fn qwen4_exact_verify_rows_match_m1_bit_for_bit() -> Result<()> {
 #[test]
 fn qwen4_greedy_routes_prefill_identically_around_the_fast_prefill_threshold() -> Result<()> {
     let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    std::env::set_var("QWEN4_EXACT_VERIFY", "1");
-    std::env::set_var("LUNATIC_MTL_MATH", "safe");
+    if std::env::var("EXACT_VERIFY_TEST_OFF").as_deref() == Ok("1") {
+        std::env::remove_var("QWEN4_EXACT_VERIFY");
+        std::env::remove_var("LUNATIC_MTL_MATH");
+    } else {
+        std::env::set_var("QWEN4_EXACT_VERIFY", "1");
+        std::env::set_var("LUNATIC_MTL_MATH", "safe");
+    }
     let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_route_prefill")? else { return Ok(()) };
     let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
     let cfg = Qwen4Config::from_gguf(&g)?;
