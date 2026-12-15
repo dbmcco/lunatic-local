@@ -11,12 +11,30 @@ use quant::Canonical;
 use vk::{Buf, Gpu, Item, Pipe, RecordedCmd};
 
 pub const PF_CHUNK: usize = 2048;
+pub const IDX_RAW_RING: usize = 4096;
 const PF_SPLIT_K: u32 = 4;
 const PF_MOE_BN_TINY: u32 = 16;
 const PF_MOE_BN_SMALL: u32 = 32;
 const PF_MOE_BN_LARGE: u32 = 64;
 const PF_MOE_16_THRESH: usize = 64;
 const PF_MOE_64_THRESH: usize = 768;
+
+/// Effective prefill chunk buffer capacity (`PF_CHUNK = 2048` default; `QWEN4_PF_NCAP=64..=4096` overrides).
+pub fn pf_ncap() -> usize {
+    std::env::var("QWEN4_PF_NCAP")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&v| (64..=IDX_RAW_RING).contains(&v))
+        .unwrap_or(PF_CHUNK)
+}
+
+/// Cap a prefill chunk starting at `pos` so `PF_OP_IDX_K_POOL` Pass 0 never wraps the `4096`-slot
+/// `i_idx_raw` ring onto unpooled `(pos & 3)` tail tokens before Pass 1 pools block `pos >> 2`.
+/// At `QWEN4_PF_NCAP=4096` and `pos % 4 != 0`, chunk 0 runs `4096 - (pos & 3)` (`4093..=4095`),
+/// aligning all subsequent chunks to `pos % 4 == 0` (`4096`).
+pub fn safe_idx_ring_chunk(pos: usize, want: usize) -> usize {
+    want.min(IDX_RAW_RING - (pos & 3))
+}
 
 /// Grouped-MoE tile width (tokens per expert tile) for an `n`-token prefill chunk.
 /// `QWEN4_MOE_BN=16|32|64` overrides it for tuning (16 only where the BN=16 pipelines exist: macOS).
@@ -187,9 +205,7 @@ impl Qwen4Prefill {
         let nk = cfg.n_group as usize;
         let d_state = cfg.d_state as usize;
         // QWEN4_PF_NCAP raises the chunk buffer size above PF_CHUNK (tuning; scratch grows linearly).
-        let pf_chunk = std::env::var("QWEN4_PF_NCAP").ok().and_then(|s| s.parse::<usize>().ok())
-            .filter(|&v| (64..=4096).contains(&v)).unwrap_or(PF_CHUNK);
-        let n_cap = (ctx as usize).min(pf_chunk).max(64);
+        let n_cap = (ctx as usize).min(pf_ncap()).max(64);
 
         let mut bufs: Vec<Buf> = Vec::new();
         let mut pipes: Vec<Pipe> = Vec::new();
@@ -1193,6 +1209,20 @@ mod moe_bn_tests {
         } else {
             assert_eq!(moe_bn_for(769), PF_MOE_BN_LARGE);
             assert_eq!(moe_bn_for(2048), PF_MOE_BN_LARGE);
+        }
+    }
+
+    #[test]
+    fn idx_raw_ring_guard_prevents_unaligned_4096_wrap_and_realigns() {
+        assert_eq!(safe_idx_ring_chunk(0, 2048), 2048);
+        assert_eq!(safe_idx_ring_chunk(33_001, 2048), 2048);
+        assert_eq!(safe_idx_ring_chunk(0, 4096), 4096);
+        for rem_mod in 1..=3 {
+            let pos0 = 33_000 + rem_mod;
+            let c0 = safe_idx_ring_chunk(pos0, 4096);
+            assert_eq!(c0, 4096 - rem_mod);
+            assert_eq!((pos0 + c0) & 3, 0, "chunk 0 must realign subsequent chunks to 4-token boundary");
+            assert_eq!(safe_idx_ring_chunk(pos0 + c0, 4096), 4096);
         }
     }
 }
