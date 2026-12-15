@@ -1648,6 +1648,37 @@ pub fn is_batch_agent(agent: Option<&str>, list: &str) -> bool {
     })
 }
 
+/// Message starts (`<|im_start|>` positions) where an interactive prompt's prefill saves a recurrent anchor: the first
+/// two (in a Qwen4 prompt, the reasoning-effort line, then the system prompt and tools: so the second is where the
+/// fixed opening ends) and the last three (her last reply's end, the context message, his newest message). A follow-up
+/// turn or a new chat with the same opening then resumes exactly there instead of at the last 2,048-token chunk end.
+pub fn anchor_points(ids: &[u32], im_start: u32) -> Vec<usize> {
+    let starts: Vec<usize> = ids.iter().enumerate().filter(|&(i, &t)| i > 0 && t == im_start).map(|(i, _)| i).collect();
+    let mut pts: Vec<usize> = starts.iter().take(2).chain(starts.iter().rev().take(3)).copied().collect();
+    pts.sort_unstable();
+    pts.dedup();
+    pts
+}
+
+#[cfg(test)]
+mod anchor_point_tests {
+    use super::anchor_points;
+
+    #[test]
+    fn first_two_and_last_three_message_starts() {
+        let s = 7u32;
+        // effort line, system+tools, then 5 history messages and the generation prompt: starts at 0,3,9,12,15,18,21,24.
+        let mut ids = vec![1u32; 26];
+        for p in [0, 3, 9, 12, 15, 18, 21, 24] {
+            ids[p] = s;
+        }
+        assert_eq!(anchor_points(&ids, s), vec![3, 9, 18, 21, 24]);
+        // Short prompts: overlap collapses, position 0 is never a point.
+        assert_eq!(anchor_points(&[s, 1, 1, s, 1, s], s), vec![3, 5]);
+        assert!(anchor_points(&[1, 1, 1], s).is_empty());
+    }
+}
+
 pub fn batch_agents() -> String {
     std::env::var("LUNATIC_BATCH_AGENTS").unwrap_or_default()
 }
@@ -1806,9 +1837,16 @@ pub fn drain_generation_queue(
                 continue;
             }
             #[cfg(feature = "vulkan")]
+            let im_start = eng.tok.special_id(crate::qwen4_chat::IM_START);
+            #[cfg(feature = "vulkan")]
             if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
                 q4.set_cancel_flag(Some(item.cancel.clone()));
                 q4.set_request_batch(item.batch);
+                // Interactive prompts anchor at message starts; batch prompts keep the plain chunking (and numerics).
+                q4.set_anchor_points(match (item.batch, im_start) {
+                    (false, Some(s)) => anchor_points(&item.ids, s),
+                    _ => Vec::new(),
+                });
                 q4.set_yield_probe(if preempt_prefill() && item.mm.is_none() { yield_probe.clone() } else { None });
             }
             if item.first_cached.is_none() {
@@ -1872,6 +1910,7 @@ pub fn drain_generation_queue(
                 q4.set_cancel_flag(None);
                 q4.set_yield_probe(None);
                 q4.set_request_batch(false);
+                q4.set_anchor_points(Vec::new());
             }
             let yielded = matches!(&res, Err(e) if e.downcast_ref::<model::qwen4_gpu::Yielded>().is_some());
             let client_gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
