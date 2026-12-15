@@ -176,6 +176,11 @@ struct SrvCtx {
     worker_active: AtomicBool,
 }
 
+/// The queued prompts a running prefill compares itself with at chunk ends (multimodal requests never count).
+fn queued_prompts(ctx: Arc<SrvCtx>) -> model::qwen4_gpu::YieldProbe {
+    Arc::new(move || ctx.queue.lock().unwrap().iter().filter(|r| r.mm.is_none()).map(|r| r.ids.clone()).collect())
+}
+
 impl SrvCtx {
     fn new(engine: SharedEngine, default_effort: Option<String>) -> Arc<Self> {
         let (tok, model_name, max_model_len, dialect, supports_vision, is_qwen4, extra_stops) = {
@@ -956,6 +961,7 @@ fn enqueue_prepared(
         prediction_tokens: prepared.prediction_tokens,
         shadow_views: prepared.shadow_views,
         cached_out: Some(cached_tokens),
+        first_cached: None,
         cancel,
         max_new,
         sample,
@@ -970,7 +976,7 @@ fn enqueue_prepared(
         let ctx_w = ctx.clone();
         tokio::task::spawn_blocking(move || {
             loop {
-                drain_generation_queue(&ctx_w.engine, &ctx_w.queue);
+                drain_generation_queue(&ctx_w.engine, &ctx_w.queue, Some(queued_prompts(ctx_w.clone())));
                 ctx_w.worker_active.store(false, Ordering::Release);
                 if ctx_w.queue.lock().unwrap().is_empty() {
                     break;

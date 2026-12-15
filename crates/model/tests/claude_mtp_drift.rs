@@ -321,3 +321,89 @@ fn m_row_pass_cost() -> Result<()> {
     }
     Ok(())
 }
+
+/// Identity gate for prefill yields (qwen4-local DESIGN-interleave §7): a request that yields at prefill chunk ends,
+/// with a different, longer request run between each yield and its resume (so the resume really copies from the
+/// bank), emits exactly the tokens it emits with no yields. Two yields on one request; tails under 8 tokens; MTP
+/// exact on and off. Chunks are 512 tokens here so the gate runs quickly; reference and yield runs use the same size.
+///   QWEN4_EXACT_VERIFY=1 QWEN4_GGUF=<gguf> MTP_IDS=<json ids> YIELD_MTP=0|1 [YIELD_NEW=96]
+#[test]
+#[ignore = "requires Qwen4 weights and exclusive GPU access"]
+fn prefill_yield_identity() -> Result<()> {
+    use model::qwen4_gpu::Yielded;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    let path = PathBuf::from(std::env::var("QWEN4_GGUF")?);
+    let base: Vec<u32> = serde_json::from_str(&std::fs::read_to_string(std::env::var("MTP_IDS")?)?)?;
+    let n_new: usize = std::env::var("YIELD_NEW").ok().map(|s| s.parse()).transpose()?.unwrap_or(96);
+    std::env::set_var("QWEN4_YIELD_MARGIN", "0");
+    let mk = |rot: usize, n: usize| -> Vec<u32> { base.iter().copied().cycle().skip(rot).take(n).collect() };
+    let a = mk(0, 4 * 512 + 5); // chunk ends at 512..2048, then a 5-token tail (M=1 steps)
+    let b = mk(7, 6 * 512 + 300); // longer, different
+    let c = mk(211, 5 * 512 + 3);
+    assert!(a[0] != b[0] && a[0] != c[0], "prompts must not share a prefix");
+    let g = Gguf::open(&path)?;
+    let sc = Sidecar::open(&path.with_extension("qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let gpu = Gpu::new()?;
+    let new_eng = || -> Result<Qwen4Gpu> {
+        let mut e = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 16384, 8, None, true, None, 8)?; // 8 banks, as served
+        e.set_prefill_chunk_cap(Some(512));
+        Ok(e)
+    };
+    // Serve's sequence: restore the longest saved prefix, generate from the rest. Returns (outcome, restored prefix).
+    let gen = |e: &mut Qwen4Gpu, p: &[u32], mtp: bool| -> (Result<Vec<u32>>, usize) {
+        let restored = match e.restore_prefix_or_reset(&gpu, p, mtp) {
+            Ok(r) => r,
+            Err(err) => return (Err(err), 0),
+        };
+        let mut out = Vec::new();
+        let mut sink = |t: u32| {
+            out.push(t);
+            true
+        };
+        let r = if mtp {
+            e.generate_stream_mtp(&gpu, &p[restored..], n_new, 1, &mut sink).map(|_| ())
+        } else {
+            e.generate_stream(&gpu, &p[restored..], n_new, None, &mut sink).map(|_| ())
+        };
+        (r.map(|_| out), restored)
+    };
+    let yielded_at = |r: Result<Vec<u32>>| -> Option<usize> { r.err().and_then(|e| e.downcast_ref::<Yielded>().map(|y| y.pos)) };
+
+    // One MTP mode per process (YIELD_MTP=0 or 1): a third engine in one process doesn't get its memory back in time.
+    let mtp = std::env::var("YIELD_MTP").map(|v| v == "1").unwrap_or(false);
+    {
+        let mut e = new_eng()?;
+        assert!(!mtp || e.has_mtp, "MTP block not loaded");
+        let ra = gen(&mut e, &a, mtp).0?;
+        let rb = gen(&mut e, &b, mtp).0?;
+        let rc = gen(&mut e, &c, mtp).0?;
+        drop(e);
+
+        let mut e = new_eng()?;
+        let force = Arc::new(AtomicBool::new(false));
+        let f2 = force.clone();
+        e.set_yield_probe(Some(Arc::new(move || if f2.load(Ordering::Acquire) { vec![vec![1u32; 16]] } else { vec![] })));
+        force.store(true, Ordering::Release);
+        let (r, rest0) = gen(&mut e, &a, mtp);
+        assert_eq!((yielded_at(r), rest0), (Some(512), 0), "mtp={mtp}: first yield");
+        force.store(false, Ordering::Release);
+        assert_eq!(gen(&mut e, &b, mtp).0?, rb, "mtp={mtp}: B between yields");
+        force.store(true, Ordering::Release);
+        e.release_park(&a);
+        let (r, rest1) = gen(&mut e, &a, mtp);
+        assert_eq!((yielded_at(r), rest1), (Some(1024), 512), "mtp={mtp}: second yield resumes at the first");
+        force.store(false, Ordering::Release);
+        assert_eq!(gen(&mut e, &c, mtp).0?, rc, "mtp={mtp}: C between yields");
+        e.release_park(&a);
+        let (r, rest2) = gen(&mut e, &a, mtp);
+        assert_eq!(rest2, 1024, "mtp={mtp}: final resume restores the second yield point");
+        let out = r?;
+        let first_diff = out.iter().zip(&ra).position(|(x, y)| x != y);
+        assert_eq!(out, ra, "mtp={mtp}: yielded A differs from A alone (first difference at {first_diff:?})");
+        assert_eq!((e.yields_taken, e.yields_unacked), (2, 0), "mtp={mtp}: yield counts");
+        eprintln!("mtp={mtp}: A identical over {} tokens after 2 yields; B, C identical", out.len());
+    }
+    Ok(())
+}

@@ -657,12 +657,36 @@ enum AnchorBank {
     Bank(usize),
 }
 
+/// Returned (as the error) by prefill when it yields at a chunk end: the prompt's first `pos` tokens are saved to a
+/// pinned history bank, and running the same prompt again resumes there through `restore_prefix_or_reset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Yielded {
+    pub pos: usize,
+}
+impl std::fmt::Display for Yielded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "prefill yielded at {} tokens", self.pos)
+    }
+}
+impl std::error::Error for Yielded {}
+
+/// Lists the prompts waiting in the server's queue (multimodal ones left out); consulted at prefill chunk ends.
+pub type YieldProbe = std::sync::Arc<dyn Fn() -> Vec<Vec<u32>> + Send + Sync>;
+
+/// A queued prompt must have this many fewer uncached tokens than the running prefill's remainder before the
+/// running prefill yields to it (`QWEN4_YIELD_MARGIN`, default 1024: about a second of long-context prefill).
+fn yield_margin() -> usize {
+    std::env::var("QWEN4_YIELD_MARGIN").ok().and_then(|s| s.parse().ok()).unwrap_or(1024)
+}
+
 struct PrefixSlot {
     bank: AnchorBank,
     tokens: Vec<u32>,
     has_mtp: bool,
     has_df2: bool,
     is_periodic: bool,
+    /// A parked request's yield point (prefill yield): never evicted, nor its bank, until `release_park`.
+    pinned: bool,
     last_used_tick: u64,
     i_gdn: usize,
     i_gconv: usize,
@@ -865,6 +889,10 @@ pub struct Qwen4Gpu {
     scratch_res_in: Vec<f32>,
     scratch_ple_in: Vec<f32>,
     cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    yield_probe: Option<YieldProbe>,
+    /// Prefill yields taken, and yields skipped because the save wasn't acknowledged (logged by the server).
+    pub yields_taken: u64,
+    pub yields_unacked: u64,
     pub ple_io_secs: f64,
     pub elide_barriers: bool,
 }
@@ -2373,6 +2401,7 @@ impl Qwen4Gpu {
                 has_mtp: false,
                 has_df2: false,
                 is_periodic: false,
+                pinned: false,
                 last_used_tick: 0,
                 i_gdn,
                 i_gconv,
@@ -2469,6 +2498,9 @@ impl Qwen4Gpu {
             scratch_res_in: Vec::with_capacity(m_cap * hc_dim),
             scratch_ple_in: Vec::with_capacity(m_cap * ple_dim),
             cancel_flag: None,
+            yield_probe: None,
+            yields_taken: 0,
+            yields_unacked: 0,
             ple_io_secs: 0.0,
             elide_barriers: true,
         };
@@ -2756,6 +2788,7 @@ impl Qwen4Gpu {
                 .prefix_slots
                 .iter()
                 .enumerate()
+                .filter(|(_, s)| !s.pinned)
                 .filter(|(_, s)| match s.bank {
                     AnchorBank::Bank(bi) => bank_counts[bi] >= 2,
                     AnchorBank::PendingLive | AnchorBank::Unbanked => true,
@@ -2768,14 +2801,14 @@ impl Qwen4Gpu {
                 .prefix_slots
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, s)| s.last_used_tick)
+                .min_by_key(|(_, s)| (s.pinned, s.last_used_tick))
                 .map(|(i, _)| i)
                 .unwrap_or(0);
         }
         self.prefix_slots
             .iter()
             .enumerate()
-            .min_by_key(|(_, s)| (!s.is_periodic, s.last_used_tick))
+            .min_by_key(|(_, s)| (s.pinned, !s.is_periodic, s.last_used_tick))
             .map(|(i, _)| i)
             .unwrap_or_else(|| {
                 let s = self.next_prefix_evict % self.prefix_slots.len();
@@ -2812,6 +2845,7 @@ impl Qwen4Gpu {
                 let s = &self.prefix_slots[own[k].1];
                 ((!s.is_periodic, own[k + 1].0 - prev, s.last_used_tick), own[k].1)
             })
+            .filter(|&(_, i)| !self.prefix_slots[i].pinned)
             .min_by_key(|&(key, _)| key)
             .map(|(_, i)| i)
     }
@@ -2945,7 +2979,7 @@ impl Qwen4Gpu {
                 .map(|(bi, b)| (bi, b.tokens.len()));
             if let Some(plan) = pure_ext {
                 Some(plan)
-            } else if let Some(bi) = self.live_bank_idx.filter(|&bi| {
+            } else if let Some(bi) = self.live_bank_idx.filter(|&bi| !self.pinned_bank(bi)).filter(|&bi| {
                 let r = self.live_restored_len;
                 let b = &self.attn_banks[bi];
                 r >= 16
@@ -2969,7 +3003,7 @@ impl Qwen4Gpu {
                                 self.attn_banks
                                     .iter()
                                     .enumerate()
-                                    .filter(|(i, _)| Some(*i) != self.live_bank_idx)
+                                    .filter(|(i, _)| Some(*i) != self.live_bank_idx && !self.pinned_bank(*i))
                                     .min_by_key(|(_, b)| b.last_used_tick)
                                     .map(|(i, _)| i)
                             })
@@ -2979,7 +3013,7 @@ impl Qwen4Gpu {
                         self.attn_banks
                             .iter()
                             .enumerate()
-                            .min_by_key(|(_, b)| b.last_used_tick)
+                            .min_by_key(|(i, b)| (self.pinned_bank(*i), b.last_used_tick))
                             .map(|(i, _)| i)
                             .unwrap_or(0)
                     });
@@ -3698,6 +3732,17 @@ impl Qwen4Gpu {
                 let _ = self.save_periodic_prefill_anchor(gpu, with_mtp && self.has_mtp);
                 last_periodic_pos = pos;
             }
+            // Prefill yield (DESIGN-interleave §7): only at a chunk end, before any token is emitted, and only with a
+            // hard save acknowledgement; otherwise carry on. Resume restores exactly here, so chunk boundaries match.
+            if is_middle_chunk && self.should_yield(prompt.len() - off) {
+                match self.yield_save(gpu, with_mtp)? {
+                    Some(at) => {
+                        self.yields_taken += 1;
+                        return Err(Yielded { pos: at }.into());
+                    }
+                    None => self.yields_unacked += 1,
+                }
+            }
         }
 
         // Compute logits + argmax ONLY for the final prompt token (already copied to i_res_hc[0]!)
@@ -3718,6 +3763,60 @@ impl Qwen4Gpu {
         if let Some(ref mut pf) = self.prefill {
             pf.set_chunk_override(cap);
         }
+    }
+
+    /// Prefill yields on (`Some`) or off (`None`). See `Yielded`.
+    pub fn set_yield_probe(&mut self, probe: Option<YieldProbe>) {
+        self.yield_probe = probe;
+    }
+
+    /// Unpin every parked yield point that is a prefix of `prompt` (call before running or dropping a parked request).
+    pub fn release_park(&mut self, prompt: &[u32]) {
+        for a in &mut self.prefix_slots {
+            if a.pinned && a.tokens.len() <= prompt.len() && prompt[..a.tokens.len()] == a.tokens[..] {
+                a.pinned = false;
+            }
+        }
+    }
+
+    fn pinned_bank(&self, bi: usize) -> bool {
+        self.prefix_slots.iter().any(|a| a.pinned && a.bank == AnchorBank::Bank(bi))
+    }
+
+    fn pinned_bank_count(&self) -> usize {
+        (0..self.attn_banks.len()).filter(|&bi| self.pinned_bank(bi)).count()
+    }
+
+    /// At a chunk end with `own_remaining` prompt tokens left: yield if some queued prompt has fewer uncached tokens by
+    /// the margin, and a bank is left for it (parked + running + one free <= banks).
+    fn should_yield(&self, own_remaining: usize) -> bool {
+        let Some(probe) = self.yield_probe.as_ref() else { return false };
+        if !self.banked() || self.pinned_bank_count() + 2 >= self.attn_banks.len() {
+            return false;
+        }
+        let margin = yield_margin();
+        probe().iter().any(|p| p.len() - self.reusable_prefix_len(p).min(p.len()) + margin < own_remaining)
+    }
+
+    /// Save the live prefix to a bank for a yield, with a hard acknowledgement: `Some(pos)` only if an anchor now
+    /// holds exactly `tok_hist` in a bank (with MTP state when MTP is in use), and that anchor is pinned.
+    fn yield_save(&mut self, gpu: &Gpu, with_mtp: bool) -> Result<Option<usize>> {
+        let len = self.tok_hist.len();
+        let need_mtp = with_mtp && self.has_mtp;
+        if need_mtp {
+            self.mtp_kv_len = len as u32;
+        }
+        self.save_prefix_ckpt_exact(gpu, with_mtp, None, None)?;
+        let ack = self.prefix_slots.iter().position(|a| {
+            matches!(a.bank, AnchorBank::Bank(_))
+                && a.tokens.len() == len
+                && a.tokens[..] == self.tok_hist[..len]
+                && (!need_mtp || a.has_mtp)
+        });
+        Ok(ack.map(|i| {
+            self.prefix_slots[i].pinned = true;
+            len
+        }))
     }
 
     pub fn set_cancel_flag(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
