@@ -2714,6 +2714,7 @@ impl Qwen4Gpu {
         }
         let ctx = self.ctx_rows();
         let new_cap = grown_bank_capacity(need, ctx);
+        let t_grow = std::time::Instant::now();
         let (kv_b, pool_b) =
             bank_storage_bytes(self.keep[self.i_kv_cache].size, self.keep[self.i_idx_pool].size, ctx, new_cap);
         let kv = gpu.alloc(kv_b)?;
@@ -2744,6 +2745,7 @@ impl Qwen4Gpu {
             }
             gpu.run_items(&items, 1)?;
         }
+        eprintln!("Qwen4: bank {bi} grew {old_cap} -> {new_cap} rows in {} ms", t_grow.elapsed().as_millis());
         let b = &mut self.attn_banks[bi];
         b.kv = kv;
         b.pool = pool;
