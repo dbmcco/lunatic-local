@@ -3973,8 +3973,22 @@ impl Qwen4Gpu {
 
                 let acc = preds[0] == d0;
                 let n_acc = usize::from(acc);
-                let n_kept = n_acc + 1;
                 stats.accepted += n_acc;
+                // Stream d0 BEFORE committing: plain decoding never steps the token a turn ends on (sink stop or the
+                // `max_new`-th token), so d0 is committed only if the turn goes on past it.
+                let mut end = false;
+                let mut keep_d0 = false;
+                if acc {
+                    if emitted >= max_new || !sink(d0) {
+                        stopped = true;
+                        end = true;
+                    } else {
+                        emitted += 1;
+                        keep_d0 = emitted < max_new;
+                        end = !keep_d0;
+                    }
+                }
+                let n_kept = usize::from(keep_d0) + 1;
 
                 self.commit_state(gpu, n_kept)?;
                 for j in 0..n_kept {
@@ -3988,14 +4002,10 @@ impl Qwen4Gpu {
                 let prev_pos = pos;
                 pos += n_kept as u32;
                 self.mtp_kv_len = pos;
-                pending_sync = Some((acc, d0, prev_pos));
+                pending_sync = Some((keep_d0, d0, prev_pos));
 
-                if acc {
-                    if emitted >= max_new || !sink(d0) {
-                        stopped = true;
-                        break;
-                    }
-                    emitted += 1;
+                if end {
+                    break;
                 }
                 if emitted >= max_new {
                     break;
@@ -4702,7 +4712,20 @@ impl Qwen4Gpu {
             }
 
             stats.accepted += n_acc;
-            let n_kept = 1 + n_acc; // `verify_in[0..n_kept]` are now permanently committed at `cur_pos..cur_pos+n_kept`!
+            // Stream accepted drafts BEFORE committing: a turn that ends on one of them (sink stop or the
+            // `max_new`-th token) commits only what plain decoding would have stepped, i.e. every emitted token but
+            // the last. Otherwise the turn anchor lands past plain's and the next request prefills from elsewhere.
+            let mut stop = false;
+            let mut n_emitted_drafts = 0usize;
+            for &dt in &drafts[..n_acc] {
+                gen_tokens += 1;
+                if !sink(dt) || gen_tokens >= max_new {
+                    stop = true;
+                    break;
+                }
+                n_emitted_drafts += 1;
+            }
+            let n_kept = 1 + n_emitted_drafts; // `verify_in[0..n_kept]` are now permanently committed at `cur_pos..cur_pos+n_kept`!
             stats.verify_secs += self.commit_state(gpu, n_kept)?;
             if let Some(ref df2) = self.dflash2 {
                 stats.inject_secs += df2.commit_staged_taps(gpu, n_kept, cur_pos)?;
@@ -4734,15 +4757,7 @@ impl Qwen4Gpu {
                 df2.observe_tokens(gpu, sc, &[bonus_tok])?;
             }
 
-            // Stream out accepted draft tokens `drafts[0..n_acc]` + `bonus_tok` BEFORE post-verify MTP sync!
-            let mut stop = false;
-            for &dt in &drafts[..n_acc] {
-                gen_tokens += 1;
-                if !sink(dt) || gen_tokens >= max_new {
-                    stop = true;
-                    break;
-                }
-            }
+            // Stream out `bonus_tok` (accepted drafts went out before the commit) BEFORE post-verify MTP sync!
             if !stop && gen_tokens < max_new {
                 gen_tokens += 1;
                 if !sink(bonus_tok) {

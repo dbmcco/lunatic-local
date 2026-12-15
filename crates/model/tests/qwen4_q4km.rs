@@ -3534,3 +3534,49 @@ fn qwen4_greedy_routes_prefill_identically_around_the_fast_prefill_threshold() -
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+/// A speculative turn must end with the state plain decoding has: every emitted token stepped except the last one.
+/// The spec loop committed accepted drafts before streaming them, so a stop inside an accepted burst left the stop
+/// token (and drafts after it) in the state; the turn anchor, and the next request's restore point, landed later
+/// than plain's (8x6, 14 Dec: 33,020 vs 33,018), and the next prefill split differently. Predictions taken from the
+/// plain output force accepted bursts.
+#[test]
+fn qwen4_spec_turn_anchor_lands_where_plain_decoding_stops() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_turn_anchor")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut plain = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 2, None, false, None, 2)?;
+    let mut spec = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 8, None, true, None, 2)?;
+    let prompt: Vec<u32> = (0..40u32).map(|i| (i * 13 + 1) % 140).collect();
+    let mut full = Vec::new();
+    plain.reset_state(&gpu)?;
+    plain.generate_stream(&gpu, &prompt, 24, None, &mut |t| {
+        full.push(t);
+        true
+    })?;
+    let query: Vec<u32> = prompt.iter().chain(&full).copied().chain([7u32]).collect();
+    let mut accepted = 0;
+    for max_new in 1..=12usize {
+        let mut out_p = Vec::new();
+        plain.reset_state(&gpu)?;
+        plain.generate_stream(&gpu, &prompt, max_new, None, &mut |t| {
+            out_p.push(t);
+            true
+        })?;
+        let hit_p = plain.restore_prefix_or_reset(&gpu, &query, false)?;
+        let mut out_s = Vec::new();
+        spec.reset_state(&gpu)?;
+        let st = spec.generate_stream_spec(&gpu, Some(&sc), &prompt, max_new, 1, None, Some(&full), &[], &mut |t| {
+            out_s.push(t);
+            true
+        })?;
+        accepted += st.accepted;
+        let hit_s = spec.restore_prefix_or_reset(&gpu, &query, false)?;
+        assert_eq!(out_s, out_p, "max_new {max_new}: outputs differ");
+        assert_eq!(hit_s, hit_p, "max_new {max_new}: spec turn anchor at {hit_s}, plain at {hit_p}");
+    }
+    assert!(accepted > 0, "no draft was accepted: the test never exercised a stop inside an accepted burst");
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
