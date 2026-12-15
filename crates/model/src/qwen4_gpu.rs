@@ -4100,13 +4100,27 @@ impl Qwen4Gpu {
                 stats.verify_secs += vsecs;
                 stats.rounds += 1;
 
-                // 3. Exact greedy match
+                // 3. Exact greedy match — stream accepted drafts BEFORE committing so a turn that ends on one
+                //    (sink stop or `max_new`-th token) commits only what plain decoding steps!
                 let mut n_acc = 0usize;
                 while n_acc < k_draft && preds[n_acc] == drafts[n_acc] {
                     n_acc += 1;
                 }
                 stats.accepted += n_acc;
-                let n_kept = n_acc + 1;
+                let mut n_emitted_drafts = 0usize;
+                for &dt in &drafts[..n_acc] {
+                    if emitted >= max_new || !sink(dt) {
+                        stopped = true;
+                        break;
+                    }
+                    emitted += 1;
+                    if emitted >= max_new {
+                        stopped = true;
+                        break;
+                    }
+                    n_emitted_drafts += 1;
+                }
+                let n_kept = 1 + n_emitted_drafts;
 
                 // 4. Zero-copy circular commit of target GDN/conv/PLE state
                 self.commit_state(gpu, n_kept)?;
@@ -4120,7 +4134,7 @@ impl Qwen4Gpu {
                     self.tok_hist[p] = batch_toks[j];
                 }
 
-                // Refresh MTP KV for accepted draft positions pos+1 .. pos+n_acc using GPU-side target h copies!
+                // Refresh MTP KV for accepted draft positions pos+1 .. pos+n_emitted_drafts using GPU-side target h copies!
                 for j in 1..n_kept {
                     stats.inject_secs += gpu.submit_recorded(&self.cmd_copy_res_to_mtp[j - 1])?;
                     stats.inject_secs += self.mtp_catchup_staged(gpu, batch_toks[j], pos + j as u32)?;
@@ -4131,14 +4145,7 @@ impl Qwen4Gpu {
                 pos += n_kept as u32;
                 self.mtp_kv_len = pos;
 
-                // 5. Emit accepted draft tokens + bonus target token
-                for j in 0..n_acc {
-                    if emitted >= max_new || !sink(drafts[j]) {
-                        stopped = true;
-                        break;
-                    }
-                    emitted += 1;
-                }
+                // 5. Emit bonus target token (accepted drafts went out before the commit)
                 if stopped || emitted >= max_new {
                     break;
                 }
@@ -4356,7 +4363,7 @@ impl Qwen4Gpu {
             }
         } else {
             let raw_pred: u32;
-            let chosen = if self.prefill.is_some() && prompt.len() >= 8 {
+            let chosen = if self.prefill.is_some() && prompt.len() >= 16 {
                 let (pred, _) = self.prefill_fast(gpu, prompt, use_mtp)?;
                 raw_pred = pred;
                 if greedy {
@@ -4754,7 +4761,9 @@ impl Qwen4Gpu {
 
             if let (Some(ref mut df2), Some(sc)) = (&mut self.dflash2, sc_tgt) {
                 df2.observe_tokens(gpu, sc, &verify_in[1..n_kept])?;
-                df2.observe_tokens(gpu, sc, &[bonus_tok])?;
+                if !stop && gen_tokens < max_new {
+                    df2.observe_tokens(gpu, sc, &[bonus_tok])?;
+                }
             }
 
             // Stream out `bonus_tok` (accepted drafts went out before the commit) BEFORE post-verify MTP sync!
