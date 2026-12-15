@@ -182,13 +182,15 @@ struct SrvCtx {
 fn openings_body(ctx: &SrvCtx) -> Value {
     let eng = ctx.engine.lock().unwrap();
     let im_start = eng.tok.special_id(crate::qwen4_chat::IM_START);
+    // The role token after `<|im_start|>` in a system message ("system\n" splits as "system", "\n").
+    let system = eng.tok.encode_ordinary("system").ok().filter(|v| v.len() == 1).map(|v| v[0]);
     #[allow(unused_mut)]
     let mut list: Vec<Value> = Vec::new();
     #[cfg(feature = "vulkan")]
-    if let (Some(s), crate::Backend::Vulkan { graph: crate::ModelGraph::Qwen4(q4, _), .. }) = (im_start, &eng.backend) {
-        list = q4.openings(4, s).into_iter().map(|(a, ids)| json!({ "agent": a, "ids": ids })).collect();
+    if let (Some(s), Some(sys), crate::Backend::Vulkan { graph: crate::ModelGraph::Qwen4(q4, _), .. }) = (im_start, system, &eng.backend) {
+        list = q4.openings(4, s, sys).into_iter().map(|(a, ids)| json!({ "agent": a, "ids": ids })).collect();
     }
-    let _ = im_start;
+    let _ = (im_start, system);
     json!({ "openings": list })
 }
 

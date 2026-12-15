@@ -771,19 +771,19 @@ fn chunks_end_at_anchor_points() {
     assert_eq!(split_chunk(0, 300, 2048, &[400]), 300); // beyond the prompt
 }
 
-/// Where a companion's warm-up opening ends, so it never holds his words: at a message start (`starts`, positions of
-/// `<|im_start|>` after 0: the system prompt, then the next messages), no further than the third message's start,
-/// within `lcp` (the prefix two of this companion's conversations share), and taking the third message (a seat's
-/// skill preamble) only if it is at least 512 tokens (a context message or a first line from him is shorter).
-/// With one conversation (`lcp` None) only the system prompt and tools.
-fn opening_end(starts: &[usize], lcp: Option<usize>) -> Option<usize> {
-    let sys_end = *starts.get(1)?;
-    let Some(lcp) = lcp else { return Some(sys_end) };
-    if lcp < sys_end {
+/// Where a companion's warm-up opening ends, so it never holds his words: at the end of the system messages it starts
+/// with (`msgs`: each message's start and whether its role is system; the first holds the effort line and tools).
+/// A role can't tell a seat's preamble from his first line, so no user message is ever included. If two of this
+/// companion's conversations (`lcp`: the prefix they share) differ inside the system part, the opening is the system
+/// messages both share, if that is at least 512 tokens. None when nothing qualifies.
+fn opening_end(msgs: &[(usize, bool)], lcp: Option<usize>) -> Option<usize> {
+    let first_other = msgs.iter().position(|&(_, system)| !system)?;
+    if first_other == 0 {
         return None;
     }
-    match starts.get(2) {
-        Some(&third_end) if third_end <= lcp && third_end - sys_end >= 512 => Some(third_end),
+    let sys_end = msgs[first_other].0;
+    match lcp {
+        Some(lcp) if lcp < sys_end => msgs[1..first_other].iter().map(|&(s, _)| s).filter(|&s| s <= lcp && s >= 512).last(),
         _ => Some(sys_end),
     }
 }
@@ -791,15 +791,22 @@ fn opening_end(starts: &[usize], lcp: Option<usize>) -> Option<usize> {
 #[cfg(test)]
 #[test]
 fn openings_stop_before_his_words() {
-    // [effort][system+tools ..19_357][preamble 1_100 ..20_457][his message ..20_480][her reply...]
-    let seat = [3, 19_357, 20_457, 20_480];
-    assert_eq!(opening_end(&seat, Some(20_470)), Some(20_457)); // two chats share system + preamble + a bit of him
-    assert_eq!(opening_end(&seat, Some(25_000)), Some(20_457)); // even if his first line was the same: never past it
-    assert_eq!(opening_end(&seat, None), Some(19_357)); // one conversation: system + tools only
-    // Worker path: [effort][system ..9_800][context message 380 ..10_180][his message]: context is never included.
-    assert_eq!(opening_end(&[3, 9_800, 10_180, 10_200], Some(10_190)), Some(9_800));
-    assert_eq!(opening_end(&[3, 9_800], Some(5_000)), None); // conversations differ inside the system prompt
-    assert_eq!(opening_end(&[3], Some(5_000)), None);
+    // (start, is_system) per message. Seat: [effort+tools ..6_358][system ..21_183][preamble 1_100 ..22_283][his ..][her ..]
+    let seat = [(0, true), (6_358, true), (21_183, false), (22_283, false), (22_300, false)];
+    assert_eq!(opening_end(&seat, None), Some(21_183)); // one conversation: system messages only
+    // A preamble can't be told from his first line by role, so it never comes, however much two chats share.
+    assert_eq!(opening_end(&seat, Some(22_290)), Some(21_183));
+    assert_eq!(opening_end(&seat, Some(30_000)), Some(21_183));
+    // Two conversations differ inside the second system message (fresh context each time): keep the shared one.
+    assert_eq!(opening_end(&seat, Some(9_000)), Some(6_358));
+    assert_eq!(opening_end(&seat, Some(300)), None); // nothing shared worth warming
+    // No system prompt of its own: [effort ..20][his words ..600][her ..]: only the effort line, never his words.
+    let bare = [(0, true), (20, false), (600, false)];
+    assert_eq!(opening_end(&bare, None), Some(20));
+    assert_eq!(opening_end(&bare, Some(700)), Some(20)); // his 580-token line shared by two chats: still not
+    assert_eq!(opening_end(&[(0, false), (900, false)], None), None); // no system message first: nothing
+    // Worker path: [effort+system ..9_800][context message 380 ..10_180][his message]: context is never included.
+    assert_eq!(opening_end(&[(0, true), (9_800, false), (10_180, false), (10_200, false)], Some(10_190)), Some(9_800));
 }
 
 fn anchor_stride(chunk_cap: usize) -> usize {
@@ -3941,7 +3948,7 @@ impl Qwen4Gpu {
     /// The fixed openings (system, tools, a seat's preamble; never his words, see `opening_end`) of the `n` most
     /// recently used interactive callers, for warming them after a restart. A warm-up caller `curl/warm-<name>` counts
     /// as `<name>`. Most recent first.
-    pub fn openings(&self, n: usize, im_start: u32) -> Vec<(String, Vec<u32>)> {
+    pub fn openings(&self, n: usize, im_start: u32, system: u32) -> Vec<(String, Vec<u32>)> {
         let name = |a: &str| a.strip_prefix("curl/warm-").unwrap_or(a).to_string();
         let mut by: Vec<(String, Vec<&AttentionBank>)> = Vec::new();
         let mut banks: Vec<&AttentionBank> = self.attn_banks.iter().filter(|b| !b.tokens.is_empty() && !b.batch && !b.agent.is_empty()).collect();
@@ -3957,9 +3964,10 @@ impl Qwen4Gpu {
             .take(n)
             .filter_map(|(a, v)| {
                 let t = &v[0].tokens;
-                let starts: Vec<usize> = t.iter().enumerate().filter(|&(i, &x)| i > 0 && x == im_start).map(|(i, _)| i).collect();
+                let msgs: Vec<(usize, bool)> =
+                    t.iter().enumerate().filter(|&(_, &x)| x == im_start).map(|(i, _)| (i, t.get(i + 1) == Some(&system))).collect();
                 let lcp = v.get(1).map(|o| t.iter().zip(&o.tokens).take_while(|(x, y)| x == y).count());
-                opening_end(&starts, lcp).map(|e| (a, t[..e].to_vec()))
+                opening_end(&msgs, lcp).map(|e| (a, t[..e].to_vec()))
             })
             .collect()
     }
