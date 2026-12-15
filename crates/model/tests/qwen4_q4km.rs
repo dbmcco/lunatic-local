@@ -3734,6 +3734,19 @@ fn qwen4_compact_banks_grow_on_demand_and_restore_exactly() -> Result<()> {
     let (hit, out_f) = turn(&mut eng, &fork)?;
     assert!(hit >= a1.len(), "fork from A's first prompt resumed at {hit}, expected >= {}", a1.len());
     assert_eq!(out_f, cold(&fork)?, "fork diverged from cold");
+    // Interleave A again, then resume `fork` to prove the evicted-and-grown (`eff_from == 0`) bank restores cleanly!
+    let mut a3 = a2.clone();
+    a3.extend_from_slice(&out_a2);
+    a3.extend((0..8u32).map(|i| (i * 5 + 9) % 120));
+    let (hit_a3, out_a3) = turn(&mut eng, &a3)?;
+    assert!(hit_a3 >= a2.len(), "A turn 3 resumed at {hit_a3}, expected >= {}", a2.len());
+    assert_eq!(out_a3, cold(&a3)?, "A turn 3 diverged from cold");
+    let mut fork2 = fork.clone();
+    fork2.extend_from_slice(&out_f);
+    fork2.extend((0..8u32).map(|i| (i * 17 + 6) % 120));
+    let (hit_f2, out_f2) = turn(&mut eng, &fork2)?;
+    assert!(hit_f2 >= fork.len(), "fork turn 2 resumed at {hit_f2}, expected >= {}", fork.len());
+    assert_eq!(out_f2, cold(&fork2)?, "fork turn 2 from grown evicted bank diverged from cold");
     assert!(eng.history_bank_bytes() < full, "banks grew to full size: {} of {full}", eng.history_bank_bytes());
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())

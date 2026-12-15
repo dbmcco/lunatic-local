@@ -2317,8 +2317,9 @@ impl Qwen4Gpu {
                 0
             };
             let total_anchors = slots + bonus_anchors;
+            let init_mib = (kv0 + pool0) as f64 / (1u64 << 20) as f64;
             eprintln!(
-                "Qwen4: {slots} prompt history banks ({:.2} GiB/bank) + {total_anchors} recurrent branch anchors ({:.1} MiB/anchor)",
+                "Qwen4: {slots} prompt history banks (up to {:.2} GiB/bank, starting at {init_mib:.1} MiB / {cap0} rows) + {total_anchors} recurrent branch anchors ({:.1} MiB/anchor)",
                 bank_bytes as f64 / (1u64 << 30) as f64,
                 anchor_bytes as f64 / (1u64 << 20) as f64,
             );
@@ -2538,10 +2539,10 @@ impl Qwen4Gpu {
         self.attn_banks.iter().map(|b| b.kv.size + b.pool.size).sum()
     }
 
-    /// Grow bank `bi` so it can hold `need` rows: allocate fresh storage off to the side, copy the bank's own rows
-    /// `[0, tokens.len())` (all QSA layers incl. MTP, completed index-pool blocks), and publish at the same index only
-    /// after the GPU copy succeeds. Tokens, `mtp_kv_len`, `last_prompt_len` and `Bank(bi)` anchors stay as they are.
-    fn grow_bank(&mut self, gpu: &Gpu, bi: usize, need: usize) -> Result<()> {
+    /// Grow bank `bi` so it can hold `need` rows: allocate fresh storage off to the side, copy the bank's live prefix
+    /// `[0, preserve_rows)` (all QSA layers incl. MTP, completed index-pool blocks; `0` copies when `preserve_rows == 0`
+    /// on an evicted/fresh bank), and publish at the same index only after the GPU copy succeeds.
+    fn grow_bank(&mut self, gpu: &Gpu, bi: usize, need: usize, preserve_rows: usize) -> Result<()> {
         let old_cap = self.attn_banks[bi].cap;
         if need <= old_cap {
             return Ok(());
@@ -2552,7 +2553,7 @@ impl Qwen4Gpu {
             bank_storage_bytes(self.keep[self.i_kv_cache].size, self.keep[self.i_idx_pool].size, ctx, new_cap);
         let kv = gpu.alloc(kv_b)?;
         let pool = gpu.alloc(pool_b)?;
-        let rows = self.attn_banks[bi].tokens.len().min(old_cap);
+        let rows = preserve_rows.min(self.attn_banks[bi].tokens.len()).min(old_cap);
         if rows > 0 {
             let idx_bytes = self.cfg.idx_head_dim as u64 * 2;
             let old = &self.attn_banks[bi];
@@ -2961,10 +2962,16 @@ impl Qwen4Gpu {
             None
         };
 
-        // Grow the target bank first if it can't hold `len` rows; on failure skip this save with every bank,
+        // Grow the target bank first if it can't hold `len` rows (copying only `[0..eff_from)` so evicted/fresh
+        // banks with `eff_from == 0` do zero dead-row GPU copies); on failure skip this save with every bank,
         // anchor and live state left as it was.
-        if let Some((bi, _)) = bank_plan {
-            if let Err(e) = self.grow_bank(gpu, bi, len) {
+        if let Some((bi, sync_from)) = bank_plan {
+            let eff_from = if mtp_ok && self.attn_banks[bi].mtp_kv_len < sync_from {
+                0
+            } else {
+                sync_from
+            };
+            if let Err(e) = self.grow_bank(gpu, bi, len, eff_from) {
                 eprintln!("Qwen4: history bank {bi} could not grow to {len} tokens ({e}); prompt not saved");
                 return Ok(());
             }
