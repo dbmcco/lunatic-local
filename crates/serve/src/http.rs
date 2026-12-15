@@ -177,6 +177,8 @@ struct SrvCtx {
     /// When this server started serving (unix ms): a caller that sees it change knows lunatic restarted and its
     /// prompt caches are empty, even if it never saw /health fail.
     started_ms: u128,
+    /// Keep-warm interval in ms (0 off): `LUNATIC_KEEP_WARM_MS` at start, `POST /v1/internal/keep_warm` to change.
+    keep_warm_ms: std::sync::atomic::AtomicU64,
 }
 
 fn openings_body(ctx: &SrvCtx) -> Value {
@@ -237,6 +239,9 @@ impl SrvCtx {
             queue: Mutex::new(VecDeque::new()),
             worker_active: AtomicBool::new(false),
             started_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
+            keep_warm_ms: std::sync::atomic::AtomicU64::new(
+                std::env::var("LUNATIC_KEEP_WARM_MS").ok().and_then(|v| crate::keep_warm_ms_from(format!("{{\"ms\": {v}}}").as_bytes())).unwrap_or(0),
+            ),
         })
     }
 }
@@ -252,6 +257,7 @@ pub async fn serve_with_opts(
 ) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let ctx = SrvCtx::new(engine, default_effort);
+    spawn_keep_warm(ctx.clone());
     eprintln!(
         "lunatic-local serve: http://{addr} (/v1/completions, /v1/chat/completions, /v1/responses, /v1/messages, /v1/messages/count_tokens, /v1/decisions, /v1/systemone)"
     );
@@ -270,6 +276,36 @@ pub async fn serve_with_opts(
                 .await;
         });
     }
+}
+
+/// While idle, a small GPU copy every `keep_warm_ms` (see `keep_warm_due`). It only takes the engine if no request
+/// holds it (`try_lock`), so it never makes a request wait more than one tick (well under a millisecond).
+fn spawn_keep_warm(ctx: Arc<SrvCtx>) {
+    std::thread::spawn(move || {
+        #[cfg(feature = "vulkan")]
+        let mut bufs: Option<(vk::Buf, vk::Buf)> = None;
+        let mut last = std::time::Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let ms = ctx.keep_warm_ms.load(Ordering::Relaxed);
+            let busy = ctx.worker_active.load(Ordering::Acquire) || !ctx.queue.lock().unwrap().is_empty();
+            if busy {
+                last = std::time::Instant::now();
+            }
+            if !crate::keep_warm_due(ms, busy, last.elapsed().as_millis() as u64) {
+                continue;
+            }
+            if let Ok(eng) = ctx.engine.try_lock() {
+                #[cfg(feature = "vulkan")]
+                if let Err(e) = crate::keep_warm_tick(&eng, &mut bufs) {
+                    eprintln!("lunatic: keep-warm tick failed ({e}); keep-warm off");
+                    ctx.keep_warm_ms.store(0, Ordering::Relaxed);
+                }
+                let _ = &eng;
+            }
+            last = std::time::Instant::now();
+        }
+    });
 }
 
 pub fn format_models_list(
@@ -345,6 +381,16 @@ async fn handle_request(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Resp
         // Token ids of the 4 most recent companions' fixed openings (never his words), for the restart script's
         // warm-up; read on the Mac only and stored under private/.
         ("GET", "/v1/internal/openings") => Ok(full_json(openings_body(&ctx))),
+        // Keep-warm interval (ms, 0 off): read it, or set it at runtime so on/off can be compared in one process.
+        ("GET", "/v1/internal/keep_warm") => Ok(full_json(json!({ "ms": ctx.keep_warm_ms.load(Ordering::Relaxed) }))),
+        ("POST", "/v1/internal/keep_warm") => match crate::keep_warm_ms_from(&body) {
+            Some(ms) => {
+                ctx.keep_warm_ms.store(ms, Ordering::Relaxed);
+                eprintln!("lunatic: keep-warm {ms} ms");
+                Ok(full_json(json!({ "ms": ms })))
+            }
+            None => Ok(full_json(json!({ "error": "body must be {\"ms\": 0 or 100..=600000}" }))),
+        },
         ("GET", "/v1/models") => Ok(full_json(format_models_list(
             &ctx.model_name,
             ctx.created,

@@ -1653,6 +1653,38 @@ pub fn done_line(unix_ms: u128, agent: &str, prompt: usize, cached: usize, first
     format!("lunatic: done {unix_ms} agent={agent} prompt={prompt} cached={cached} first_ms={first} gen={gen} total_ms={total_ms} decode_ms={decode}{gone}")
 }
 
+/// Keep-warm: on Apple Silicon an idle GPU drops to a deep power state within about 2 s, and the next request's first
+/// GPU work pays to come back (measured on an M3 Max: a short turn's first token ~1.6 s after a pause vs ~0.25 s
+/// warm). While idle, a small GPU copy every `interval_ms` keeps it out of that state. 0 is off (the default).
+pub fn keep_warm_due(interval_ms: u64, busy: bool, since_last_ms: u64) -> bool {
+    interval_ms > 0 && !busy && since_last_ms >= interval_ms
+}
+
+/// `{"ms": N}` for `POST /v1/internal/keep_warm`: 0 (off) or 100..=600_000 ms.
+pub fn keep_warm_ms_from(body: &[u8]) -> Option<u64> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let ms = v.get("ms")?.as_u64()?;
+    (ms == 0 || (100..=600_000).contains(&ms)).then_some(ms)
+}
+
+/// Bytes copied per keep-warm tick: real GPU work, but well under a millisecond.
+pub const KEEP_WARM_BYTES: u64 = 16 << 20;
+
+/// One keep-warm tick: a 16 MiB GPU copy between two buffers the caller keeps (allocated on the first tick).
+#[cfg(feature = "vulkan")]
+#[allow(irrefutable_let_patterns)] // Metal-only builds have one backend
+pub fn keep_warm_tick(eng: &Engine, bufs: &mut Option<(vk::Buf, vk::Buf)>) -> anyhow::Result<()> {
+    if let Backend::Vulkan { gpu, .. } = &eng.backend {
+        if bufs.is_none() {
+            *bufs = Some((gpu.alloc(KEEP_WARM_BYTES)?, gpu.alloc(KEEP_WARM_BYTES)?));
+        }
+        if let Some((a, b)) = bufs.as_ref() {
+            gpu.copy(a, b, KEEP_WARM_BYTES)?;
+        }
+    }
+    Ok(())
+}
+
 /// A queued request whose client left before it ran: skipped, no work done.
 pub fn dropped_line(unix_ms: u128, agent: &str, prompt: usize) -> String {
     format!("lunatic: dropped {unix_ms} agent={agent} prompt={prompt} (client gone before it ran)")
@@ -2408,5 +2440,28 @@ mod queue_order_tests {
         assert_eq!(after_run(true, false), AfterRun::Requeue);
         assert_eq!(after_run(true, true), AfterRun::Done);
         assert_eq!(after_run(false, false), AfterRun::Done);
+    }
+}
+
+#[cfg(test)]
+mod keep_warm_tests {
+    use super::{keep_warm_due, keep_warm_ms_from};
+
+    #[test]
+    fn ticks_only_when_on_idle_and_an_interval_has_passed() {
+        assert!(keep_warm_due(1_000, false, 1_000));
+        assert!(!keep_warm_due(1_000, false, 999));
+        assert!(!keep_warm_due(1_000, true, 5_000)); // a request is running or queued: it keeps the GPU busy itself
+        assert!(!keep_warm_due(0, false, 60_000)); // off
+    }
+
+    #[test]
+    fn the_interval_is_set_in_ms_off_at_zero_and_bounded() {
+        assert_eq!(keep_warm_ms_from(br#"{"ms": 1000}"#), Some(1_000));
+        assert_eq!(keep_warm_ms_from(br#"{"ms": 0}"#), Some(0));
+        assert_eq!(keep_warm_ms_from(br#"{"ms": 50}"#), None); // under 100 ms would keep the GPU near busy
+        assert_eq!(keep_warm_ms_from(br#"{"ms": 600001}"#), None);
+        assert_eq!(keep_warm_ms_from(b"1000"), None);
+        assert_eq!(keep_warm_ms_from(br#"{"ms": "1000"}"#), None);
     }
 }
