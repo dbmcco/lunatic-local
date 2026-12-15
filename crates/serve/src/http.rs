@@ -179,6 +179,19 @@ struct SrvCtx {
     started_ms: u128,
 }
 
+fn openings_body(ctx: &SrvCtx) -> Value {
+    let eng = ctx.engine.lock().unwrap();
+    let im_start = eng.tok.special_id(crate::qwen4_chat::IM_START);
+    #[allow(unused_mut)]
+    let mut list: Vec<Value> = Vec::new();
+    #[cfg(feature = "vulkan")]
+    if let (Some(s), crate::Backend::Vulkan { graph: crate::ModelGraph::Qwen4(q4, _), .. }) = (im_start, &eng.backend) {
+        list = q4.openings(4, s).into_iter().map(|(a, ids)| json!({ "agent": a, "ids": ids })).collect();
+    }
+    let _ = im_start;
+    json!({ "openings": list })
+}
+
 /// `/health`: `started_ms` changes on every restart (caches empty), so a router can warm up after one it missed.
 fn health_body(model: &str, vision: bool, started_ms: u128) -> Value {
     json!({ "status": "ok", "model": model, "vision": vision, "started_ms": started_ms })
@@ -327,6 +340,9 @@ async fn handle_request(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Resp
     };
     let res = match (method.as_str(), path.as_str()) {
         ("GET", "/health") => Ok(full_json(health_body(&ctx.model_name, ctx.supports_vision, ctx.started_ms))),
+        // Token ids of the 4 most recent companions' fixed openings (never his words), for the restart script's
+        // warm-up; read on the Mac only and stored under private/.
+        ("GET", "/v1/internal/openings") => Ok(full_json(openings_body(&ctx))),
         ("GET", "/v1/models") => Ok(full_json(format_models_list(
             &ctx.model_name,
             ctx.created,

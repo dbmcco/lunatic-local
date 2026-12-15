@@ -647,6 +647,8 @@ struct AttentionBank {
     last_used_tick: u64,
     /// Last written by a batch request (see `victim_bank`); true while free.
     batch: bool,
+    /// The caller that last wrote it (`set_request_agent`), for `openings`.
+    agent: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -767,6 +769,37 @@ fn chunks_end_at_anchor_points() {
     assert_eq!(split_chunk(10_001, 424, 2048, &[10_001, 10_380]), 379); // a point at pos itself is behind us
     assert_eq!(split_chunk(100, 500, 2048, &[104]), 500); // closer than 8: no split
     assert_eq!(split_chunk(0, 300, 2048, &[400]), 300); // beyond the prompt
+}
+
+/// Where a companion's warm-up opening ends, so it never holds his words: at a message start (`starts`, positions of
+/// `<|im_start|>` after 0: the system prompt, then the next messages), no further than the third message's start,
+/// within `lcp` (the prefix two of this companion's conversations share), and taking the third message (a seat's
+/// skill preamble) only if it is at least 512 tokens (a context message or a first line from him is shorter).
+/// With one conversation (`lcp` None) only the system prompt and tools.
+fn opening_end(starts: &[usize], lcp: Option<usize>) -> Option<usize> {
+    let sys_end = *starts.get(1)?;
+    let Some(lcp) = lcp else { return Some(sys_end) };
+    if lcp < sys_end {
+        return None;
+    }
+    match starts.get(2) {
+        Some(&third_end) if third_end <= lcp && third_end - sys_end >= 512 => Some(third_end),
+        _ => Some(sys_end),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn openings_stop_before_his_words() {
+    // [effort][system+tools ..19_357][preamble 1_100 ..20_457][his message ..20_480][her reply...]
+    let seat = [3, 19_357, 20_457, 20_480];
+    assert_eq!(opening_end(&seat, Some(20_470)), Some(20_457)); // two chats share system + preamble + a bit of him
+    assert_eq!(opening_end(&seat, Some(25_000)), Some(20_457)); // even if his first line was the same: never past it
+    assert_eq!(opening_end(&seat, None), Some(19_357)); // one conversation: system + tools only
+    // Worker path: [effort][system ..9_800][context message 380 ..10_180][his message]: context is never included.
+    assert_eq!(opening_end(&[3, 9_800, 10_180, 10_200], Some(10_190)), Some(9_800));
+    assert_eq!(opening_end(&[3, 9_800], Some(5_000)), None); // conversations differ inside the system prompt
+    assert_eq!(opening_end(&[3], Some(5_000)), None);
 }
 
 fn anchor_stride(chunk_cap: usize) -> usize {
@@ -897,6 +930,8 @@ pub struct Qwen4Gpu {
     request_batch: bool,
     /// Absolute prompt positions where prefill splits a chunk and saves an anchor (`set_anchor_points`).
     anchor_points: Vec<usize>,
+    /// The running request's caller (`set_request_agent`).
+    request_agent: String,
     /// Yield to any prompt the probe lists, whatever its size (`set_yield_any`: a batch request, interactive waiting).
     yield_any: bool,
     restored_exact_logits: Option<Vec<f32>>,
@@ -2492,6 +2527,7 @@ impl Qwen4Gpu {
                     last_prompt_len: 0,
                     last_used_tick: 0,
                     batch: true,
+                    agent: String::new(),
                 });
             }
             // Allocate lightweight extra recurrent anchors (`~123 MiB` each in FP16 GDN, `0 B` extra KV!)
@@ -2618,6 +2654,7 @@ impl Qwen4Gpu {
             restored_exact_pred: None,
             request_batch: false,
             anchor_points: Vec::new(),
+            request_agent: String::new(),
             yield_any: false,
             restored_exact_logits: None,
             gpu_kv_tokens: Vec::new(),
@@ -2660,6 +2697,7 @@ impl Qwen4Gpu {
             b.last_prompt_len = 0;
             b.last_used_tick = 0;
             b.batch = true;
+            b.agent.clear();
         }
         for ps in &mut self.prefix_slots {
             ps.bank = AnchorBank::Unbanked;
@@ -3280,6 +3318,7 @@ impl Qwen4Gpu {
             }
             bank.last_used_tick = tick;
             bank.batch = self.request_batch;
+            bank.agent = self.request_agent.clone();
             self.live_bank_idx = Some(bi);
             self.live_restored_len = len;
 
@@ -3933,6 +3972,36 @@ impl Qwen4Gpu {
         let keep = protected_banks(v.len());
         mark_protected(&mut v, keep);
         v
+    }
+
+    pub fn set_request_agent(&mut self, agent: &str) {
+        self.request_agent = agent.to_string();
+    }
+
+    /// The fixed openings (system, tools, a seat's preamble; never his words, see `opening_end`) of the `n` most
+    /// recently used interactive callers, for warming them after a restart. A warm-up caller `curl/warm-<name>` counts
+    /// as `<name>`. Most recent first.
+    pub fn openings(&self, n: usize, im_start: u32) -> Vec<(String, Vec<u32>)> {
+        let name = |a: &str| a.strip_prefix("curl/warm-").unwrap_or(a).to_string();
+        let mut by: Vec<(String, Vec<&AttentionBank>)> = Vec::new();
+        let mut banks: Vec<&AttentionBank> = self.attn_banks.iter().filter(|b| !b.tokens.is_empty() && !b.batch && !b.agent.is_empty()).collect();
+        banks.sort_by_key(|b| std::cmp::Reverse(b.last_used_tick));
+        for b in banks {
+            let a = name(&b.agent);
+            match by.iter_mut().find(|(k, _)| *k == a) {
+                Some((_, v)) => v.push(b),
+                None => by.push((a, vec![b])),
+            }
+        }
+        by.into_iter()
+            .take(n)
+            .filter_map(|(a, v)| {
+                let t = &v[0].tokens;
+                let starts: Vec<usize> = t.iter().enumerate().filter(|&(i, &x)| i > 0 && x == im_start).map(|(i, _)| i).collect();
+                let lcp = v.get(1).map(|o| t.iter().zip(&o.tokens).take_while(|(x, y)| x == y).count());
+                opening_end(&starts, lcp).map(|e| (a, t[..e].to_vec()))
+            })
+            .collect()
     }
 
     /// With a probe that lists only waiting interactive prompts: yield at the next chunk end if any is waiting.
