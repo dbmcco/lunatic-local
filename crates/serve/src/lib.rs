@@ -1835,6 +1835,10 @@ pub fn drain_generation_queue(
             let tx = item.tx;
             let cancel = item.cancel;
             if let Some((prompt_str, img_bytes_list)) = item.mm {
+                let t_run = std::time::Instant::now();
+                let mut first_tok: Option<u128> = None;
+                let mut n_gen = 0usize;
+                let mut mm_prompt_toks = item.ids.len();
                 let res = (|| -> Result<usize> {
                     let mut enc_imgs = Vec::with_capacity(img_bytes_list.len());
                     for b in &img_bytes_list {
@@ -1844,10 +1848,14 @@ pub fn drain_generation_queue(
                         enc_imgs.push(eng.encode_image_bytes(b)?);
                     }
                     let chunks = eng.split_prompt_with_images(&prompt_str, enc_imgs.len())?;
+                    mm_prompt_toks = chunks.iter().map(|c| c.len()).sum::<usize>()
+                        + enc_imgs.iter().map(|i| i.n_tokens).sum::<usize>();
                     eng.chat_tokens_mm(&chunks, &enc_imgs, item.max_new, sample_ref, &mut |t| {
                         if stops.contains(&t) || cancel.load(std::sync::atomic::Ordering::Acquire) {
                             return false;
                         }
+                        first_tok.get_or_insert_with(|| t_run.elapsed().as_millis());
+                        n_gen += 1;
                         if tx.send(t).is_err() {
                             cancel.store(true, std::sync::atomic::Ordering::Release);
                             return false;
@@ -1855,12 +1863,26 @@ pub fn drain_generation_queue(
                         true
                     })
                 })();
+                let gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
+                eprintln!(
+                    "{}",
+                    done_line(
+                        unix_ms(),
+                        &item.agent,
+                        mm_prompt_toks,
+                        0,
+                        first_tok,
+                        n_gen,
+                        t_run.elapsed().as_millis(),
+                        gone,
+                    )
+                );
                 #[cfg(feature = "vulkan")]
                 if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
                     q4.set_cancel_flag(None);
                 }
                 if let Err(e) = res {
-                    if !cancel.load(std::sync::atomic::Ordering::Acquire) && !tx.is_closed() {
+                    if !gone {
                         eprintln!("multimodal chat error: {e:#}");
                     }
                 }

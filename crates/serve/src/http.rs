@@ -267,9 +267,15 @@ fn access_line(unix_ms: u128, path: &str, caller: &str) -> String {
 }
 
 /// The caller's name: the header named by `LUNATIC_AGENT_HEADER` if set and present, else its user-agent. Whitespace
-/// becomes `_`, so a name can't forge another log line.
+/// and control characters (incl. ANSI escapes) become `_`, capped at 128 chars, so a name can't forge or corrupt logs.
 fn caller_name(named: Option<&str>, user_agent: Option<&str>) -> String {
-    named.or(user_agent).unwrap_or("-").chars().map(|c| if c.is_whitespace() { '_' } else { c }).collect()
+    named
+        .or(user_agent)
+        .unwrap_or("-")
+        .chars()
+        .take(128)
+        .map(|c| if c.is_whitespace() || c.is_control() { '_' } else { c })
+        .collect()
 }
 
 fn agent_header_from(v: Option<String>) -> Option<String> {
@@ -2536,6 +2542,8 @@ mod access_log_tests {
     #[test]
     fn a_caller_name_cannot_break_the_line() {
         assert_eq!(caller_name(Some("a b\nlunatic: request 9 /y agent=z"), None), "a_b_lunatic:_request_9_/y_agent=z");
+        assert_eq!(caller_name(Some("agent\x1b[31mred"), None), "agent_[31mred");
+        assert_eq!(caller_name(Some(&"x".repeat(200)), None).len(), 128);
     }
 
     #[test]
