@@ -2966,7 +2966,9 @@ impl Qwen4Gpu {
 
     /// Lightweight mid-prefill recurrent anchor (~0.3 ms GPU->GPU copy, zero KV bank copy):
     /// bound to the prompt's `AttentionBank` once `save_prefix_ckpt` syncs at prompt end!
-    fn save_periodic_prefill_anchor(&mut self, gpu: &Gpu, with_mtp: bool) -> Result<()> {
+    /// `periodic`: a plain chunk-end anchor, thinned first; false for an anchor at a requested point
+    /// (`set_anchor_points`), which thinning keeps ahead of plain ones.
+    fn save_periodic_prefill_anchor(&mut self, gpu: &Gpu, with_mtp: bool, periodic: bool) -> Result<()> {
         let len = self.tok_hist.len();
         if len < 16 || self.prefix_slots.len() < 2 {
             return Ok(());
@@ -3048,7 +3050,7 @@ impl Qwen4Gpu {
         ps.tokens.extend_from_slice(&self.tok_hist[..len]);
         ps.has_mtp = mtp_ok;
         ps.has_df2 = df2_ok;
-        ps.is_periodic = true;
+        ps.is_periodic = periodic;
         ps.last_used_tick = tick;
         ps.tail_base_slot = tail_base as u32;
         Ok(())
@@ -3825,7 +3827,7 @@ impl Qwen4Gpu {
                 if with_mtp && self.has_mtp {
                     self.mtp_kv_len = pos as u32;
                 }
-                let _ = self.save_periodic_prefill_anchor(gpu, with_mtp && self.has_mtp);
+                let _ = self.save_periodic_prefill_anchor(gpu, with_mtp && self.has_mtp, !at_point);
                 last_periodic_pos = pos;
             }
             // Prefill yield (DESIGN-interleave §7): only at a chunk end, before any token is emitted, and only with a
@@ -3886,6 +3888,11 @@ impl Qwen4Gpu {
         let keep = protected_banks(v.len());
         mark_protected(&mut v, keep);
         v
+    }
+
+    /// The longest prefix `ids` shares with any history bank (what the closest cached conversation can give it).
+    pub fn best_prefix_len(&self, ids: &[u32]) -> usize {
+        self.attn_banks.iter().map(|b| b.tokens.iter().zip(ids).take_while(|(a, b)| a == b).count()).max().unwrap_or(0)
     }
 
     /// Message starts in the next prompt where prefill should end a chunk and save an anchor (the server sets them

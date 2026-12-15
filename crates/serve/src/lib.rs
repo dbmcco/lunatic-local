@@ -1660,9 +1660,39 @@ pub fn anchor_points(ids: &[u32], im_start: u32) -> Vec<usize> {
     pts
 }
 
+/// Where a new prompt stops matching the cached conversation it most resembles (`lcp`, its longest shared prefix):
+/// anchor there, and at the last line end within 256 tokens before it. Two new chats that open with the same fixed
+/// block (a skill preamble inside the first user message) part a few tokens into his text; the line end is where the
+/// block ends, so the next new chat resumes there whatever he writes. Nothing if nothing is shared or all of it is.
+pub fn divergence_points(ids: &[u32], lcp: usize, ends_line: impl Fn(u32) -> bool) -> Vec<usize> {
+    if lcp == 0 || lcp >= ids.len() {
+        return Vec::new();
+    }
+    let mut pts = vec![lcp];
+    if let Some(i) = (lcp.saturating_sub(256).max(1)..=lcp).rev().find(|&i| ends_line(ids[i - 1])) {
+        if i < lcp {
+            pts.push(i);
+        }
+    }
+    pts.sort_unstable();
+    pts
+}
+
 #[cfg(test)]
 mod anchor_point_tests {
-    use super::anchor_points;
+    use super::{anchor_points, divergence_points};
+
+    #[test]
+    fn a_new_prompt_anchors_where_it_parts_from_the_cache_and_at_the_line_end_before() {
+        let nl = 10u32;
+        // ... preamble ending in a newline at index 5, then his text; the cache shared 2 more tokens of it ("Hi").
+        let ids = [1, 2, 3, 4, 5, nl, 20, 21, 22, 23];
+        assert_eq!(divergence_points(&ids, 8, |t| t == nl), vec![6, 8]);
+        assert_eq!(divergence_points(&ids, 6, |t| t == nl), vec![6]); // parts right at the line end
+        assert!(divergence_points(&ids, 0, |t| t == nl).is_empty());
+        assert!(divergence_points(&ids, 10, |t| t == nl).is_empty()); // all cached: nothing to anchor
+        assert_eq!(divergence_points(&[1, 2, 3, 4], 3, |t| t == nl), vec![3]); // no line end before it
+    }
 
     #[test]
     fn first_two_and_last_three_message_starts() {
@@ -1836,17 +1866,26 @@ pub fn drain_generation_queue(
             if item.tx.is_closed() || item.cancel.load(std::sync::atomic::Ordering::Acquire) {
                 continue;
             }
+            // Interactive prompts anchor at message starts and where they part from the closest cached conversation;
+            // batch prompts keep the plain chunking (and numerics).
             #[cfg(feature = "vulkan")]
-            let im_start = eng.tok.special_id(crate::qwen4_chat::IM_START);
+            let anchor_pts: Vec<usize> = match (item.batch, eng.tok.special_id(crate::qwen4_chat::IM_START), &eng.backend) {
+                (false, Some(s), Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. }) => {
+                    let lcp = q4.best_prefix_len(&item.ids);
+                    let tok = &eng.tok;
+                    let mut p = anchor_points(&item.ids, s);
+                    p.extend(divergence_points(&item.ids, lcp, |t| tok.decode(&[t]).map(|x| x.ends_with('\n')).unwrap_or(false)));
+                    p.sort_unstable();
+                    p.dedup();
+                    p
+                }
+                _ => Vec::new(),
+            };
             #[cfg(feature = "vulkan")]
             if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
                 q4.set_cancel_flag(Some(item.cancel.clone()));
                 q4.set_request_batch(item.batch);
-                // Interactive prompts anchor at message starts; batch prompts keep the plain chunking (and numerics).
-                q4.set_anchor_points(match (item.batch, im_start) {
-                    (false, Some(s)) => anchor_points(&item.ids, s),
-                    _ => Vec::new(),
-                });
+                q4.set_anchor_points(anchor_pts.clone());
                 q4.set_yield_probe(if preempt_prefill() && item.mm.is_none() { yield_probe.clone() } else { None });
             }
             if item.first_cached.is_none() {
