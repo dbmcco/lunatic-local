@@ -273,3 +273,51 @@ fn fresh_turn_cost() -> Result<()> {
     }
     Ok(())
 }
+
+/// What one forward pass over M rows costs against M = 1 at a doer-sized context: the number batched decode's gain
+/// depends on (decode streams the weights once per pass). Uses the single-sequence M-row verify (`step_verify_slice`,
+/// replay-SSM read-only), then commits one token so the context grows like decode. GPU seconds, medians.
+#[test]
+#[ignore = "requires Qwen4 weights and exclusive GPU access"]
+fn m_row_pass_cost() -> Result<()> {
+    let path = PathBuf::from(std::env::var("QWEN4_GGUF")?);
+    let base: Vec<u32> = serde_json::from_str(&std::fs::read_to_string(std::env::var("MTP_IDS")?)?)?;
+    let target: usize = std::env::var("MROW_CTX").ok().map(|s| s.parse()).transpose()?.unwrap_or(32_768);
+    let reps: usize = std::env::var("MROW_REPS").ok().map(|s| s.parse()).transpose()?.unwrap_or(20);
+    let ids: Vec<u32> = base.iter().copied().cycle().take(target).collect();
+    let g = Gguf::open(&path)?;
+    let sc = Sidecar::open(&path.with_extension("qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let gpu = Gpu::new()?;
+    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, (target + 4096) as u32, 8, None, true, None, 1)?;
+    eng.reset_state(&gpu)?;
+    let (mut tok, pre) = eng.prefill_fast(&gpu, &ids, false)?;
+    let mut pos = ids.len() as u32;
+    eprintln!("prefilled {} tokens in {pre:.2}s gpu", ids.len());
+    let mut t: std::collections::BTreeMap<usize, Vec<f64>> = Default::default();
+    for _ in 0..reps {
+        let (next, s) = eng.step(&gpu, tok, pos)?;
+        t.entry(1).or_default().push(s);
+        tok = next;
+        pos += 1;
+        for m in [2usize, 4, 8] {
+            let toks = vec![tok; m];
+            let (_out, s) = eng.step_verify_slice(&gpu, &toks, pos, None)?;
+            let c = eng.commit_state(&gpu, 1)?;
+            t.entry(m).or_default().push(s + c);
+            pos += 1;
+        }
+    }
+    let one = {
+        let mut v = t[&1].clone();
+        v.sort_by(|a, b| a.total_cmp(b));
+        v[v.len() / 2]
+    };
+    for (m, v) in &t {
+        let mut s = v.clone();
+        s.sort_by(|a, b| a.total_cmp(b));
+        let med = s[s.len() / 2];
+        eprintln!("M={m}: {:.2} ms per pass, {:.2}x M=1, {:.2} ms per row", med * 1e3, med / one, med * 1e3 / *m as f64);
+    }
+    Ok(())
+}
