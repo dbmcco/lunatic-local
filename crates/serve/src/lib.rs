@@ -1795,15 +1795,43 @@ pub fn pick_next(uncached: &[usize]) -> Option<usize> {
     uncached.iter().enumerate().min_by_key(|(i, u)| (**u, *i)).map(|(i, _)| i)
 }
 
+/// `sjf` with classes: an interactive request (his chat) goes before any batch one (eval, replay, a companion's side
+/// call), then least uncached prefill, then arrival.
+pub fn pick_next_classed(uncached: &[usize], batch: &[bool]) -> Option<usize> {
+    uncached.iter().enumerate().min_by_key(|(i, u)| (batch[*i], **u, *i)).map(|(i, _)| i)
+}
+
+/// FIFO with classes: the earliest interactive request, if any.
+pub fn first_interactive(batch: &[bool]) -> Option<usize> {
+    batch.iter().position(|b| !b)
+}
+
+/// `LUNATIC_PREEMPT=batch`: a running batch request's prefill yields at a chunk end whenever an interactive request
+/// is waiting, then resumes from where it stopped.
+pub fn preempt_batch() -> bool {
+    std::env::var("LUNATIC_PREEMPT").map(|v| v == "batch").unwrap_or(false)
+}
+
+/// Prompts from these callers (`LUNATIC_PLAIN_AGENTS`, same patterns as `LUNATIC_BATCH_AGENTS`) keep the plain
+/// 2,048-token chunking: no message-start anchors, so a harness's numerics stay comparable with earlier runs.
+pub fn plain_agents() -> String {
+    std::env::var("LUNATIC_PLAIN_AGENTS").unwrap_or_default()
+}
+
 /// Pop the next request: the front (FIFO), or under `sjf` the one with the least uncached prefill. Multimodal
 /// requests rank by their full prompt (their prefix cache isn't consulted).
 fn pop_next(eng: &Engine, queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>, sjf: bool) -> Option<QueuedGenReq> {
     let mut q = queue.lock().unwrap();
-    if !sjf || q.len() < 2 {
+    if q.len() < 2 {
         return q.pop_front();
     }
+    let batch: Vec<bool> = q.iter().map(|r| r.batch).collect();
+    if !sjf {
+        let i = first_interactive(&batch).unwrap_or(0);
+        return q.remove(i);
+    }
     let uncached: Vec<usize> = q.iter().map(|r| if r.mm.is_some() { usize::MAX } else { eng.uncached_tokens(&r.ids) }).collect();
-    let i = pick_next(&uncached)?;
+    let i = pick_next_classed(&uncached, &batch)?;
     q.remove(i)
 }
 
@@ -1815,6 +1843,7 @@ pub fn drain_generation_queue(
     engine: &SharedEngine,
     queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>,
     #[allow(unused_variables)] yield_probe: Option<model::qwen4_gpu::YieldProbe>,
+    #[allow(unused_variables)] interactive_probe: Option<model::qwen4_gpu::YieldProbe>,
 ) {
     loop {
         // Brief coalescing window when idle so simultaneous client bursts (c4/c8/c32) batch together
@@ -1887,10 +1916,11 @@ pub fn drain_generation_queue(
             if item.tx.is_closed() || item.cancel.load(std::sync::atomic::Ordering::Acquire) {
                 continue;
             }
-            // Interactive prompts anchor at message starts and where they part from the closest cached conversation;
-            // batch prompts keep the plain chunking (and numerics).
+            // Prompts anchor at message starts and where they part from the closest cached conversation, except from
+            // `LUNATIC_PLAIN_AGENTS` (a harness comparing numerics with earlier runs), which keep the plain chunking.
             #[cfg(feature = "vulkan")]
-            let anchor_pts: Vec<usize> = match (item.batch, eng.tok.special_id(crate::qwen4_chat::IM_START), &eng.backend) {
+            let plain = is_batch_agent(Some(&item.agent), &plain_agents());
+            let anchor_pts: Vec<usize> = match (plain, eng.tok.special_id(crate::qwen4_chat::IM_START), &eng.backend) {
                 (false, Some(s), Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. }) => {
                     let lcp = q4.best_prefix_len(&item.ids);
                     let tok = &eng.tok;
@@ -1907,7 +1937,15 @@ pub fn drain_generation_queue(
                 q4.set_cancel_flag(Some(item.cancel.clone()));
                 q4.set_request_batch(item.batch);
                 q4.set_anchor_points(anchor_pts.clone());
-                q4.set_yield_probe(if preempt_prefill() && item.mm.is_none() { yield_probe.clone() } else { None });
+                let batch_yields = preempt_batch() && item.batch && item.mm.is_none();
+                q4.set_yield_probe(if batch_yields {
+                    interactive_probe.clone()
+                } else if preempt_prefill() && item.mm.is_none() {
+                    yield_probe.clone()
+                } else {
+                    None
+                });
+                q4.set_yield_any(batch_yields);
             }
             if item.first_cached.is_none() {
                 item.first_cached = Some(item.ids.len() - eng.uncached_tokens(&item.ids));
@@ -1974,6 +2012,7 @@ pub fn drain_generation_queue(
             if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
                 q4.set_cancel_flag(None);
                 q4.set_yield_probe(None);
+                q4.set_yield_any(false);
                 q4.set_request_batch(false);
                 q4.set_anchor_points(Vec::new());
             }
@@ -2307,7 +2346,7 @@ pub fn drain_generation_queue(
 
 #[cfg(test)]
 mod queue_order_tests {
-    use super::pick_next;
+    use super::{first_interactive, pick_next, pick_next_classed};
 
     #[test]
     fn least_uncached_goes_first() {
@@ -2322,6 +2361,16 @@ mod queue_order_tests {
     #[test]
     fn empty_queue_picks_nothing() {
         assert_eq!(pick_next(&[]), None);
+    }
+
+    #[test]
+    fn interactive_requests_go_before_batch_whatever_their_size() {
+        // A 20k-token companion turn waits behind nothing batch, even a 300-token check.
+        assert_eq!(pick_next_classed(&[300, 20_000, 500], &[true, false, true]), Some(1));
+        assert_eq!(pick_next_classed(&[300, 20_000, 900], &[true, false, false]), Some(2));
+        assert_eq!(pick_next_classed(&[300, 200], &[true, true]), Some(1));
+        assert_eq!(first_interactive(&[true, true, false, false]), Some(2));
+        assert_eq!(first_interactive(&[true]), None);
     }
 
     #[test]
