@@ -1831,6 +1831,11 @@ pub fn drain_generation_queue(
             let client_gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
             match after_run(yielded, client_gone) {
                 AfterRun::Requeue => {
+                    if let Err(e) = &res {
+                        if let Some(y) = e.downcast_ref::<model::qwen4_gpu::Yielded>() {
+                            eprintln!("lunatic: prefill yielded at {} of {} tokens; re-queued", y.pos, item.ids.len());
+                        }
+                    }
                     queue.lock().unwrap().push_back(item);
                 }
                 AfterRun::Done => {
