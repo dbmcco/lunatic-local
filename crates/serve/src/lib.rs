@@ -1641,20 +1641,39 @@ pub struct QueuedGenReq {
 
 /// One line per finished request, counts and milliseconds only (no text): where a request's time went.
 /// `first_ms` is to the first generated token (prefill, restore and bank growth included); `None` if none came.
-pub fn done_line(unix_ms: u128, agent: &str, prompt: usize, cached: usize, first_ms: Option<u128>, gen: usize, total_ms: u128) -> String {
+/// `gone`: nobody was reading any more (a router timeout, a caller giving up, or the handler matched a text stop), so the
+/// run stopped at its next prefill chunk
+/// or token.
+pub fn done_line(unix_ms: u128, agent: &str, prompt: usize, cached: usize, first_ms: Option<u128>, gen: usize, total_ms: u128,
+                 gone: bool) -> String {
     let first = first_ms.map(|m| m.to_string()).unwrap_or_else(|| "-".into());
-    format!("lunatic: done {unix_ms} agent={agent} prompt={prompt} cached={cached} first_ms={first} gen={gen} total_ms={total_ms}")
+    let gone = if gone { " gone=1" } else { "" };
+    format!("lunatic: done {unix_ms} agent={agent} prompt={prompt} cached={cached} first_ms={first} gen={gen} total_ms={total_ms}{gone}")
+}
+
+/// A queued request whose client left before it ran: skipped, no work done.
+pub fn dropped_line(unix_ms: u128, agent: &str, prompt: usize) -> String {
+    format!("lunatic: dropped {unix_ms} agent={agent} prompt={prompt} (client gone before it ran)")
 }
 
 #[cfg(test)]
 mod done_line_tests {
-    use super::done_line;
+    use super::{done_line, dropped_line};
 
     #[test]
     fn counts_and_milliseconds_only() {
-        assert_eq!(done_line(17, "companion-vera", 21_103, 21_007, Some(310), 46, 1_150),
+        assert_eq!(done_line(17, "companion-vera", 21_103, 21_007, Some(310), 46, 1_150, false),
                    "lunatic: done 17 agent=companion-vera prompt=21103 cached=21007 first_ms=310 gen=46 total_ms=1150");
-        assert_eq!(done_line(17, "-", 10, 0, None, 0, 5), "lunatic: done 17 agent=- prompt=10 cached=0 first_ms=- gen=0 total_ms=5");
+        assert_eq!(done_line(17, "-", 10, 0, None, 0, 5, false), "lunatic: done 17 agent=- prompt=10 cached=0 first_ms=- gen=0 total_ms=5");
+    }
+
+    #[test]
+    fn a_cut_off_caller_is_visible() {
+        // The client left mid-run (router timeout, caller gave up): the run stopped at its next chunk or token.
+        assert_eq!(done_line(17, "companion-vera-slow", 4_000, 0, None, 0, 2_400, true),
+                   "lunatic: done 17 agent=companion-vera-slow prompt=4000 cached=0 first_ms=- gen=0 total_ms=2400 gone=1");
+        // It left while still queued: never ran.
+        assert_eq!(dropped_line(17, "companion-vera-line", 900), "lunatic: dropped 17 agent=companion-vera-line prompt=900 (client gone before it ran)");
     }
 }
 
@@ -1914,6 +1933,8 @@ pub fn drain_generation_queue(
                 q4.release_park(&item.ids); // a parked request runs (or is dropped) now: its yield point may go
             }
             if item.tx.is_closed() || item.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+                eprintln!("{}", dropped_line(now, &item.agent, item.ids.len()));
                 continue;
             }
             // Prompts anchor at message starts and where they part from the closest cached conversation, except from
@@ -2022,7 +2043,7 @@ pub fn drain_generation_queue(
             if !yielded {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
                 eprintln!("{}", done_line(now, &item.agent, item.ids.len(), item.first_cached.unwrap_or(0), first_tok, n_gen,
-                                          t_run.elapsed().as_millis()));
+                                          t_run.elapsed().as_millis(), client_gone));
             }
             match after_run(yielded, client_gone) {
                 AfterRun::Requeue => {
