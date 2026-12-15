@@ -263,9 +263,22 @@ pub fn format_models_list(
     })
 }
 
+/// One stderr line per POST, so an operator can tell who used the server and when: unix ms, path, and the caller's
+/// `x-gw-agent` (else its user-agent). Whitespace in the name becomes `_`, so a name can't forge another line.
+fn access_line(unix_ms: u128, path: &str, agent: Option<&str>, user_agent: Option<&str>) -> String {
+    let who: String = agent.or(user_agent).unwrap_or("-").chars().map(|c| if c.is_whitespace() { '_' } else { c }).collect();
+    format!("lunatic: request {unix_ms} {path} agent={who}")
+}
+
 async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    if method == hyper::Method::POST {
+        let h = req.headers();
+        let get = |k: &str| h.get(k).and_then(|v| v.to_str().ok());
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+        eprintln!("{}", access_line(now, &path, get("x-gw-agent"), get("user-agent")));
+    }
     let content_type = req
         .headers()
         .get("content-type")
@@ -2482,5 +2495,24 @@ async fn decisions_systemone(
                 .unwrap())
         }
         Err(e) => Ok(decision_err_resp(e)),
+    }
+}
+
+#[cfg(test)]
+mod access_log_tests {
+    use super::access_line;
+
+    #[test]
+    fn names_the_caller_by_gateway_agent_then_user_agent() {
+        assert_eq!(access_line(1_700, "/v1/chat/completions", Some("companion-ava"), Some("node")),
+                   "lunatic: request 1700 /v1/chat/completions agent=companion-ava");
+        assert_eq!(access_line(5, "/v1/messages", None, Some("curl/8.7")), "lunatic: request 5 /v1/messages agent=curl/8.7");
+        assert_eq!(access_line(5, "/v1/messages", None, None), "lunatic: request 5 /v1/messages agent=-");
+    }
+
+    #[test]
+    fn a_caller_name_cannot_break_the_line() {
+        assert_eq!(access_line(5, "/x", Some("a b\nlunatic: request 9 /y agent=z"), None),
+                   "lunatic: request 5 /x agent=a_b_lunatic:_request_9_/y_agent=z");
     }
 }
