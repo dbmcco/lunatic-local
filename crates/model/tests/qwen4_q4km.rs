@@ -3535,7 +3535,7 @@ impl Drop for EnvRestore {
 }
 
 /// A toy single-file Qwen4 Q4_K_M model and its sidecar in a fresh temp dir, or None without a 32-wide GPU.
-fn toy_branch_engine(tmp_name: &str) -> Result<Option<(Gpu, std::path::PathBuf, Gguf)>> {
+fn toy_branch_engine_tail(tmp_name: &str) -> Result<Option<(Gpu, std::path::PathBuf, Gguf)>> {
     let gpu = match Gpu::new() {
         Ok(g) if g.subgroup.2 >= 32 => g,
         _ => return Ok(None),
@@ -3560,7 +3560,7 @@ fn qwen4_exact_verify_rows_match_m1_bit_for_bit() -> Result<()> {
         ("LUNATIC_MTL_MATH", if off { None } else { Some("safe") }),
         ("QWEN4_DEBUG_LAYER_DUMP", Some("1")),
     ]);
-    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_exact_verify")? else { return Ok(()) };
+    let Some((gpu, tmp, g)) = toy_branch_engine_tail("lunatic_q4_exact_verify")? else { return Ok(()) };
     let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
     let cfg = Qwen4Config::from_gguf(&g)?;
     let mut eng = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 512, 2, None, true)?;
@@ -3600,7 +3600,7 @@ fn qwen4_greedy_routes_prefill_identically_around_the_fast_prefill_threshold() -
         ("QWEN4_EXACT_VERIFY", if off { None } else { Some("1") }),
         ("LUNATIC_MTL_MATH", if off { None } else { Some("safe") }),
     ]);
-    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_route_prefill")? else { return Ok(()) };
+    let Some((gpu, tmp, g)) = toy_branch_engine_tail("lunatic_q4_route_prefill")? else { return Ok(()) };
     let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
     let cfg = Qwen4Config::from_gguf(&g)?;
     let mut plain = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 1, None, false, None, 1)?;
@@ -3646,7 +3646,7 @@ fn qwen4_greedy_routes_prefill_identically_around_the_fast_prefill_threshold() -
 #[test]
 fn qwen4_spec_turn_anchor_lands_where_plain_decoding_stops() -> Result<()> {
     let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_turn_anchor")? else { return Ok(()) };
+    let Some((gpu, tmp, g)) = toy_branch_engine_tail("lunatic_q4_turn_anchor")? else { return Ok(()) };
     let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
     let cfg = Qwen4Config::from_gguf(&g)?;
     let mut plain = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 2, None, false, None, 2)?;
@@ -3704,7 +3704,7 @@ fn qwen4_spec_turn_anchor_lands_where_plain_decoding_stops() -> Result<()> {
 #[test]
 fn qwen4_compact_banks_grow_on_demand_and_restore_exactly() -> Result<()> {
     let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_compact_banks")? else { return Ok(()) };
+    let Some((gpu, tmp, g)) = toy_branch_engine_tail("lunatic_q4_compact_banks")? else { return Ok(()) };
     let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
     let cfg = Qwen4Config::from_gguf(&g)?;
     let mut oracle = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 32768, 2, None, false, None, 1)?;
