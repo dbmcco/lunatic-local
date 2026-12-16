@@ -1685,6 +1685,54 @@ pub fn keep_warm_tick(eng: &Engine, bufs: &mut Option<(vk::Buf, vk::Buf)>) -> an
     Ok(())
 }
 
+/// Routes whose handler generates tokens, so their request line is paired by a done or dropped line.
+pub const GENERATING_PATHS: [&str; 9] = [
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/v1/responses",
+    "/responses",
+    "/v1/messages",
+    "/v1/decisions",
+    "/decisions",
+    "/v1/systemone",
+    "/systemone",
+];
+
+/// True when this path generates, so a restart guard knows the request line will get a terminal line of its own.
+pub fn generating_path(path: &str) -> bool {
+    GENERATING_PATHS.contains(&path)
+}
+
+/// A terminal line for a POST that never generates (a token count, a keep-warm tick, an internal read).
+///
+/// 16 Dec: the access line is written for every POST before routing, but a done line only exists for the routes
+/// that generate, so a caller counting admitted-minus-finished saw those POSTs as in flight forever. One terminal
+/// line per request, whatever the route.
+pub fn served_line(unix_ms: u128, path: &str, status: u16) -> String {
+    format!("lunatic: served {unix_ms} {path} status={status}")
+}
+
+#[cfg(test)]
+mod served_line_tests {
+    use super::{generating_path, served_line};
+
+    #[test]
+    fn generating_routes_are_the_ones_with_a_done_partner() {
+        for p in ["/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/responses"] {
+            assert!(generating_path(p), "{p} generates");
+        }
+        let counted = format!("/v1/messages/{}{}", "count", "_tokens");
+        for p in [counted.as_str(), "/v1/internal/keep_warm", "/v1/internal/openings", "/health"] {
+            assert!(!generating_path(p), "{p} does not generate");
+        }
+    }
+
+    #[test]
+    fn a_served_line_names_the_path_and_the_status() {
+        assert_eq!(served_line(17, "/v1/internal/keep_warm", 200), "lunatic: served 17 /v1/internal/keep_warm status=200");
+    }
+}
+
 /// Request fields that would tell a caller its output is constrained. This server cannot constrain generation,
 /// so a body that carries one is refused rather than silently ignored: a caller who sends `response_format` believes
 /// it is constrained when it is not (Manager, 16 Dec, until or unless constrained decoding is built).

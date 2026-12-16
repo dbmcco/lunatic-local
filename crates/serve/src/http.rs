@@ -348,7 +348,19 @@ async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Bod
     let who = get("x-gw-agent").or(get("user-agent"));
     let batch = crate::request_is_batch(get("x-gw-agent"), get("user-agent"), &crate::batch_agents());
     let agent: String = who.unwrap_or("-").chars().map(|c| if c.is_whitespace() { '_' } else { c }).collect();
-    REQUEST_AGENT.scope(agent, REQUEST_BATCH.scope(batch, handle_request(ctx, req))).await
+    // 16 Dec: one terminal line per request, whatever the route. A POST that never generates is closed with a
+    // served line here, so a caller counting admitted-minus-finished (runs/lunatic/inflight.sh, the restart guard)
+    // never sees it as in flight forever.
+    let terminal_path = if req.method() == hyper::Method::POST { Some(req.uri().path().to_string()) } else { None };
+    let resp = REQUEST_AGENT.scope(agent, REQUEST_BATCH.scope(batch, handle_request(ctx, req))).await;
+    if let Some(path) = terminal_path {
+        if !crate::generating_path(&path) {
+            let status = resp.as_ref().map(|r| r.status().as_u16()).unwrap_or(0);
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+            eprintln!("{}", crate::served_line(now, &path, status));
+        }
+    }
+    resp
 }
 
 async fn handle_request(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
