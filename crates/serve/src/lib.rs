@@ -1621,7 +1621,7 @@ pub fn run_generation(
 pub struct QueuedGenReq {
     pub ids: Vec<u32>,
     /// Optional multimodal prompt: `(rendered_prompt_with_sentinels, raw_image_bytes_list)`.
-    pub mm: Option<(String, Vec<Vec<u8>>)>,
+    pub mm: Option<(crate::http::MmPrompt, Vec<Vec<u8>>)>,
     pub prediction_tokens: Option<Vec<u32>>,
     pub shadow_views: Vec<Vec<u32>>,
     pub cached_out: Option<Arc<std::sync::atomic::AtomicUsize>>,
@@ -1645,6 +1645,27 @@ pub struct QueuedGenReq {
 /// the last token (saving the turn's history and anchors). `gone`: nobody was reading any more (a router timeout, a caller giving up, or the handler matched a text stop), so the
 /// run stopped at its next prefill chunk
 /// or token.
+/// Split token ids on sep, returning sep-free chunks: one more chunk than separators, so an image can sit
+/// between them. Qwen4 renders vision ids-first (its chat template emits the image_pad token itself), so this
+/// is how its images reach the model, exactly as split_prompt_with_images does for the string-rendered dialects.
+pub fn split_ids_on_token(ids: &[u32], sep: u32) -> Vec<Vec<u32>> {
+    let mut out: Vec<Vec<u32>> = vec![Vec::new()];
+    for &t in ids {
+        if t == sep {
+            out.push(Vec::new());
+        } else {
+            out.last_mut().expect("always one chunk").push(t);
+        }
+    }
+    out
+}
+
+/// The prompt length the model actually sees for a multimodal request: every text chunk plus every image's own
+/// vision tokens. This is what the served line must report, not the text-only estimate.
+pub fn mm_prompt_tokens(chunks: &[Vec<u32>], img_tokens: &[usize]) -> usize {
+    chunks.iter().map(|c| c.len()).sum::<usize>() + img_tokens.iter().sum::<usize>()
+}
+
 pub fn done_line(unix_ms: u128, agent: &str, prompt: usize, cached: usize, first_ms: Option<u128>, gen: usize, total_ms: u128,
                  decode_ms: Option<u128>, gone: bool) -> String {
     let ms = |m: Option<u128>| m.map(|m| m.to_string()).unwrap_or_else(|| "-".into());
@@ -2103,8 +2124,8 @@ pub fn drain_generation_queue(
             let stops = item.stops.clone();
             let tx = item.tx.clone();
             let cancel = item.cancel.clone();
-            if let Some((prompt_str, img_bytes_list)) = item.mm.take() {
-                let res = (|| -> Result<usize> {
+            if let Some((mm_prompt, img_bytes_list)) = item.mm.take() {
+                let res = (|| -> Result<(usize, usize, Vec<usize>)> {
                     let mut enc_imgs = Vec::with_capacity(img_bytes_list.len());
                     for b in &img_bytes_list {
                         if tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire) {
@@ -2112,25 +2133,68 @@ pub fn drain_generation_queue(
                         }
                         enc_imgs.push(eng.encode_image_bytes(b)?);
                     }
-                    let chunks = eng.split_prompt_with_images(&prompt_str, enc_imgs.len())?;
-                    eng.chat_tokens_mm(&chunks, &enc_imgs, item.max_new, sample_ref, &mut |t| {
-                        if stops.contains(&t) || cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    let img_tokens: Vec<usize> = enc_imgs.iter().map(|im| im.n_tokens).collect();
+                    let chunks = match &mm_prompt {
+                        crate::http::MmPrompt::Text(prompt_str) => eng.split_prompt_with_images(prompt_str, enc_imgs.len())?,
+                        crate::http::MmPrompt::Ids(ids) => {
+                            let Some(sep) = eng.tok.special_id(crate::qwen4_chat::IMAGE_PAD) else {
+                                bail!("tokenizer has no image_pad token, so an image cannot be placed");
+                            };
+                            let chunks = split_ids_on_token(ids, sep);
+                            if chunks.len() != enc_imgs.len() + 1 {
+                                bail!("{} image(s) but {} image slot(s) in the template", enc_imgs.len(), chunks.len() - 1);
+                            }
+                            chunks
+                        }
+                    };
+                    // The count the model will actually see, not the text-only estimate.
+                    let prompt_tokens = mm_prompt_tokens(&chunks, &img_tokens);
+                    let mut first_tok: Option<u128> = None;
+                    let mut last_tok: Option<u128> = None;
+                    let mut n_gen = 0usize;
+                    let t_gen = std::time::Instant::now();
+                    let stop_ids = stops.clone();
+                    let _ = eng.chat_tokens_mm(&chunks, &enc_imgs, item.max_new, sample_ref, &mut |t| {
+                        if stop_ids.contains(&t) || cancel.load(std::sync::atomic::Ordering::Acquire) {
                             return false;
                         }
+                        let now_ms = t_gen.elapsed().as_millis();
+                        first_tok.get_or_insert(now_ms);
+                        last_tok = Some(now_ms);
+                        n_gen += 1;
                         if tx.send(t).is_err() {
                             cancel.store(true, std::sync::atomic::Ordering::Release);
-                            return false;
                         }
                         true
-                    })
+                    })?;
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    eprintln!(
+                        "{}",
+                        done_line(now, &item.agent, prompt_tokens, 0, first_tok, n_gen,
+                                  t_gen.elapsed().as_millis(),
+                                  first_tok.zip(last_tok).map(|(f, l)| l - f),
+                                  tx.is_closed())
+                    );
+                    Ok((prompt_tokens, n_gen, img_tokens))
                 })();
                 #[cfg(feature = "vulkan")]
                 if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
                     q4.set_cancel_flag(None);
                 }
-                if let Err(e) = res {
-                    if !cancel.load(std::sync::atomic::Ordering::Acquire) && !tx.is_closed() {
-                        eprintln!("multimodal chat error: {e:#}");
+                match res {
+                    Ok((prompt_tokens, n_gen, img_tokens)) => eprintln!(
+                        "lunatic: vision agent={} prompt={prompt_tokens} images={} img_tokens={:?} gen={n_gen}",
+                        item.agent,
+                        img_tokens.len(),
+                        img_tokens
+                    ),
+                    Err(e) => {
+                        if !cancel.load(std::sync::atomic::Ordering::Acquire) && !tx.is_closed() {
+                            eprintln!("multimodal chat error: {e:#}");
+                        }
                     }
                 }
                 continue;
@@ -2574,5 +2638,39 @@ mod unsupported_control_field_tests {
     fn leaves_a_normal_body_and_benign_extras_alone() {
         let body = json!({ "messages": [], "temperature": 0.0, "max_tokens": 400, "metadata": { "x": 1 }, "user": "img-astra" });
         assert_eq!(unsupported_control_field(&body), None);
+    }
+}
+
+#[cfg(test)]
+mod mm_prompt_tests {
+    use super::*;
+
+    /// Qwen4 renders vision ids-first, so an image is a separator in the id stream: one image_pad, two chunks.
+    #[test]
+    fn one_image_pad_splits_ids_into_two_chunks_with_the_slot_removed() {
+        let (pad, a, b) = (99u32, 1u32, 2u32);
+        let ids = vec![a, a, pad, b, b, b];
+        assert_eq!(split_ids_on_token(&ids, pad), vec![vec![a, a], vec![b, b, b]]);
+    }
+
+    #[test]
+    fn no_image_pad_leaves_one_chunk() {
+        assert_eq!(split_ids_on_token(&[7, 8, 9], 99), vec![vec![7, 8, 9]]);
+    }
+
+    /// Two images, two separators, three chunks: the count the Qwen4 template must produce for 2 image blocks.
+    #[test]
+    fn two_images_split_into_three_chunks() {
+        let ids = vec![1, 99, 2, 99, 3];
+        assert_eq!(split_ids_on_token(&ids, 99).len(), 3);
+    }
+
+    /// The served line must count the image's own vision tokens, which is the whole point of the trial's bar.
+    #[test]
+    fn prompt_tokens_include_the_image_tokens_not_just_the_text() {
+        let chunks = vec![vec![0u32; 10], vec![0u32; 5]];
+        assert_eq!(mm_prompt_tokens(&chunks, &[]), 15);
+        assert_eq!(mm_prompt_tokens(&chunks, &[576]), 591);
+        assert_eq!(mm_prompt_tokens(&chunks, &[576, 300]), 891);
     }
 }

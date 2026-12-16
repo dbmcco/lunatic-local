@@ -904,9 +904,17 @@ fn build_shadow_views(
 
 // ---- pure-CPU prompt preparation & queue dispatch ----
 
+/// How an image-bearing prompt reaches the model. Qwen4 renders ids first (its chat template emits
+/// `<|image_pad|>` itself), so its images are split out of the token stream; the generic ChatML dialects
+/// render a string with one `IMAGE_SENTINEL` per image.
+#[derive(Debug, Clone)]
+pub enum MmPrompt {
+    Text(String),
+    Ids(Vec<u32>),
+}
 pub struct PreparedPrompt {
     pub ids: Vec<u32>,
-    pub mm: Option<(String, Vec<Vec<u8>>)>,
+    pub mm: Option<(MmPrompt, Vec<Vec<u8>>)>,
     pub stops: Vec<u32>,
     pub qwen4_thinking_open: bool,
     pub prediction_tokens: Option<Vec<u32>>,
@@ -949,7 +957,7 @@ pub fn prepare_prompt(
         .as_deref()
         .or(anth_budget_eff)
         .or(default_effort);
-    if is_qwen4 && images.is_empty() {
+    if is_qwen4 {
         let enable_thinking = raw_body
             .and_then(|v| v.get("enable_thinking").or_else(|| v.get("chat_template_kwargs")?.get("enable_thinking")))
             .and_then(|b| b.as_bool())
@@ -991,9 +999,14 @@ pub fn prepare_prompt(
         let (prediction_tokens, shadow_views) = build_shadow_views(tok, &req.messages, pred_text.as_deref());
         let mut stops = vec![tok.eos()];
         stops.extend_from_slice(extra_stops);
+        let mm = if images.is_empty() {
+            None
+        } else {
+            Some((MmPrompt::Ids(ids.clone()), images))
+        };
         return Ok(PreparedPrompt {
             ids,
-            mm: None,
+            mm,
             stops,
             qwen4_thinking_open: norm_eff != "off",
             prediction_tokens,
@@ -1017,7 +1030,7 @@ pub fn prepare_prompt(
         (ids, None)
     } else {
         let est_ids = tok.encode(&prompt.replace(crate::IMAGE_SENTINEL, "")).unwrap_or_default();
-        (est_ids, Some((prompt, images)))
+        (est_ids, Some((MmPrompt::Text(prompt), images)))
     };
     let thinking = !matches!(
         eff.map(str::trim),

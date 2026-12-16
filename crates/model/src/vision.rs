@@ -101,6 +101,18 @@ impl VisionConfig {
     }
 }
 
+/// The merged vision grid for an image already resized to (w, h): patches divided by the 2x2 merger. Pure, so the
+/// token count an image expands to can be asserted without a GPU or a model file.
+pub fn merged_grid(cfg: &VisionConfig, w: usize, h: usize) -> (usize, usize) {
+    ((w / cfg.patch_size) / cfg.n_merge, (h / cfg.patch_size) / cfg.n_merge)
+}
+
+/// How many LLM tokens one image expands to: nx * ny. A 768-square image at patch 16 and merge 2 is 24x24 = 576.
+pub fn image_token_count(cfg: &VisionConfig, w: usize, h: usize) -> usize {
+    let (nx, ny) = merged_grid(cfg, w, h);
+    nx * ny
+}
+
 /// Output of `VisionEncoder::encode_image_bytes`: projected LLM-ready vision embeddings.
 #[derive(Debug, Clone)]
 pub struct EncodedImage {
@@ -517,8 +529,7 @@ impl VisionEncoder {
         let pre_ms = t_pre.elapsed().as_secs_f64() * 1e3;
         let nx_p = w / self.cfg.patch_size;
         let ny_p = h / self.cfg.patch_size;
-        let nx = nx_p / self.cfg.n_merge;
-        let ny = ny_p / self.cfg.n_merge;
+        let (nx, ny) = merged_grid(&self.cfg, w, h);
         let n_patches = nx_p * ny_p;
         let has_cls = self.cls_embd.is_some();
         let n_pos = n_patches + usize::from(has_cls);
@@ -820,5 +831,56 @@ impl VisionEncoder {
                 (patches_f16, pos_init, pos_wh)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod image_token_tests {
+    use super::*;
+
+    fn cfg_768() -> VisionConfig {
+        VisionConfig {
+            arch: VisionArch::Qwen3Vl,
+            n_layer: 27,
+            n_embd: 1152,
+            n_head: 16,
+            d_head: 72,
+            n_ff: 4304,
+            n_ff_pad: 4304,
+            proj_dim: 2048,
+            patch_size: 16,
+            image_size: 768,
+            n_merge: 2,
+            eps: 1e-5,
+            rope_base: 10000.0,
+            use_erf: true,
+            image_mean: [0.5, 0.5, 0.5],
+            image_std: [0.5, 0.5, 0.5],
+            max_pixels: 28 * 28 * 32 * 32,
+            min_pixels: 4 * 28 * 28,
+        }
+    }
+
+    /// The trial's bar: one synthetic 768-square image is 576 LLM tokens, not zero and not 576 of nothing.
+    #[test]
+    fn a_768_square_image_expands_to_576_tokens() {
+        let cfg = cfg_768();
+        assert_eq!(merged_grid(&cfg, 768, 768), (24, 24));
+        assert_eq!(image_token_count(&cfg, 768, 768), 576);
+    }
+
+    /// A 640x488 photo is 300 tokens, which is the number the Arc B390 recipe reports for the same image.
+    #[test]
+    fn a_640_by_488_photo_expands_to_300_tokens() {
+        assert_eq!(image_token_count(&cfg_768(), 640, 488), 300);
+    }
+
+    /// Landscape costs what the grid says, and the two axes are not transposed.
+    #[test]
+    fn a_landscape_image_counts_by_width_first() {
+        let cfg = cfg_768();
+        assert_eq!(merged_grid(&cfg, 1280, 960), (40, 30));
+        assert_eq!(image_token_count(&cfg, 1280, 960), 1200);
+        assert_eq!(merged_grid(&cfg, 960, 1280), (30, 40));
     }
 }
