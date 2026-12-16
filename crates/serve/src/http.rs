@@ -354,8 +354,11 @@ async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Bod
     let terminal_path = if req.method() == hyper::Method::POST { Some(req.uri().path().to_string()) } else { None };
     let resp = REQUEST_AGENT.scope(agent, REQUEST_BATCH.scope(batch, handle_request(ctx, req))).await;
     if let Some(path) = terminal_path {
-        if !crate::generating_path(&path) {
-            let status = resp.as_ref().map(|r| r.status().as_u16()).unwrap_or(0);
+        let status = resp.as_ref().map(|r| r.status().as_u16()).unwrap_or(0);
+        // A refusal on a generating route never reaches the queue, so it has no done line: 16 Dec, my own 400 for
+        // response_format left one request line with no terminal partner and the restart guard counted it forever.
+        // Every request line gets exactly one terminal line, whatever the route returns.
+        if !crate::generating_path(&path) || status >= 400 {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
             eprintln!("{}", crate::served_line(now, &path, status));
         }
