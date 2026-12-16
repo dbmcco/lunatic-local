@@ -49,9 +49,18 @@ inline float erf_approx(float x) {
     return s * (1.0 - poly * exp(-ax * ax));
 }
 
+// Metal's fast-math `tanh` returns NaN for |v| > ~44: it evaluates (e^2v - 1) / (e^2v + 1) and e^2v overflows to
+// inf, so the result is inf/inf. tanh already saturates to +-1 in f32 by |v| = 9.02, so clamping the argument is exact.
+// Without this, any FFN activation above ~10 poisons the whole ViT: the patch GEMM is finite, layer 9's GELU turns
+// NaN, and every token embedding comes out NaN.
+inline float safe_tanh(float v) {
+    if (v > 15.0) { return 1.0; }
+    if (v < -15.0) { return -1.0; }
+    return tanh(v);
+}
 inline float gelu_tanh(float x) {
     const float K = 0.7978845608028654; // sqrt(2 / pi)
-    return 0.5 * x * (1.0 + tanh(K * x * (1.0 + 0.044715 * x * x)));
+    return 0.5 * x * (1.0 + safe_tanh(K * x * (1.0 + 0.044715 * x * x)));
 }
 
 inline float gelu_erf(float x) {

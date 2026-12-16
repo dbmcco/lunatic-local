@@ -32,7 +32,6 @@ fn stats(e: &model::vision::EncodedImage) -> (usize, f64, f64, u64) {
 }
 
 #[test]
-#[ignore = "known failing: the Metal vision encode returns NaN embeddings (16 Dec)"]
 fn image_embeddings_are_finite() {
     let Ok(mmproj) = std::env::var("MMPROJ") else {
         eprintln!("MMPROJ unset: skipping the probe");
