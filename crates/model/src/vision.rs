@@ -241,6 +241,8 @@ pub struct VisionEncoder {
     i_h: usize,
     i_xn_f16: usize,
     i_pos_2d: usize,
+    i_sub: usize,
+    c_patch: usize,
     i_mm_out: usize,
 }
 
@@ -515,7 +517,7 @@ impl VisionEncoder {
             cfg, max_pos, k_patch_pad, has_patch_bias, pos_embd, pos_side, cls_embd,
             keep, pipes, pi_patch, p_patch_add, layers, p_pre_ln, p_attn, p_post_ln, p_merge,
             pi_mm0, p_mm0_gelu, pi_mm1, p_mm1_bias,
-            i_h, i_xn_f16, i_pos_2d, i_mm_out,
+            i_h, i_sub, i_xn_f16, i_pos_2d, i_mm_out, c_patch,
         })
     }
 
@@ -579,8 +581,10 @@ impl VisionEncoder {
         if let Some(p_pre) = self.p_pre_ln {
             add2(&mut pushes, &mut meta, p_pre, q4_op_push(VIT_OP_LAYERNORM_F16, e, 1, 0, 0, 0, eps, 0.0), 1, n32, true);
         }
+        let mark_patch = meta.len();
 
         let is_inkling = self.cfg.arch == VisionArch::Inkling2v;
+        let mut mark_blk0 = 0usize;
         let attn_scale = 1.0 / (self.cfg.d_head as f32).sqrt();
         for lyr in &self.layers {
             add2(&mut pushes, &mut meta, lyr.p_ln1, q4_op_push(VIT_OP_LAYERNORM_F16, e, 0, 0, 0, 0, eps, 0.0), 1, n32, true);
@@ -601,6 +605,9 @@ impl VisionEncoder {
             add2(&mut pushes, &mut meta, lyr.p_gelu, q4_op_push(VIT_OP_BIAS_GELU_F16, ff_pad, 1, use_erf, 0, 0, 0.0, 0.0), (ff_pad / 2).div_ceil(256), n32, true);
             add_mm(&mut pushes, &mut meta, lyr.pi_dn, e, n32, ff_pad, true);
             add2(&mut pushes, &mut meta, lyr.p_post_ffn, q4_op_push(VIT_OP_BIAS_LS_RES_LN_F16, e, 1, u32::from(lyr.has_ls2), 0, 0, eps, 0.0), 1, n32, true);
+            if mark_blk0 == 0 {
+                mark_blk0 = meta.len();
+            }
         }
 
         if let Some(p_pln) = self.p_post_ln {
@@ -642,6 +649,32 @@ impl VisionEncoder {
             eprintln!("  [layer 0 x {}L] {s}", self.layers.len());
         }
 
+        // Stage readback for a numeric hunt (off by default): LUNATIC_VIT_DUMP=1 prints the statistics at three
+        // boundaries, LUNATIC_VIT_DUMP_X=<dir> also writes the packed patches, the patch weights and the GEMM output.
+        // 16 Dec: this is how the all-NaN embeddings were traced to the first dispatch. See tests/vision_metal_probe.rs.
+        if std::env::var_os("LUNATIC_VIT_DUMP").is_some() || std::env::var_os("LUNATIC_VIT_DUMP_X").is_some() {
+            let dir = std::env::var("LUNATIC_VIT_DUMP_X").ok();
+            let marks: [(&str, usize); 4] = [("gemm", 1), ("patch+pos", mark_patch), ("block0", mark_blk0), ("all", items.len())];
+            for (label, k) in marks {
+                gpu.run_items(&items[..k.min(items.len())], 1)?;
+                let mut f = vec![0.0f32; n_pos * self.cfg.n_embd];
+                gpu.read_buf(&self.keep[self.i_h], bytemuck::cast_slice_mut(&mut f))?;
+                let finite = f.iter().filter(|v| v.is_finite()).count();
+                let rms = if finite > 0 { (f.iter().filter(|v| v.is_finite()).map(|v| (v * v) as f64).sum::<f64>() / finite as f64).sqrt() } else { f64::NAN };
+                let mx = f.iter().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, |a, b| a.max(*b));
+                eprintln!("  [vit dump] {label} k={k} n={} finite={finite} max={mx:.4} rms={rms:.4} first4={:?}", f.len(), &f[..4.min(f.len())]);
+                if let Some(d) = &dir {
+                    use std::io::Write;
+                    let mut g = vec![0.0f32; n_pos * self.cfg.n_embd];
+                    gpu.read_buf(&self.keep[self.i_sub], bytemuck::cast_slice_mut(&mut g))?;
+                    let mut w = vec![0u8; e as usize * self.k_patch_pad * 2];
+                    gpu.read_buf(&self.keep[self.c_patch], &mut w)?;
+                    let _ = std::fs::File::create(std::path::Path::new(d).join(format!("gemm_at_{}.f32", label.replace('+', "_"))))
+                        .and_then(|mut fh| fh.write_all(bytemuck::cast_slice(&g)));
+                    let _ = std::fs::File::create(std::path::Path::new(d).join("patch_w.f16")).and_then(|mut fh| fh.write_all(&w));
+                }
+            }
+        }
         let mut embds = vec![0.0f32; n_merged as usize * self.cfg.proj_dim];
         gpu.read_buf(&self.keep[self.i_mm_out], bytemuck::cast_slice_mut(&mut embds))?;
 
