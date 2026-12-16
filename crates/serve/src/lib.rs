@@ -1685,6 +1685,24 @@ pub fn keep_warm_tick(eng: &Engine, bufs: &mut Option<(vk::Buf, vk::Buf)>) -> an
     Ok(())
 }
 
+/// Request fields that would tell a caller its output is constrained. This server cannot constrain generation,
+/// so a body that carries one is refused rather than silently ignored: a caller who sends `response_format` believes
+/// it is constrained when it is not (Manager, 16 Dec, until or unless constrained decoding is built).
+pub const UNSUPPORTED_CONTROL_FIELDS: [&str; 7] = [
+    "response_format",
+    "json_schema",
+    "grammar",
+    "guided_json",
+    "guided_regex",
+    "guided_choice",
+    "json_mode",
+];
+
+/// The first unsupported control field present in a request body, if any.
+pub fn unsupported_control_field(body: &serde_json::Value) -> Option<&'static str> {
+    UNSUPPORTED_CONTROL_FIELDS.iter().copied().find(|f| body.get(f).is_some())
+}
+
 /// A queued request whose client left before it ran: skipped, no work done.
 pub fn dropped_line(unix_ms: u128, agent: &str, prompt: usize) -> String {
     format!("lunatic: dropped {unix_ms} agent={agent} prompt={prompt} (client gone before it ran)")
@@ -2488,5 +2506,25 @@ mod keep_warm_tests {
         assert_eq!(keep_warm_ms_from(br#"{"ms": 600001}"#), None);
         assert_eq!(keep_warm_ms_from(b"1000"), None);
         assert_eq!(keep_warm_ms_from(br#"{"ms": "1000"}"#), None);
+    }
+}
+
+#[cfg(test)]
+mod unsupported_control_field_tests {
+    use super::unsupported_control_field;
+    use serde_json::json;
+
+    #[test]
+    fn names_the_field_that_promises_constrained_decoding() {
+        for f in ["response_format", "json_schema", "grammar", "guided_json", "guided_regex", "guided_choice", "json_mode"] {
+            let body = json!({ "messages": [], f: { "type": "json_object" } });
+            assert_eq!(unsupported_control_field(&body), Some(f), "a body with {f} must be refused, not ignored");
+        }
+    }
+
+    #[test]
+    fn leaves_a_normal_body_and_benign_extras_alone() {
+        let body = json!({ "messages": [], "temperature": 0.0, "max_tokens": 400, "metadata": { "x": 1 }, "user": "img-astra" });
+        assert_eq!(unsupported_control_field(&body), None);
     }
 }

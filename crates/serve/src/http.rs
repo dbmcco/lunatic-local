@@ -1579,6 +1579,12 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
     };
+    if let Some(f) = crate::unsupported_control_field(&v) {
+        return Ok(err_resp(
+            &format!("unsupported field: {f} (this server cannot constrain generation; validate or repair the output after it returns)"),
+            StatusCode::BAD_REQUEST,
+        ));
+    }
     let (msgs, images) = match parse_messages_mm(&v["messages"]) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),

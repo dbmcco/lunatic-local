@@ -1117,3 +1117,14 @@ fn issue27_live_http_qwen4_messages_and_tcp_disconnect_cancels_generation() -> a
     })?;
     Ok(())
 }
+
+/// The chat route must refuse an unsupported control field before it builds a prompt: a caller that sends
+/// `response_format` believes generation is constrained, and this server cannot constrain it (Manager, 16 Dec).
+#[test]
+fn the_chat_route_refuses_an_unsupported_control_field_before_generating() {
+    let src = include_str!("../src/http.rs");
+    let head = src.split("async fn chat_completions").nth(1).expect("chat route");
+    let head = &head[..2000];
+    assert!(head.contains("unsupported_control_field"), "the route checks the body for one");
+    assert!(head.contains("StatusCode::BAD_REQUEST"), "and refuses it with a 400 that names the field");
+}
