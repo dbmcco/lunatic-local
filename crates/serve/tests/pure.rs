@@ -260,7 +260,7 @@ fn cuda_toy_engine_serves_greedy_and_sampled_tokens_without_vulkan() -> anyhow::
     })?;
     assert!(!greedy_toks.is_empty() && n1 >= greedy_toks.len());
 
-    let scfg = model::sample::SampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.0 };
+    let scfg = model::sample::SampleCfg { temp: 0.7, top_k: 8, top_p: 0.9, min_p: 0.0, presence_penalty: 0.0 };
     let mut sampled_toks = Vec::new();
     let _ = eng.chat_tokens(&ids, 8, Some((&scfg, 42)), &mut |t| {
         if t == eos || t == 256 {
@@ -396,6 +396,25 @@ fn models_list_includes_standard_fields_and_preserves_existing() {
     assert_eq!(m["max_model_len"], 131_072);
     assert_eq!(m["surfaces"], serde_json::json!(["chat", "decisions", "systemone"]));
     assert_eq!(m["vision"], true);
+}
+
+#[test]
+fn sample_of_reads_presence_penalty_and_clamps_it() {
+    let (cfg, _) = serve::http::sample_of(&serde_json::json!({"temperature": 0.7, "presence_penalty": 1.5})).unwrap();
+    assert!((cfg.presence_penalty - 1.5).abs() < 1e-6);
+    let (cfg, _) = serve::http::sample_of(&serde_json::json!({"temperature": 0.7, "presence_penalty": 9.0})).unwrap();
+    assert!((cfg.presence_penalty - 2.0).abs() < 1e-6, "OpenAI's range is -2..2");
+    let (cfg, _) = serve::http::sample_of(&serde_json::json!({"temperature": 0.7})).unwrap();
+    assert_eq!(cfg.presence_penalty, 0.0);
+}
+
+#[test]
+fn presence_penalty_without_temperature_is_refused_not_ignored() {
+    // the greedy path never reaches the sampler, so it would drop the penalty without a word
+    assert!(serve::http::sampling_error(&serde_json::json!({"presence_penalty": 1.5})).is_some());
+    assert!(serve::http::sampling_error(&serde_json::json!({"temperature": 0, "presence_penalty": 1.5})).is_some());
+    assert!(serve::http::sampling_error(&serde_json::json!({"temperature": 0.7, "presence_penalty": 1.5})).is_none());
+    assert!(serve::http::sampling_error(&serde_json::json!({"temperature": 0})).is_none());
 }
 
 #[test]

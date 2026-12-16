@@ -583,6 +583,19 @@ pub fn parse_completion_prompt(
     }
 }
 
+fn presence_of(v: &Value) -> f32 {
+    let p = v.get("presence_penalty").and_then(|t| t.as_f64()).unwrap_or(0.0) as f32;
+    if p.is_finite() { p.clamp(-2.0, 2.0) } else { 0.0 }
+}
+
+/// A request lunatic would otherwise misread: presence_penalty needs temperature > 0, since the greedy path never
+/// reaches the sampler and would drop the penalty without a word.
+pub fn sampling_error(v: &Value) -> Option<String> {
+    let temp = v.get("temperature").and_then(|t| t.as_f64()).unwrap_or(0.0);
+    (presence_of(v) != 0.0 && !(temp.is_finite() && temp > 0.0))
+        .then(|| "presence_penalty needs temperature > 0".to_string())
+}
+
 pub fn sample_of(v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
     let temp = v.get("temperature").and_then(|t| t.as_f64()).unwrap_or(0.0) as f32;
     if !temp.is_finite() || temp <= 0.0 {
@@ -601,7 +614,7 @@ pub fn sample_of(v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(1)
         });
-    Some((model::sample::SampleCfg { temp, top_k, top_p, min_p }, seed))
+    Some((model::sample::SampleCfg { temp, top_k, top_p, min_p, presence_penalty: presence_of(v) }, seed))
 }
 
 // ---- incremental UTF-8 decoder, stop matcher, and Qwen4 phase tracker ----
@@ -1473,6 +1486,9 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
     };
+    if let Some(m) = sampling_error(&v) {
+        return Ok(err_resp(&m, StatusCode::BAD_REQUEST));
+    }
     let prompt = match parse_completion_prompt(&v, ctx.tok.vocab_size()) {
         Ok(p) => p,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
@@ -1572,6 +1588,9 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
     };
+    if let Some(m) = sampling_error(&v) {
+        return Ok(err_resp(&m, StatusCode::BAD_REQUEST));
+    }
     let (msgs, images) = match parse_messages_mm(&v["messages"]) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
@@ -1817,6 +1836,9 @@ async fn responses_openai(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
     };
+    if let Some(m) = sampling_error(&v) {
+        return Ok(err_resp(&m, StatusCode::BAD_REQUEST));
+    }
     if let Some(pid) = v.get("previous_response_id").and_then(|x| x.as_str()) {
         if !pid.is_empty() {
             return Ok(err_resp(
@@ -2162,6 +2184,9 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
         Ok(v) => v,
         Err(e) => return Ok(err_resp(&format!("bad json: {e}"), StatusCode::BAD_REQUEST)),
     };
+    if let Some(m) = sampling_error(&v) {
+        return Ok(err_resp(&m, StatusCode::BAD_REQUEST));
+    }
     let max_new = match v.get("max_tokens").and_then(|m| m.as_u64()) {
         Some(m) => m as usize,
         None => return Ok(err_resp("max_tokens required", StatusCode::BAD_REQUEST)),
