@@ -4080,7 +4080,7 @@ impl Qwen4Gpu {
         }
         let _ple_ka = self.ple_table.as_ref().map(|p| p.enter_active());
         let mut stats = SpecStats::default();
-        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
         let mut rng = sample.map(|(_, seed)| Rng::new(seed));
         let mut logits_buf = if !greedy { vec![0.0f32; self.cfg.vocab_size as usize] } else { Vec::new() };
 
@@ -4351,7 +4351,7 @@ impl Qwen4Gpu {
         sample: Option<(&SampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<usize> {
-        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
         let mut rng = sample.map(|(_, seed)| Rng::new(seed));
         let mut logits_buf = if !greedy { vec![0.0f32; self.cfg.vocab_size as usize] } else { Vec::new() };
         let (mut next_tok, total) = self.prefill_fast_mm(gpu, segs)?;
@@ -4837,7 +4837,7 @@ impl Qwen4Gpu {
         if prompt.is_empty() && !self.has_restored_exact() {
             bail!("empty prompt");
         }
-        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
         let has_pred_or_shadow = prediction_tokens.map(|p| !p.is_empty()).unwrap_or(false) || !shadow_views.is_empty();
         let can_verify = self.batch_m >= 2 && self.cmd_batch.is_some();
 

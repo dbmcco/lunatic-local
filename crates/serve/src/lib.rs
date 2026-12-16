@@ -1357,7 +1357,7 @@ impl Engine {
                             cached = c_tok;
                         }
                         ModelGraph::Qwen35(q35, nd) => {
-                            let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                            let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
                             if greedy && model::suffix::suffix_enabled() {
                                 q35.set_prediction_tokens(prediction_tokens);
                                 if !shadow_views.is_empty() {
@@ -1415,7 +1415,7 @@ impl Engine {
                             )?;
                         }
                         ModelGraph::Flint(fl) => {
-                            let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+                            let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
                             if greedy && model::suffix::suffix_enabled() {
                                 fl.set_prediction_tokens(prediction_tokens);
                                 if !shadow_views.is_empty() {
@@ -2350,7 +2350,7 @@ pub fn drain_generation_queue(
                 let b_toks: Vec<u32> = active.iter().map(|s| s.cur_tok).collect();
                 let b_pos: Vec<usize> = active.iter().map(|s| s.pos).collect();
                 let b_samp: Vec<Option<(cuda::CudaSampleCfg, u64)>> = active.iter().map(|s| s.sample).collect();
-                let all_greedy = b_samp.iter().all(|s| s.is_none_or(|(c, _)| c.temp <= 0.0));
+                let all_greedy = b_samp.iter().all(|s| s.is_none_or(|(c, _)| c.is_greedy()));
 
                 if all_greedy && spec_cooldown == 0 && runner.can_batched_spec(&b_slots, &b_pos) {
                     let multi_preds = match runner.step_batched_spec_slots(&b_slots, &b_toks, &b_pos) {

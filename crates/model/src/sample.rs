@@ -57,6 +57,8 @@ impl Default for SampleCfg {
 
 impl SampleCfg {
     pub fn greedy() -> Self { Self { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0, presence_penalty: 0.0 } }
+    /// The GPU argmax fast path applies: temperature 0 and nothing that needs the sampler (a presence penalty does).
+    pub fn is_greedy(&self) -> bool { self.temp <= 0.0 && self.presence_penalty == 0.0 }
 }
 
 /// argmax over penalised logits (only reached when a greedy cfg carries a presence penalty)
@@ -445,6 +447,22 @@ mod tests {
         assert_eq!(sample(&l, &cfg, &mut rng), 7);
         assert_eq!(sample(&l, &cfg, &mut rng), 8);
         assert_eq!(sample(&l, &cfg, &mut rng), 7, "both seen: each lowered once, so 7 leads again");
+    }
+
+    #[test]
+    fn greedy_with_a_presence_penalty_still_reaches_the_sampler() {
+        // Manager, 16 Dec: greedy plus a penalty is meaningful (vLLM allows it), so it is accepted, not refused
+        assert!(SampleCfg::greedy().is_greedy());
+        let g = SampleCfg { presence_penalty: 1.0, ..SampleCfg::greedy() };
+        assert!(!g.is_greedy(), "the GPU argmax fast path would drop the penalty");
+        assert!(!SampleCfg { temp: 0.7, ..SampleCfg::greedy() }.is_greedy());
+        let l = two_close(100);
+        let mut rng = Rng::new(3);
+        assert_eq!(sample(&l, &g, &mut rng), 7);
+        assert_eq!(sample(&l, &g, &mut rng), 8, "argmax over penalised logits");
+        let mut rng2 = Rng::new(3);
+        assert_eq!(accept_or_resample_f32(&l, 7, &g, &mut rng2), (true, 7));
+        assert_eq!(accept_or_resample_f32(&l, 7, &g, &mut rng2), (false, 8));
     }
 
     #[test]

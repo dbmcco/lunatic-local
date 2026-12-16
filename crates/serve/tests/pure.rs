@@ -409,12 +409,15 @@ fn sample_of_reads_presence_penalty_and_clamps_it() {
 }
 
 #[test]
-fn presence_penalty_without_temperature_is_refused_not_ignored() {
-    // the greedy path never reaches the sampler, so it would drop the penalty without a word
-    assert!(serve::http::sampling_error(&serde_json::json!({"presence_penalty": 1.5})).is_some());
-    assert!(serve::http::sampling_error(&serde_json::json!({"temperature": 0, "presence_penalty": 1.5})).is_some());
-    assert!(serve::http::sampling_error(&serde_json::json!({"temperature": 0.7, "presence_penalty": 1.5})).is_none());
-    assert!(serve::http::sampling_error(&serde_json::json!({"temperature": 0})).is_none());
+fn presence_penalty_without_temperature_is_greedy_with_the_penalty() {
+    // Manager, 16 Dec: accepted, not refused; it must leave the greedy fast path, which never reaches the sampler
+    for v in [serde_json::json!({"presence_penalty": 1.5}), serde_json::json!({"temperature": 0, "presence_penalty": 1.5})] {
+        let (cfg, _) = serve::http::sample_of(&v).expect("a penalty needs the sampler");
+        assert_eq!(cfg.temp, 0.0);
+        assert!((cfg.presence_penalty - 1.5).abs() < 1e-6);
+        assert!(!cfg.is_greedy());
+    }
+    assert!(serve::http::sample_of(&serde_json::json!({"temperature": 0})).is_none(), "plain greedy keeps the fast path");
 }
 
 #[test]
