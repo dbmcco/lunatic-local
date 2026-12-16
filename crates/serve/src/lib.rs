@@ -1625,6 +1625,8 @@ pub struct QueuedGenReq {
     pub prediction_tokens: Option<Vec<u32>>,
     pub shadow_views: Vec<Vec<u32>>,
     pub cached_out: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// Where the worker publishes the prompt length it actually fed the model, for the response's usage block.
+    pub measured_prompt_out: Option<Arc<std::sync::atomic::AtomicUsize>>,
     pub cancel: Arc<std::sync::atomic::AtomicBool>,
     pub max_new: usize,
     pub sample: Option<(SampleCfg, u64)>,
@@ -2149,6 +2151,10 @@ pub fn drain_generation_queue(
                     };
                     // The count the model will actually see, not the text-only estimate.
                     let prompt_tokens = mm_prompt_tokens(&chunks, &img_tokens);
+                    // The response usage must report this, not the text-only estimate the template leaves behind.
+                    if let Some(m) = &item.measured_prompt_out {
+                        m.store(prompt_tokens, std::sync::atomic::Ordering::Release);
+                    }
                     let mut first_tok: Option<u128> = None;
                     let mut last_tok: Option<u128> = None;
                     let mut n_gen = 0usize;
@@ -2673,4 +2679,14 @@ mod mm_prompt_tests {
         assert_eq!(mm_prompt_tokens(&chunks, &[576]), 591);
         assert_eq!(mm_prompt_tokens(&chunks, &[576, 300]), 891);
     }
+}
+
+/// The response's usage block must report the prompt length the model actually saw. On the vision path that is text
+/// chunks plus every image's own tokens (41 + 576 = 617 for a 768x768 image), not the text-only estimate the template
+/// leaves behind (42). Measured on the lane: usage said 42 while the served line correctly said 617.
+#[test]
+fn vision_usage_reports_what_the_model_saw() {
+    assert_eq!(crate::http::seen_prompt_tokens(0, 42), 42, "text-only: the estimate is exact");
+    assert_eq!(crate::http::seen_prompt_tokens(617, 42), 617, "vision: what the worker measured wins");
+    assert_eq!(crate::http::seen_prompt_tokens(0, 39), 39);
 }

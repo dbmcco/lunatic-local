@@ -1062,6 +1062,9 @@ struct Job {
     max_new: usize,
     prompt_tokens: usize,
     cached_tokens: Arc<AtomicUsize>,
+    /// What the worker measured the model actually saw (text chunks + each image's vision tokens). Zero until the
+    /// vision path sets it; the text-only estimate is exact when there is no image.
+    measured_prompt: Arc<AtomicUsize>,
     cancel: Arc<AtomicBool>,
     tok: Arc<tokenizer::Tokenizer>,
     model: String,
@@ -1069,6 +1072,17 @@ struct Job {
     qwen4_thinking_open: bool,
 }
 
+/// The prompt length the model actually saw. On the vision path the worker measures it once the image has been
+/// encoded (text chunks plus each image's own vision tokens) and stores it on the job; until then - and always for a
+/// text-only request, where there is no image - the text-only estimate is the right answer.
+pub fn seen_prompt_tokens(measured: usize, text_only_estimate: usize) -> usize {
+    if measured > 0 { measured } else { text_only_estimate }
+}
+impl Job {
+    fn seen_prompt(&self) -> usize {
+        seen_prompt_tokens(self.measured_prompt.load(std::sync::atomic::Ordering::Acquire), self.prompt_tokens)
+    }
+}
 /// Enqueue a prepared prompt without touching the GPU mutex; spawn scheduler worker if idle.
 fn enqueue_prepared(
     ctx: Arc<SrvCtx>,
@@ -1078,11 +1092,13 @@ fn enqueue_prepared(
 ) -> (Arc<Job>, mpsc::UnboundedReceiver<u32>) {
     let (tx, rx) = mpsc::unbounded_channel::<u32>();
     let cached_tokens = Arc::new(AtomicUsize::new(0));
+    let measured_prompt = Arc::new(AtomicUsize::new(0));
     let cancel = Arc::new(AtomicBool::new(false));
     let job = Arc::new(Job {
         max_new,
         prompt_tokens: prepared.ids.len(),
         cached_tokens: cached_tokens.clone(),
+        measured_prompt: measured_prompt.clone(),
         cancel: cancel.clone(),
         tok: ctx.tok.clone(),
         model: ctx.model_name.clone(),
@@ -1099,6 +1115,7 @@ fn enqueue_prepared(
         prediction_tokens: prepared.prediction_tokens,
         shadow_views: prepared.shadow_views,
         cached_out: Some(cached_tokens),
+        measured_prompt_out: Some(measured_prompt),
         first_cached: None,
         batch: REQUEST_BATCH.try_with(|b| *b).unwrap_or(false),
         agent: REQUEST_AGENT.try_with(|a| a.clone()).unwrap_or_else(|_| "-".into()),
@@ -1594,8 +1611,8 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
             "created": unix_now(),
             "model": model,
             "choices": [{"text": text, "index": 0, "logprobs": null, "finish_reason": finish}],
-            "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": n,
-                      "total_tokens": job.prompt_tokens + n}
+            "usage": {"prompt_tokens": job.seen_prompt(), "completion_tokens": n,
+                      "total_tokens": job.seen_prompt() + n}
         })))
     }
 }
@@ -1735,8 +1752,8 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
             "created": unix_now(),
             "model": model,
             "choices": [{"index": 0, "message": msg, "finish_reason": fin}],
-            "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": ids.len(),
-                      "total_tokens": job.prompt_tokens + ids.len(),
+            "usage": {"prompt_tokens": job.seen_prompt(), "completion_tokens": ids.len(),
+                      "total_tokens": job.seen_prompt() + ids.len(),
                       "prompt_tokens_details": {"cached_tokens": cached}}
         })))
     } else {
@@ -1757,8 +1774,8 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
             "model": model,
             "choices": [{"index": 0, "message": {"role": "assistant", "content": text},
                          "finish_reason": finish}],
-            "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": n,
-                      "total_tokens": job.prompt_tokens + n,
+            "usage": {"prompt_tokens": job.seen_prompt(), "completion_tokens": n,
+                      "total_tokens": job.seen_prompt() + n,
                       "prompt_tokens_details": {"cached_tokens": cached}}
         })))
     }
@@ -1820,8 +1837,8 @@ async fn sse_openai(
         let cached = job.cached_tokens.load(Ordering::Acquire);
         let usage = json!({"id": id, "object": "chat.completion.chunk", "created": unix_now(),
                            "model": model, "choices": [],
-                           "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": n,
-                                     "total_tokens": job.prompt_tokens + n,
+                           "usage": {"prompt_tokens": job.seen_prompt(), "completion_tokens": n,
+                                     "total_tokens": job.seen_prompt() + n,
                                      "prompt_tokens_details": {"cached_tokens": cached}}});
         let _ = sx.send_now(format!("data: {usage}\n\n")).await;
     }
@@ -1959,10 +1976,10 @@ async fn responses_openai(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
             "status": if incomplete { "incomplete" } else { "completed" },
             "output": output,
             "usage": {
-                "input_tokens": job.prompt_tokens,
+                "input_tokens": job.seen_prompt(),
                 "input_tokens_details": {"cached_tokens": cached},
                 "output_tokens": n,
-                "total_tokens": job.prompt_tokens + n,
+                "total_tokens": job.seen_prompt() + n,
                 "output_tokens_details": {},
             },
             "incomplete_details": if incomplete { json!({"reason": "max_output_tokens"}) } else { Value::Null },
@@ -2135,10 +2152,10 @@ async fn sse_responses(
         "status": if incomplete { "incomplete" } else { "completed" },
         "output": output,
         "usage": {
-            "input_tokens": job.prompt_tokens,
+            "input_tokens": job.seen_prompt(),
             "input_tokens_details": {"cached_tokens": cached},
             "output_tokens": n,
-            "total_tokens": job.prompt_tokens + n,
+            "total_tokens": job.seen_prompt() + n,
             "output_tokens_details": {},
         },
     });
@@ -2332,7 +2349,7 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
             "content": blocks,
             "stop_reason": stop_reason,
             "stop_sequence": stop_seq_val,
-            "usage": {"input_tokens": job.prompt_tokens, "output_tokens": ids.len()}
+            "usage": {"input_tokens": job.seen_prompt(), "output_tokens": ids.len()}
         })))
     } else {
         let mut guard = CancelOnDrop::new(job.cancel.clone());
@@ -2356,7 +2373,7 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
             "content": [{"type": "text", "text": text}],
             "stop_reason": stop_reason,
             "stop_sequence": stop_seq_val,
-            "usage": {"input_tokens": job.prompt_tokens, "output_tokens": n}
+            "usage": {"input_tokens": job.seen_prompt(), "output_tokens": n}
         })))
     }
 }
@@ -2377,7 +2394,7 @@ async fn sse_anthropic(
             json!({"type": "message_start", "message": {
                 "id": id, "type": "message", "role": "assistant", "model": model,
                 "content": [], "stop_reason": null, "stop_sequence": null,
-                "usage": {"input_tokens": job.prompt_tokens, "output_tokens": 0}}}),
+                "usage": {"input_tokens": job.seen_prompt(), "output_tokens": 0}}}),
         ))
         .await
     {
