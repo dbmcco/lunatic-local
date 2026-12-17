@@ -1209,7 +1209,14 @@ impl Qwen4Gpu {
         }
         let eps = cfg.rms_eps;
         let inv_hc = 1.0f32 / hc as f32;
-        let k_exp = cfg.n_expert_used as usize;
+        // Experiment knob: how many experts a token actually reads. The file says 8 of 256; a token streams the weights of
+        // every selected expert, so this is a direct lever on bytes per token - the only lever left on a bandwidth-bound
+        // box. Gated and defaulted to the model's own value; LUNATIC_QWEN4_TOP_K=4 halves expert traffic.
+        let k_exp = std::env::var("LUNATIC_QWEN4_TOP_K")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&k| k > 0 && k <= cfg.n_expert_used as usize)
+            .unwrap_or(cfg.n_expert_used as usize);
         let n_exp = cfg.n_expert as usize;
         let n_ff = cfg.n_ff_exp as usize;
         let n_ff_sh = cfg.n_ff_shexp as usize;
