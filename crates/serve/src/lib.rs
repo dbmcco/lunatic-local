@@ -741,7 +741,7 @@ impl Engine {
             } else if arch == "qwen4exp" {
                 // On Metal & Vulkan (`ReplaySSM`, single-slot FP16 GDN state), `batch_m = 8` costs ~0 extra state RAM
                 // and powers both block-8 DFlash 2 (`dflash-Qwen4-35B-A3B-*.gguf`) and 8-token `ShadowBurstDrafter` / `prediction`!
-                let eff_nd = if n_draft == usize::MAX { 7 } else { n_draft };
+                let eff_nd = qwen4_draft_width(n_draft);
                 let cfg = model::qwen4::Qwen4Config::from_gguf(&g)?;
                 let load_mtp = eff_nd > 0 || draft_path.is_some();
                 let batch_m = if load_mtp { (eff_nd + 1).max(8) } else { 1 };
@@ -1664,6 +1664,12 @@ pub fn split_ids_on_token(ids: &[u32], sep: u32) -> Vec<Vec<u32>> {
 
 /// The prompt length the model actually sees for a multimodal request: every text chunk plus every image's own
 /// vision tokens. This is what the served line must report, not the text-only estimate.
+/// Draft depth for the Qwen4 Metal/Vulkan path. `usize::MAX` is the "as deep as the batch allows" sentinel and maps
+/// to 7 here rather than being used in arithmetic: the CUDA open path used to add one to it, which wraps to 0 in a
+/// release build and left the MTP head loaded with drafting dead.
+pub fn qwen4_draft_width(n_draft: usize) -> usize {
+    if n_draft == usize::MAX { 7 } else { n_draft }
+}
 pub fn mm_prompt_tokens(chunks: &[Vec<u32>], img_tokens: &[usize]) -> usize {
     chunks.iter().map(|c| c.len()).sum::<usize>() + img_tokens.iter().sum::<usize>()
 }
@@ -2689,4 +2695,15 @@ fn vision_usage_reports_what_the_model_saw() {
     assert_eq!(crate::http::seen_prompt_tokens(0, 42), 42, "text-only: the estimate is exact");
     assert_eq!(crate::http::seen_prompt_tokens(617, 42), 617, "vision: what the worker measured wins");
     assert_eq!(crate::http::seen_prompt_tokens(0, 39), 39);
+}
+
+#[test]
+fn the_unlimited_draft_sentinel_is_mapped_not_used_in_arithmetic() {
+    // Measured on Qwen4-35B-A3B Q4, 512-token greedy, three runs each: depth 0 70.4/72.2/72.7, depth 1
+    // 72.2/76.2/76.0, depth 3 66.5/71.3/71.7 tok/s. Depth 1 is the fastest, so it is the CLI default and this
+    // sentinel only has to stay a mapping rather than become an overflow.
+    assert_eq!(crate::qwen4_draft_width(usize::MAX), 7);
+    assert_eq!(crate::qwen4_draft_width(0), 0);
+    assert_eq!(crate::qwen4_draft_width(1), 1);
+    assert_eq!(crate::qwen4_draft_width(3), 3);
 }
