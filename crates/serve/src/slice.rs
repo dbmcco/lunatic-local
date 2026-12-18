@@ -61,18 +61,20 @@ pub enum Queued {
 }
 
 /// Which queued request runs next: a held one first; else a request that has not spoken and is `overdue` (it has
-/// waited past the queue's starvation bound, ready or not); else a ready request that has not spoken yet; else
-/// the ready request that has waited longest. The queue is in arrival order and a writer that stepped aside
+/// waited past the queue's starvation bound, ready or not); else a ready request in the top class present
+/// (interactive before batch, `batch[i]` false for interactive) that has not spoken yet; else the ready request
+/// in that class that has waited longest. The queue is in arrival order and a writer that stepped aside
 /// rejoins at the back, so the first ready index is the longest waiter and writers rotate. `None` when nobody is
 /// ready: the queue's existing order then decides.
-pub fn pick_ready(uncached: &[usize], state: &[Queued], overdue: &[bool]) -> Option<usize> {
+pub fn pick_ready(uncached: &[usize], state: &[Queued], overdue: &[bool], batch: &[bool]) -> Option<usize> {
     if let Some(i) = state.iter().position(|s| *s == Queued::Hold) {
         return Some(i);
     }
     if let Some(i) = (0..uncached.len()).find(|&i| overdue[i] && state[i] == Queued::New) {
         return Some(i);
     }
-    let ready = |i: usize| uncached[i] <= READY_TOKENS;
+    let top_is_interactive = batch.iter().any(|b| !b);
+    let ready = |i: usize| batch[i] != top_is_interactive && uncached[i] <= READY_TOKENS;
     (0..uncached.len())
         .find(|&i| ready(i) && state[i] == Queued::New)
         .or_else(|| (0..uncached.len()).find(|&i| ready(i)))
@@ -192,42 +194,58 @@ mod tests {
     #[test]
     fn the_longest_waiting_ready_request_runs_next() {
         // Three parked writers rotate: whoever is at the front goes.
-        assert_eq!(pick_ready(&[0, 0, 0], &[P, P, P], &[false, false, false]), Some(0));
-        assert_eq!(pick_ready(&[20, 30], &[N, N], &[false, false]), Some(0));
+        assert_eq!(pick_ready(&[0, 0, 0], &[P, P, P], &[false, false, false], &[false; 3]), Some(0));
+        assert_eq!(pick_ready(&[20, 30], &[N, N], &[false, false], &[false; 2]), Some(0));
     }
 
     #[test]
     fn a_request_that_has_not_spoken_goes_before_a_parked_writer() {
-        assert_eq!(pick_ready(&[0, 20], &[P, N], &[false, false]), Some(1));
+        assert_eq!(pick_ready(&[0, 20], &[P, N], &[false, false], &[false; 2]), Some(1));
     }
 
     #[test]
     fn a_cold_request_does_not_go_ahead_of_a_ready_one() {
-        assert_eq!(pick_ready(&[13_000, 0], &[N, P], &[false, false]), Some(1));
+        assert_eq!(pick_ready(&[13_000, 0], &[N, P], &[false, false], &[false; 2]), Some(1));
     }
 
     #[test]
     fn the_existing_order_decides_when_nobody_is_ready() {
-        assert_eq!(pick_ready(&[5_000, 9_000], &[N, N], &[false, false]), None);
-        assert_eq!(pick_ready(&[], &[], &[]), None);
+        assert_eq!(pick_ready(&[5_000, 9_000], &[N, N], &[false, false], &[false; 2]), None);
+        assert_eq!(pick_ready(&[], &[], &[], &[false; 0]), None);
     }
 
     #[test]
     fn a_request_the_engine_could_not_hold_runs_at_once() {
-        assert_eq!(pick_ready(&[1, 1, 1], &[N, Queued::Hold, N], &[false, false, false]), Some(1));
+        assert_eq!(pick_ready(&[1, 1, 1], &[N, Queued::Hold, N], &[false, false, false], &[false; 3]), Some(1));
     }
 
     #[test]
     fn a_request_past_the_starvation_bound_goes_before_ready_ones_even_cold() {
-        assert_eq!(pick_ready(&[0, 13_000], &[N, N], &[false, true]), Some(1));
+        assert_eq!(pick_ready(&[0, 13_000], &[N, N], &[false, true], &[false; 2]), Some(1));
         // A parked writer has waited long by construction: the bound is for requests that have not started.
-        assert_eq!(pick_ready(&[0, 20], &[P, N], &[true, false]), Some(1));
-        assert_eq!(pick_ready(&[0, 13_000], &[P, N], &[true, false]), Some(0));
+        assert_eq!(pick_ready(&[0, 20], &[P, N], &[true, false], &[false; 2]), Some(1));
+        assert_eq!(pick_ready(&[0, 13_000], &[P, N], &[true, false], &[false; 2]), Some(0));
     }
 
     #[test]
     fn ready_is_the_margin() {
-        assert_eq!(pick_ready(&[READY_TOKENS], &[N], &[false]), Some(0));
-        assert_eq!(pick_ready(&[READY_TOKENS + 1], &[N], &[false]), None);
+        assert_eq!(pick_ready(&[READY_TOKENS], &[N], &[false], &[false; 1]), Some(0));
+        assert_eq!(pick_ready(&[READY_TOKENS + 1], &[N], &[false], &[false; 1]), None);
+    }
+
+    #[test]
+    fn interactive_ready_goes_before_batch_ready() {
+        // Ready: the batch request (index 0, 20 tokens) and the interactive one (index 1, 900 tokens).
+        assert_eq!(pick_ready(&[20, 900], &[N, N], &[false, false], &[true, false]), Some(1));
+        // The interactive request is far from ready: no ready pick from the top class, so the queue's
+        // classed order decides rather than running the batch request ahead of it.
+        assert_eq!(pick_ready(&[20, 9_000], &[N, N], &[false, false], &[true, false]), None);
+        // All interactive (no LUNATIC_BATCH_AGENTS): the first ready waiter, as before.
+        assert_eq!(pick_ready(&[20, 900], &[N, N], &[false, false], &[false, false]), Some(0));
+    }
+
+    #[test]
+    fn an_overdue_batch_request_still_goes_before_chat() {
+        assert_eq!(pick_ready(&[20, 900], &[N, N], &[true, false], &[true, false]), Some(0));
     }
 }
