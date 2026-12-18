@@ -54,6 +54,7 @@ Measured warm medians (`--warmup 1 --runs 5`, fixed 30 s / 1,500-frame Whisper w
 ## Quick Start
 
 ```bash
+# Both checkpoints support transcription. --task translate requires full Large v3, not Turbo.
 # Build native zero-cuBLAS CUDA binaries (dual-arch sm_86 + sm_120a)
 cargo build --release --no-default-features --features cuda -p lunatic-local \
   --bin lunatic-local --bin perf_whisper
