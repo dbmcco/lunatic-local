@@ -1652,7 +1652,7 @@ pub fn run_generation(
 pub struct QueuedGenReq {
     pub ids: Vec<u32>,
     /// Optional multimodal prompt: `(rendered_prompt_with_sentinels, raw_image_bytes_list)`.
-    pub mm: Option<(String, Vec<Vec<u8>>)>,
+    pub mm: Option<(crate::http::MmPrompt, Vec<Vec<u8>>)>,
     pub prediction_tokens: Option<Vec<u32>>,
     pub shadow_views: Vec<Vec<u32>>,
     pub cached_out: Option<Arc<std::sync::atomic::AtomicUsize>>,
@@ -1785,6 +1785,21 @@ pub fn is_batch_agent(agent: Option<&str>, list: &str) -> bool {
         Some((pre, suf)) => a.len() >= pre.len() + suf.len() && a.starts_with(pre) && a.ends_with(suf),
         None => a == e,
     })
+}
+
+/// Split token ids on `sep`, returning sep-free chunks: one more chunk than separators, so an image can sit between
+/// them. Qwen4 renders vision ids-first (its chat template emits the image_pad token itself), so this is how its
+/// images reach the model, exactly as `split_prompt_with_images` does for the string-rendered dialects.
+pub fn split_ids_on_token(ids: &[u32], sep: u32) -> Vec<Vec<u32>> {
+    let mut out: Vec<Vec<u32>> = vec![Vec::new()];
+    for &t in ids {
+        if t == sep {
+            out.push(Vec::new());
+        } else {
+            out.last_mut().expect("always one chunk").push(t);
+        }
+    }
+    out
 }
 
 /// Remove queued requests whose client left (disconnected, or its handler was dropped); returns each one's caller and
@@ -1927,7 +1942,7 @@ pub fn drain_generation_queue(
             let stops = item.stops;
             let tx = item.tx;
             let cancel = item.cancel;
-            if let Some((prompt_str, img_bytes_list)) = item.mm {
+            if let Some((mm_prompt, img_bytes_list)) = item.mm {
                 let t_run = std::time::Instant::now();
                 let mut first_tok: Option<u128> = None;
                 let mut n_gen = 0usize;
@@ -1940,7 +1955,19 @@ pub fn drain_generation_queue(
                         }
                         enc_imgs.push(eng.encode_image_bytes(b)?);
                     }
-                    let chunks = eng.split_prompt_with_images(&prompt_str, enc_imgs.len())?;
+                    let chunks = match &mm_prompt {
+                        crate::http::MmPrompt::Text(prompt_str) => eng.split_prompt_with_images(prompt_str, enc_imgs.len())?,
+                        crate::http::MmPrompt::Ids(ids) => {
+                            let Some(sep) = eng.tok.special_id(crate::qwen4_chat::IMAGE_PAD) else {
+                                bail!("tokenizer has no image_pad token, so an image cannot be placed");
+                            };
+                            let chunks = split_ids_on_token(ids, sep);
+                            if chunks.len() != enc_imgs.len() + 1 {
+                                bail!("{} image(s) but {} image slot(s) in the template", enc_imgs.len(), chunks.len() - 1);
+                            }
+                            chunks
+                        }
+                    };
                     mm_prompt_toks = chunks.iter().map(|c| c.len()).sum::<usize>()
                         + enc_imgs.iter().map(|i| i.n_tokens).sum::<usize>();
                     // The response usage must report this, not the text-only estimate the template leaves behind.
@@ -2306,6 +2333,20 @@ pub fn drain_generation_queue(
 }
 
 #[cfg(test)]
+#[cfg(test)]
+mod mm_prompt_tests {
+    use super::split_ids_on_token;
+
+    #[test]
+    fn an_image_pad_splits_the_prompt_where_the_image_goes() {
+        // Two images in one prompt: three text chunks around two pads, in order.
+        assert_eq!(split_ids_on_token(&[7, 8, 99, 1, 2, 99, 3], 99), vec![vec![7, 8], vec![1, 2], vec![3]]);
+        assert_eq!(split_ids_on_token(&[99, 5], 99), vec![vec![], vec![5]]);
+        assert_eq!(split_ids_on_token(&[5, 99], 99), vec![vec![5], vec![]]);
+        assert_eq!(split_ids_on_token(&[1, 2, 3], 99), vec![vec![1, 2, 3]]);
+    }
+}
+
 mod queue_order_tests {
     use super::{first_interactive, pick_next, pick_next_aged, pick_next_classed, pick_next_classed_aged, prune_gone, QueuedGenReq};
     use std::sync::{atomic::AtomicBool, Arc};

@@ -343,6 +343,7 @@ fn make_test_tokenizer(qwen4: bool) -> tokenizer::Tokenizer {
         (262, "</tool_call>"),
         (263, "<|vision_start|>"),
         (264, "<|vision_end|>"),
+        (265, "<|image_pad|>"),
     ];
     let added: Vec<serde_json::Value> = specials
         .iter()
@@ -1296,13 +1297,16 @@ fn qwen4_vision_prepare_prompt_uses_rich_protocol() {
     )
     .unwrap();
     assert!(p.qwen4_thinking_open);
-    let (prompt, imgs) = p.mm.expect("vision request must carry multimodal chunks");
+    let (mm, imgs) = p.mm.expect("vision request must carry multimodal chunks");
     assert_eq!(imgs.len(), 1);
-    assert!(prompt.contains("Reasoning effort is set to high."));
-    assert!(prompt.contains("# Tools"));
-    assert!(prompt.contains(serve::IMAGE_SENTINEL));
-    assert!(!prompt.contains("<|vision_start|>"));
-    assert!(prompt.ends_with("<|im_start|>assistant\n<think>"));
+    // Qwen4 renders the prompt as tokens so its template's own <|image_pad|> is in the stream. The string route
+    // (one IMAGE_SENTINEL per image, re-tokenized) left no pad at all, so the model saw the question with no image.
+    let serve::http::MmPrompt::Ids(ids) = mm else {
+        panic!("Qwen4 vision must render ids, not a sentinel string")
+    };
+    let sep = tok.special_id(serve::qwen4_chat::IMAGE_PAD).expect("image_pad token");
+    assert_eq!(ids.iter().filter(|&&t| t == sep).count(), 1, "one image slot in the token stream");
+    assert_eq!(serve::split_ids_on_token(&ids, sep).len(), 2, "the image splits the prompt in two");
 
     // Also verify `/v1/responses` `input_text` + `input_image` blocks and `raw_body: None` IMAGE_SENTINEL fallback.
     let raw_resp = serde_json::json!({
@@ -1315,14 +1319,14 @@ fn qwen4_vision_prepare_prompt_uses_rich_protocol() {
         }]
     });
     let p_resp = prepare_prompt(&tok, ModelDialect::Qwen, true, &[], None, &req, vec![vec![1u8]], Some(&raw_resp)).unwrap();
-    assert_eq!(p_resp.mm.as_ref().unwrap().0.matches(serve::IMAGE_SENTINEL).count(), 1);
+    assert_eq!(image_slots(&p_resp, &tok), 1);
 
     let req_no_raw = GenReq {
         messages: vec![("user".into(), format!("look {}", serve::IMAGE_SENTINEL))],
         ..req
     };
     let p_no_raw = prepare_prompt(&tok, ModelDialect::Qwen, true, &[], None, &req_no_raw, vec![vec![1u8]], None).unwrap();
-    assert_eq!(p_no_raw.mm.as_ref().unwrap().0.matches(serve::IMAGE_SENTINEL).count(), 1);
+    assert_eq!(image_slots(&p_no_raw, &tok), 1);
 }
 
 #[test]
@@ -1515,4 +1519,16 @@ fn inkling_sse_stream_separates_thinking_and_answer_content() {
         assert_eq!(content, "answer");
         assert_eq!(finish, "stop");
     });
+}
+
+/// How many images a prepared prompt carries, whichever route it took: pads in the token stream for Qwen4, sentinels
+/// for the string-rendered dialects.
+fn image_slots(p: &serve::http::PreparedPrompt, tok: &tokenizer::Tokenizer) -> usize {
+    match &p.mm.as_ref().expect("multimodal").0 {
+        serve::http::MmPrompt::Ids(ids) => {
+            let sep = tok.special_id(serve::qwen4_chat::IMAGE_PAD).expect("image_pad token");
+            ids.iter().filter(|&&t| t == sep).count()
+        }
+        serve::http::MmPrompt::Text(s) => s.matches(serve::IMAGE_SENTINEL).count(),
+    }
 }

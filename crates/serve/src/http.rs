@@ -859,9 +859,18 @@ fn build_shadow_views(
 
 // ---- pure-CPU prompt preparation & queue dispatch ----
 
+/// How an image-bearing prompt reaches the model. Qwen4 renders ids first (its chat template emits
+/// `<|image_pad|>` itself), so its images are split out of the token stream; the generic ChatML dialects render a
+/// string with one `IMAGE_SENTINEL` per image.
+#[derive(Debug, Clone)]
+pub enum MmPrompt {
+    Text(String),
+    Ids(Vec<u32>),
+}
+
 pub struct PreparedPrompt {
     pub ids: Vec<u32>,
-    pub mm: Option<(String, Vec<Vec<u8>>)>,
+    pub mm: Option<(MmPrompt, Vec<Vec<u8>>)>,
     pub stops: Vec<u32>,
     pub qwen4_thinking_open: bool,
     pub inkling_thinking_open: bool,
@@ -967,22 +976,27 @@ pub fn prepare_prompt(
             .map_err(|e| (StatusCode::BAD_REQUEST, format!("tokenization failed: {e}")))?;
             (ids, None, norm_eff)
         } else {
-            let (prompt, norm_eff) = crate::qwen4_chat::render_qwen4_string_with_images(
+            // Qwen4's template emits <|vision_start|><|image_pad|><|vision_end|> itself, so the prompt is rendered
+            // as tokens and the images are split back out where the pads are. Rendering it as a string with one
+            // sentinel per image and re-tokenizing leaves no pad in the token stream, and the model then sees the
+            // question with no image in it.
+            let (ids, norm_eff) = crate::qwen4_chat::render_qwen4_tokens_with_preserve(
+                tok,
                 &rich,
                 tools,
                 enable_thinking,
                 eff,
                 preserve_thinking,
-            );
-            let n_sentinels = prompt.matches(crate::IMAGE_SENTINEL).count();
-            if n_sentinels != images.len() {
+            )
+            .map_err(|e| (StatusCode::BAD_REQUEST, format!("tokenization failed: {e}")))?;
+            let pads = ids.iter().filter(|&&t| Some(t) == tok.special_id(crate::qwen4_chat::IMAGE_PAD)).count();
+            if pads != images.len() {
                 return Err((
                     StatusCode::BAD_REQUEST,
-                    format!("multimodal image count mismatch ({n_sentinels} placeholders vs {} images)", images.len()),
+                    format!("multimodal image count mismatch ({pads} image slot(s) vs {} images)", images.len()),
                 ));
             }
-            let est_ids = tok.encode(&prompt.replace(crate::IMAGE_SENTINEL, "")).unwrap_or_default();
-            (est_ids, Some((prompt, images)), norm_eff)
+            (ids.clone(), Some((MmPrompt::Ids(ids), images)), norm_eff)
         };
         let pred_text = parse_prediction_text(raw_body);
         let (prediction_tokens, shadow_views) = if mm.is_none() {
@@ -1040,7 +1054,7 @@ pub fn prepare_prompt(
                 ));
             }
             let est_ids = tok.encode(&prompt.replace(crate::IMAGE_SENTINEL, "")).unwrap_or_default();
-            (est_ids, Some((prompt, images)))
+            (est_ids, Some((MmPrompt::Text(prompt), images)))
         };
         let pred_text = parse_prediction_text(raw_body);
         let (prediction_tokens, shadow_views) = if mm.is_none() {
@@ -1078,7 +1092,7 @@ pub fn prepare_prompt(
         (ids, None)
     } else {
         let est_ids = tok.encode(&prompt.replace(crate::IMAGE_SENTINEL, "")).unwrap_or_default();
-        (est_ids, Some((prompt, images)))
+        (est_ids, Some((MmPrompt::Text(prompt), images)))
     };
     let mut stops = vec![tok.eos()];
     if matches!(dialect, ModelDialect::Qwen | ModelDialect::Flint) {
