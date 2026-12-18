@@ -216,6 +216,22 @@ pub fn pipe_kq_contig_m_spec(
     sa: &Buf,
     out: &Buf,
 ) -> Result<Pipe> {
+    pipe_kq_contig_m_spec_rows(gpu, canon, m, spec5_nb, false, codes, params, q8, sa, out)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_kq_contig_m_spec_rows(
+    gpu: &Gpu,
+    canon: quant::Canonical,
+    m: u32,
+    spec5_nb: u32,
+    two_rows: bool,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    out: &Buf,
+) -> Result<Pipe> {
     let (fmt, cb, pb) = kq_layout(canon)?;
     anyhow::ensure!(
         spec5_nb == 0 || cfg!(target_os = "macos"),
@@ -225,6 +241,9 @@ pub fn pipe_kq_contig_m_spec(
     let mut spec = vec![(0, fmt), (1, cb), (2, pb), (3, m), (4, contig)];
     if spec5_nb != 0 {
         spec.push((5, spec5_nb));
+    }
+    if cfg!(target_os = "macos") && two_rows && matches!(canon, quant::Canonical::Q4K | quant::Canonical::Q5K) {
+        spec.push((6, 1));
     }
     gpu.new_pipe(
         crate::KQ_SPV,
@@ -532,12 +551,76 @@ pub fn pipe_id_misc_m_tab(
     out: &Buf,
     tab: &Buf,
 ) -> Result<Pipe> {
+    pipe_id_misc_m_tab_rows(gpu, fmt, m, false, codes, params, q8, sa, ids_or_dedup, r_weight, out, tab)
+}
+
+/// Like [`pipe_id_misc_m_tab`], optionally enabling multi-row-per-simdgroup (`rows_per_sg` = 1, 2, or 4)
+/// for supported formats (`Q5_0`, `Q8_0`, `Q4_0`, `Q4_1`) on macOS Metal.
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_id_misc_m_tab_r(
+    gpu: &Gpu,
+    fmt: u32,
+    m: u32,
+    rows_per_sg: u32,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    ids_or_dedup: &Buf,
+    r_weight: &Buf,
+    out: &Buf,
+    tab: &Buf,
+) -> Result<Pipe> {
+    let mut spec = vec![(0, fmt), (1, m)];
+    if cfg!(target_os = "macos") {
+        let spec4 = match rows_per_sg {
+            4 => 2,
+            2 => 1,
+            _ => 0,
+        };
+        if spec4 != 0 {
+            spec.push((4, spec4));
+        }
+    }
     gpu.new_pipe(
         GEMV_ID_MISC_SPV,
         &[codes, params, q8, sa, ids_or_dedup, r_weight, out, tab],
         20,
         256,
-        &[(0, fmt), (1, m)],
+        &spec,
+    )
+}
+
+/// Like [`pipe_id_misc_m_tab`], optionally enabling 2-row-per-simdgroup (`SPEC_4 = 1`)
+/// for supported formats (`Q5_0`, `Q8_0`, `Q4_0`) on macOS Metal (`gx = n_rows.div_ceil(16)`).
+#[allow(clippy::too_many_arguments)]
+pub fn pipe_id_misc_m_tab_rows(
+    gpu: &Gpu,
+    fmt: u32,
+    m: u32,
+    two_rows: bool,
+    codes: &Buf,
+    params: &Buf,
+    q8: &Buf,
+    sa: &Buf,
+    ids_or_dedup: &Buf,
+    r_weight: &Buf,
+    out: &Buf,
+    tab: &Buf,
+) -> Result<Pipe> {
+    pipe_id_misc_m_tab_r(
+        gpu,
+        fmt,
+        m,
+        if two_rows { 2 } else { 1 },
+        codes,
+        params,
+        q8,
+        sa,
+        ids_or_dedup,
+        r_weight,
+        out,
+        tab,
     )
 }
 
