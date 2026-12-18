@@ -1666,6 +1666,8 @@ pub struct QueuedGenReq {
     pub agent: String,
     /// A batch caller: an eval, a replay, a companion side call, anything that is not a person waiting.
     pub batch: bool,
+    /// Where the worker publishes the prompt length it actually fed the model, for the response usage block.
+    pub measured_prompt_out: Option<Arc<std::sync::atomic::AtomicUsize>>,
 }
 
 /// One stderr line per finished request (no request content): caller, prompt and cached tokens, first-token and total
@@ -1941,6 +1943,10 @@ pub fn drain_generation_queue(
                     let chunks = eng.split_prompt_with_images(&prompt_str, enc_imgs.len())?;
                     mm_prompt_toks = chunks.iter().map(|c| c.len()).sum::<usize>()
                         + enc_imgs.iter().map(|i| i.n_tokens).sum::<usize>();
+                    // The response usage must report this, not the text-only estimate the template leaves behind.
+                    if let Some(m) = &item.measured_prompt_out {
+                        m.store(mm_prompt_toks, std::sync::atomic::Ordering::Release);
+                    }
                     eng.chat_tokens_mm(&chunks, &enc_imgs, item.max_new, sample_ref, &mut |t| {
                         if stops.contains(&t) || cancel.load(std::sync::atomic::Ordering::Acquire) {
                             return false;
@@ -2314,6 +2320,7 @@ mod queue_order_tests {
             shadow_views: Vec::new(),
             cached_out: None,
             batch: false,
+            measured_prompt_out: None,
             cancel: Arc::new(AtomicBool::new(false)),
             enqueued_at: std::time::Instant::now(),
             max_new: 8,
