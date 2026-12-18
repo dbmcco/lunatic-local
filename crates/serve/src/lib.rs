@@ -1664,6 +1664,8 @@ pub struct QueuedGenReq {
     pub tx: tokio::sync::mpsc::UnboundedSender<u32>,
     /// The caller (user-agent, or the `LUNATIC_AGENT_HEADER` header), for the `done` line.
     pub agent: String,
+    /// A batch caller: an eval, a replay, a companion side call, anything that is not a person waiting.
+    pub batch: bool,
 }
 
 /// One stderr line per finished request (no request content): caller, prompt and cached tokens, first-token and total
@@ -1727,19 +1729,60 @@ pub fn pick_next(uncached: &[usize]) -> Option<usize> {
     uncached.iter().enumerate().min_by_key(|(i, u)| (**u, *i)).map(|(i, _)| i)
 }
 
+/// Index of the request to run next within a class — an interactive request (a person's chat) goes before any
+/// batch one (an eval, a replay, a companion's side call), then the least uncached work, then arrival. A 20k-token
+/// chat turn wins over a 300-token check, which is the point: the check is not waiting on a person.
+pub fn pick_next_classed(uncached: &[usize], batch: &[bool]) -> Option<usize> {
+    uncached.iter().enumerate().min_by_key(|(i, u)| (batch.get(*i).copied().unwrap_or(false), **u, *i)).map(|(i, _)| i)
+}
+
+/// Index of the earliest interactive request, for FIFO order; None when everything queued is batch.
+pub fn first_interactive(batch: &[bool]) -> Option<usize> {
+    batch.iter().position(|b| !b)
+}
+
 /// Index of the request to run next with an optional `max_wait` starvation bound: if any queued request has
 /// waited at least `max_wait`, promote the earliest-queued overdue request; otherwise run `pick_next(uncached)`.
+/// Index of the request to run next with an optional max_wait starvation bound, treating every request as interactive
+/// (the behaviour before queue classes).
 pub fn pick_next_aged(
     uncached: &[usize],
     waited: &[std::time::Duration],
     max_wait: Option<std::time::Duration>,
+) -> Option<usize> {
+    let batch = vec![false; uncached.len()];
+    pick_next_classed_aged(uncached, waited, max_wait, &batch)
+}
+
+pub fn pick_next_classed_aged(
+    uncached: &[usize],
+    waited: &[std::time::Duration],
+    max_wait: Option<std::time::Duration>,
+    batch: &[bool],
 ) -> Option<usize> {
     if let Some(mw) = max_wait {
         if let Some(i) = waited.iter().take(uncached.len()).position(|&w| w >= mw) {
             return Some(i);
         }
     }
-    pick_next(uncached)
+    pick_next_classed(uncached, batch)
+}
+
+/// Callers whose requests are batch, comma-separated (`LUNATIC_BATCH_AGENTS`, e.g.
+/// `qwen4-local,persona-evals,companion-*-check`).
+pub fn batch_agents() -> String {
+    std::env::var("LUNATIC_BATCH_AGENTS").unwrap_or_default()
+}
+
+/// Is this caller batch? `list` is comma-separated names; one `*` in an entry matches any run of characters
+/// (`curl/*`, `companion-*-check`). Empty list means every caller is interactive.
+pub fn is_batch_agent(agent: Option<&str>, list: &str) -> bool {
+    let Some(a) = agent else { return false };
+    if a.is_empty() || a == "-" { return false; }
+    list.split(',').map(str::trim).filter(|e| !e.is_empty()).any(|e| match e.split_once('*') {
+        Some((pre, suf)) => a.len() >= pre.len() + suf.len() && a.starts_with(pre) && a.ends_with(suf),
+        None => a == e,
+    })
 }
 
 /// Remove queued requests whose client left (disconnected, or its handler was dropped); returns each one's caller and
@@ -1764,8 +1807,14 @@ fn pop_next(eng: &Engine, queue: &Mutex<std::collections::VecDeque<QueuedGenReq>
     for (agent, n) in prune_gone(&mut q) {
         eprintln!("{}", dropped_line(unix_ms(), &agent, n));
     }
-    if !sjf || q.len() < 2 {
+    if q.len() < 2 {
         return q.pop_front();
+    }
+    let batch: Vec<bool> = q.iter().map(|r| r.batch).collect();
+    if !sjf {
+        // FIFO still, but a person's chat does not wait behind a batch request that arrived first.
+        let i = first_interactive(&batch).unwrap_or(0);
+        return q.remove(i);
     }
     let now = std::time::Instant::now();
     let uncached: Vec<usize> = q
@@ -1776,7 +1825,7 @@ fn pop_next(eng: &Engine, queue: &Mutex<std::collections::VecDeque<QueuedGenReq>
         .iter()
         .map(|r| now.saturating_duration_since(r.enqueued_at))
         .collect();
-    let i = pick_next_aged(&uncached, &waited, queue_max_wait())?;
+    let i = pick_next_classed_aged(&uncached, &waited, queue_max_wait(), &batch)?;
     q.remove(i)
 }
 
@@ -2252,7 +2301,7 @@ pub fn drain_generation_queue(
 
 #[cfg(test)]
 mod queue_order_tests {
-    use super::{pick_next, pick_next_aged, prune_gone, QueuedGenReq};
+    use super::{first_interactive, pick_next, pick_next_aged, pick_next_classed, pick_next_classed_aged, prune_gone, QueuedGenReq};
     use std::sync::{atomic::AtomicBool, Arc};
     use std::time::Duration;
 
@@ -2264,6 +2313,7 @@ mod queue_order_tests {
             prediction_tokens: None,
             shadow_views: Vec::new(),
             cached_out: None,
+            batch: false,
             cancel: Arc::new(AtomicBool::new(false)),
             enqueued_at: std::time::Instant::now(),
             max_new: 8,
@@ -2310,5 +2360,26 @@ mod queue_order_tests {
         assert_eq!(pick_next_aged(&uncached, &waited, None), Some(1));
         assert_eq!(pick_next_aged(&uncached, &waited, Some(Duration::from_secs(180))), Some(1));
         assert_eq!(pick_next_aged(&uncached, &waited, Some(Duration::from_secs(120))), Some(0));
+    }
+
+    #[test]
+    fn interactive_requests_go_before_batch_whatever_their_size() {
+        // A 20k-token companion turn waits behind nothing batch, even a 300-token check.
+        assert_eq!(pick_next_classed(&[300, 20_000, 500], &[true, false, true]), Some(1));
+        assert_eq!(pick_next_classed(&[300, 20_000, 900], &[true, false, false]), Some(2));
+        assert_eq!(pick_next_classed(&[300, 200], &[true, true]), Some(1));
+        assert_eq!(first_interactive(&[true, true, false, false]), Some(2));
+        assert_eq!(first_interactive(&[true]), None);
+    }
+
+    #[test]
+    fn the_starvation_bound_still_beats_the_class() {
+        // A batch request that has waited past LUNATIC_QUEUE_MAX_WAIT_SECS is promoted ahead of chat, so a long
+        // interactive stream cannot starve the evals forever.
+        let uncached = [100, 90_000];
+        let waited = [Duration::from_secs(1), Duration::from_secs(400)];
+        let batch = [false, true];
+        assert_eq!(pick_next_classed_aged(&uncached, &waited, None, &batch), Some(0));
+        assert_eq!(pick_next_classed_aged(&uncached, &waited, Some(Duration::from_secs(180)), &batch), Some(1));
     }
 }

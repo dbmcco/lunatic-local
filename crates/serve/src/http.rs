@@ -310,6 +310,8 @@ fn agent_header() -> &'static Option<String> {
 tokio::task_local! {
     /// The caller of the request being handled, for the queue's per-request `done` line.
     static REQUEST_AGENT: String;
+    /// This request comes from a batch caller (`crate::is_batch_agent`), read where it is queued.
+    static REQUEST_BATCH: bool;
 }
 
 /// `/health`: `started_ms` changes on every restart (prompt caches empty), so a client can tell it restarted.
@@ -325,7 +327,8 @@ async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Bod
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         eprintln!("{}", access_line(now, req.uri().path(), &caller));
     }
-    REQUEST_AGENT.scope(caller, handle_request(ctx, req)).await
+    let batch = crate::is_batch_agent(Some(&caller), &crate::batch_agents());
+    REQUEST_AGENT.scope(caller, REQUEST_BATCH.scope(batch, handle_request(ctx, req))).await
 }
 
 async fn handle_request(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
@@ -1151,6 +1154,7 @@ fn enqueue_prepared(
         sample,
         stops: prepared.stops,
         tx,
+        batch: REQUEST_BATCH.try_with(|b| *b).unwrap_or(false),
         agent: REQUEST_AGENT.try_with(|a| a.clone()).unwrap_or_else(|_| "-".into()),
     });
     if ctx
