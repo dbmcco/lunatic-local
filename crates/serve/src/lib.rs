@@ -268,11 +268,12 @@ pub enum ModelGraph {
 pub enum Backend {
     #[cfg(feature = "vulkan")]
     Vulkan {
-        g: gguf::Gguf,
-        sc: sidecar::Sidecar,
-        gpu: vk::Gpu,
+        // Rust drops fields in order: recorded commands and buffers need the device and mappings alive.
         graph: ModelGraph,
         vision: Option<Mutex<VisionSlot>>,
+        gpu: vk::Gpu,
+        sc: sidecar::Sidecar,
+        g: gguf::Gguf,
     },
     #[cfg(feature = "cuda")]
     Cuda(CudaGraph),
@@ -1479,7 +1480,7 @@ impl Engine {
                         }
                         ModelGraph::Flint(fl) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
-                            if greedy && model::suffix::suffix_enabled() {
+                            if greedy && model::flint_gpu::FlintGpu::suffix_enabled(gpu) {
                                 fl.set_prediction_tokens(prediction_tokens);
                                 if !shadow_views.is_empty() {
                                     fl.set_shadow_views(shadow_views.to_vec());
