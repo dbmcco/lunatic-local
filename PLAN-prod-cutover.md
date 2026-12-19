@@ -112,3 +112,14 @@ finishes S6d creates it and removes the crontab lines.
 
 If a step is BLOCKED on something that is Braydon's alone, write the blocker here, stop the crontab, and say it once.
 
+
+**Soak check, 16:07 ET (UTC-05:00).** Since the 15:38 restart: 34 requests, 32 done, **17 with `gone=1` (53%)**, 3
+"cancelled during prefill", no panic, no crash. The old binary's whole life in this log shows **8.0% gone** (697 of 8765).
+
+That gap is big enough to write down, and not clean enough to act on: this window carried my own benchmarking
+(14:30-15:40) plus three lane restarts, so the caller timeouts are mine as much as anyone's. The fair test is a quiet
+interval with no benchmarks - the next wake that sees 30+ requests in an hour with nobody measuring gets to judge it.
+
+If a clean window still shows a third of calls abandoned, the cause is the slow first turn in a conversation (measured
+today: 2-5 tok/s for a new prompt, 40-80 for the same conversation's next turn) and the fix belongs in the engine where
+the fast-decode state is armed, not in the lane config.
