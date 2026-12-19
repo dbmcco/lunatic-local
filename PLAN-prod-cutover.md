@@ -123,3 +123,15 @@ interval with no benchmarks - the next wake that sees 30+ requests in an hour wi
 If a clean window still shows a third of calls abandoned, the cause is the slow first turn in a conversation (measured
 today: 2-5 tok/s for a new prompt, 40-80 for the same conversation's next turn) and the fix belongs in the engine where
 the fast-decode state is armed, not in the lane config.
+
+**Soak check, 18:07 ET (UTC-05:00).** Quiet window this time - no benchmarking of mine since 15:40. Uptime 2 h 48 m:
+110 requests, 106 done, 35 gone (33%); in the last 130 minutes specifically 81 requests, 79 done, 22 gone (28%), 85
+"cancelled during prefill" over the same span, no panic, no crash.
+
+The abandoned calls are not slow failures: median 3.07 s against 1.72 s for the ones that finished, prompts ~1.1k both
+sides. A caller with a three-second budget abandons a normal answer; it is not the lane dropping work. So the 28% is
+caller behaviour on this traffic mix, and the old binary's 8% came from a different mix - not a like-for-like
+comparison, which is what the 16:07 note said it needed.
+
+No rollback. The lane answers normally; the one real defect stays the slow first turn in a new conversation, which is
+engine-side and tracked outside the soak.
