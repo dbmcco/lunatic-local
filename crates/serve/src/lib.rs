@@ -2919,6 +2919,22 @@ pub fn drain_generation_queue(
                 continue;
             }
             #[cfg(feature = "vulkan")]
+            let anchor_pts: Vec<usize> = if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &eng.backend {
+                let tok = &eng.tok;
+                qwen4_anchor_plan(
+                    &item.ids,
+                    tok.special_id(crate::qwen4_chat::IM_START),
+                    q4.best_prefix_len(&item.ids),
+                    is_batch_agent(Some(&item.agent), &plain_agents()),
+                    &|t| tok.decode(&[t]).map(|x| x.ends_with('\n')).unwrap_or(false),
+                )
+            } else {
+                Vec::new()
+            };
+            #[cfg(not(feature = "vulkan"))]
+            let anchor_pts: Vec<usize> = Vec::new();
+
+            #[cfg(feature = "vulkan")]
             if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
                 q4.set_cancel_flag(Some(item.cancel.clone()));
                 q4.set_request_batch(item.batch);
@@ -2934,6 +2950,7 @@ pub fn drain_generation_queue(
                     None
                 });
                 q4.set_yield_any(batch_yields);
+                q4.set_anchor_points(anchor_pts);
             }
             if item.first_cached.is_none() {
                 item.first_cached = Some(item.ids.len().saturating_sub(eng.uncached_tokens(&item.ids)));
@@ -3024,6 +3041,7 @@ pub fn drain_generation_queue(
                 q4.set_yield_probe(None);
                 q4.set_yield_any(false);
                 q4.set_request_batch(false);
+                q4.set_anchor_points(Vec::new());
                 q4.set_cancel_flag(None);
             }
             let been_gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
@@ -3505,6 +3523,31 @@ pub fn is_batch_agent(agent: Option<&str>, list: &str) -> bool {
 /// two (in a Qwen4 prompt, the reasoning-effort line, then the system prompt and tools: so the second is where the
 /// fixed opening ends) and the last three (her last reply's end, the context message, his newest message). A follow-up
 /// turn or a new chat with the same opening then resumes exactly there instead of at the last 2,048-token chunk end.
+/// Where a Qwen4 request should be allowed to anchor: the first two and last three message starts, plus the point
+/// where it parts from the closest cached conversation (and the last line break before that, when there is one in
+/// the previous 256 tokens). A harness caller (LUNATIC_PLAIN_AGENTS) gets none, so its prompt keeps the plain
+/// chunking and its numbers stay comparable between runs.
+pub fn qwen4_anchor_plan(
+    ids: &[u32],
+    im_start: Option<u32>,
+    lcp: usize,
+    plain: bool,
+    ends_line: &dyn Fn(u32) -> bool,
+) -> Vec<usize> {
+    if plain {
+        return Vec::new();
+    }
+    let mut pts = match im_start {
+        Some(s) => anchor_points(ids, s),
+        None => Vec::new(),
+    };
+    pts.extend(divergence_points(ids, lcp, ends_line));
+    pts.sort_unstable();
+    pts.dedup();
+    pts
+}
+
+
 pub fn anchor_points(ids: &[u32], im_start: u32) -> Vec<usize> {
     let starts: Vec<usize> = ids.iter().enumerate().filter(|&(i, &t)| i > 0 && t == im_start).map(|(i, _)| i).collect();
     let mut pts: Vec<usize> = starts.iter().take(2).chain(starts.iter().rev().take(3)).copied().collect();
@@ -3623,6 +3666,53 @@ mod after_run_tests {
     fn a_finished_run_is_never_requeued() {
         assert_eq!(after_run(false, false), AfterRun::Done);
         assert_eq!(after_run(false, true), AfterRun::Done);
+    }
+}
+
+
+#[cfg(test)]
+mod anchor_plan_tests {
+    use super::qwen4_anchor_plan;
+
+    const IM_START: u32 = 7;
+
+    fn no_newlines(_: u32) -> bool {
+        false
+    }
+
+    #[test]
+    fn a_harness_prompt_gets_no_anchors_so_it_keeps_plain_chunking() {
+        let ids: Vec<u32> = vec![IM_START, 1, 2, IM_START, 3];
+        assert!(qwen4_anchor_plan(&ids, Some(IM_START), 3, true, &no_newlines).is_empty());
+    }
+
+    #[test]
+    fn his_turns_anchor_at_the_message_starts_not_only_the_chunk_ends() {
+        // starts at 0, 4 and 9: the first one is the preamble, the rest are turns
+        let ids: Vec<u32> = vec![IM_START, 1, 2, 3, IM_START, 5, 6, 8, 9, IM_START, 10];
+        assert_eq!(qwen4_anchor_plan(&ids, Some(IM_START), 0, false, &no_newlines), vec![4, 9]);
+    }
+
+    #[test]
+    fn a_new_chat_anchors_where_it_parts_from_the_closest_cached_conversation() {
+        let ids: Vec<u32> = (0..40u32).collect();
+        let plan = qwen4_anchor_plan(&ids, None, 20, false, &no_newlines);
+        assert_eq!(plan, vec![20]);
+    }
+
+    #[test]
+    fn the_divergence_anchor_prefers_the_last_line_break_before_it() {
+        let mut ids: Vec<u32> = (0..40u32).collect();
+        ids[16] = 99; // a line break inside the 256 tokens before the divergence
+        let ends = |t: u32| t == 99;
+        assert_eq!(qwen4_anchor_plan(&ids, None, 20, false, &ends), vec![17, 20]);
+    }
+
+    #[test]
+    fn a_prompt_that_is_entirely_cached_anchors_only_at_its_message_starts() {
+        let ids: Vec<u32> = vec![IM_START, 1, 2, IM_START, 3];
+        let plan = qwen4_anchor_plan(&ids, Some(IM_START), ids.len(), false, &no_newlines);
+        assert_eq!(plan, vec![3]);
     }
 }
 
