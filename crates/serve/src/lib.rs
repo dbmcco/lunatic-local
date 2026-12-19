@@ -2514,6 +2514,12 @@ pub struct QueuedGenReq {
     pub tx: tokio::sync::mpsc::UnboundedSender<u32>,
     /// The caller (user-agent, or the `LUNATIC_AGENT_HEADER` header), for the `done` line.
     pub agent: String,
+    /// Batch by class (LUNATIC_BATCH_AGENTS): a side call, an eval, a harness check. Batch never evicts an
+    /// interactive conversation anchor, and never goes first in the queue.
+    pub batch: bool,
+    /// The prompt tokens already cached when this turn first ran. Kept across a prefill yield, so the done
+    /// line reports the first segment rather than the resume restore.
+    pub first_cached: Option<usize>,
 }
 
 /// Reserve complete KV ranges before dequeueing. Never skip an incompatible
@@ -2751,7 +2757,17 @@ fn pop_next(eng: &Engine, queue: &Mutex<std::collections::VecDeque<QueuedGenReq>
     for (agent, n) in prune_gone(&mut q) {
         eprintln!("{}", dropped_line(unix_ms(), &agent, n));
     }
-    if !sjf || q.len() < 2 {
+    if q.len() < 2 {
+        return q.pop_front();
+    }
+    // Class first: an interactive request (his chat, a companion's reply) goes before any batch one (an eval,
+    // a harness check, a companion's side call), however small the batch prompt is. Then the prefill order
+    // already in place decides inside the class.
+    let batch: Vec<bool> = q.iter().map(|r| r.batch).collect();
+    if let Some(i) = first_interactive(&batch) {
+        return q.remove(i);
+    }
+    if !sjf {
         return q.pop_front();
     }
     let now = std::time::Instant::now();
@@ -3308,6 +3324,8 @@ mod queue_order_tests {
             stops: Vec::new(),
             tx,
             agent: agent.into(),
+            batch: false,
+            first_cached: None,
         };
         (r, rx)
     }
@@ -3424,6 +3442,145 @@ mod keep_warm_tests {
         assert_eq!(keep_warm_ms_from(br#"{"ms": 600001}"#), None);
         assert_eq!(keep_warm_ms_from(b"1000"), None);
         assert_eq!(keep_warm_ms_from(br#"{"ms": "1000"}"#), None);
+    }
+}
+
+/// Is this caller batch? `list` is comma-separated names (`LUNATIC_BATCH_AGENTS`); one `*` in an entry matches any
+/// run of characters (`curl/*`, `companion-*-check`). `request_is_batch` applies it to a request's `x-gw-agent`.
+/// Empty list: every caller is interactive.
+pub fn is_batch_agent(agent: Option<&str>, list: &str) -> bool {
+    let Some(a) = agent else { return false };
+    list.split(',').map(str::trim).filter(|e| !e.is_empty()).any(|e| match e.split_once('*') {
+        Some((pre, suf)) => a.len() >= pre.len() + suf.len() && a.starts_with(pre) && a.ends_with(suf),
+        None => a == e,
+    })
+}
+
+/// Message starts (`<|im_start|>` positions) where an interactive prompt's prefill saves a recurrent anchor: the first
+/// two (in a Qwen4 prompt, the reasoning-effort line, then the system prompt and tools: so the second is where the
+/// fixed opening ends) and the last three (her last reply's end, the context message, his newest message). A follow-up
+/// turn or a new chat with the same opening then resumes exactly there instead of at the last 2,048-token chunk end.
+pub fn anchor_points(ids: &[u32], im_start: u32) -> Vec<usize> {
+    let starts: Vec<usize> = ids.iter().enumerate().filter(|&(i, &t)| i > 0 && t == im_start).map(|(i, _)| i).collect();
+    let mut pts: Vec<usize> = starts.iter().take(2).chain(starts.iter().rev().take(3)).copied().collect();
+    pts.sort_unstable();
+    pts.dedup();
+    pts
+}
+
+/// Where a new prompt stops matching the cached conversation it most resembles (`lcp`, its longest shared prefix):
+/// anchor there, and at the last line end within 256 tokens before it. Two new chats that open with the same fixed
+/// block (a skill preamble inside the first user message) part a few tokens into his text; the line end is where the
+/// block ends, so the next new chat resumes there whatever he writes. Nothing if nothing is shared or all of it is.
+pub fn divergence_points(ids: &[u32], lcp: usize, ends_line: impl Fn(u32) -> bool) -> Vec<usize> {
+    if lcp == 0 || lcp >= ids.len() {
+        return Vec::new();
+    }
+    let mut pts = vec![lcp];
+    if let Some(i) = (lcp.saturating_sub(256).max(1)..=lcp).rev().find(|&i| ends_line(ids[i - 1])) {
+        if i < lcp {
+            pts.push(i);
+        }
+    }
+    pts.sort_unstable();
+    pts
+}
+
+/// One line per finished request, counts and milliseconds only (no text): where a request's time went.
+/// `first_ms` is to the first generated token (prefill, restore and bank growth included); `None` if none came.
+/// `decode_ms` is from the first to the last generated token, so `total_ms - first_ms - decode_ms` is the work after
+/// the last token (saving the turn's history and anchors). `gone`: nobody was reading any more (a router timeout, a caller giving up, or the handler matched a text stop), so the
+/// run stopped at its next prefill chunk
+/// or token.
+/// Split token ids on sep, returning sep-free chunks: one more chunk than separators, so an image can sit
+/// between them. Qwen4 renders vision ids-first (its chat template emits the image_pad token itself), so this
+/// is how its images reach the model, exactly as split_prompt_with_images does for the string-rendered dialects.
+pub fn split_ids_on_token(ids: &[u32], sep: u32) -> Vec<Vec<u32>> {
+    let mut out: Vec<Vec<u32>> = vec![Vec::new()];
+    for &t in ids {
+        if t == sep {
+            out.push(Vec::new());
+        } else {
+            out.last_mut().expect("always one chunk").push(t);
+        }
+    }
+    out
+}
+
+/// Is this request batch? A caller that names itself (`x-gw-agent`) is matched against `list` (`is_batch_agent`);
+/// one that doesn't is batch whenever there is a list, whatever its user-agent: interactive priority is for the
+/// router's named callers only. An empty list switches batch off, and every caller is served alike.
+pub fn request_is_batch(gw_agent: Option<&str>, user_agent: Option<&str>, list: &str) -> bool {
+    let _ = user_agent; // names the caller in the log only; it never earns interactive priority
+    match gw_agent {
+        Some(a) => is_batch_agent(Some(a), list),
+        None => list.split(',').any(|e| !e.trim().is_empty()),
+    }
+}
+
+pub fn batch_agents() -> String {
+    std::env::var("LUNATIC_BATCH_AGENTS").unwrap_or_default()
+}
+
+/// Prefill yields (`LUNATIC_PREEMPT=prefill`): a running prefill parks at a chunk end when a queued request needs less
+/// uncached prefill, and resumes later from its saved point. Off by default (`off`) until measured.
+pub fn preempt_prefill() -> bool {
+    std::env::var("LUNATIC_PREEMPT").map(|v| v == "prefill").unwrap_or(false)
+}
+
+/// A prefill yield re-queues the request (unless its client has gone); anything else finishes it.
+pub fn after_run(yielded: bool, client_gone: bool) -> AfterRun {
+    if yielded && !client_gone {
+        AfterRun::Requeue
+    } else {
+        AfterRun::Done
+    }
+}
+
+/// `sjf` with classes: an interactive request (his chat) goes before any batch one (eval, replay, a companion's side
+/// call), then least uncached prefill, then arrival.
+pub fn pick_next_classed(uncached: &[usize], batch: &[bool]) -> Option<usize> {
+    uncached.iter().enumerate().min_by_key(|(i, u)| (batch[*i], **u, *i)).map(|(i, _)| i)
+}
+
+/// FIFO with classes: the earliest interactive request, if any.
+pub fn first_interactive(batch: &[bool]) -> Option<usize> {
+    batch.iter().position(|b| !b)
+}
+
+/// `LUNATIC_PREEMPT=batch`: a running batch request's prefill yields at a chunk end whenever an interactive request
+/// is waiting, then resumes from where it stopped.
+pub fn preempt_batch() -> bool {
+    std::env::var("LUNATIC_PREEMPT").map(|v| v == "batch").unwrap_or(false)
+}
+
+/// Prompts from these callers (`LUNATIC_PLAIN_AGENTS`, same patterns as `LUNATIC_BATCH_AGENTS`) keep the plain
+/// 2,048-token chunking: no message-start anchors, so a harness's numerics stay comparable with earlier runs.
+pub fn plain_agents() -> String {
+    std::env::var("LUNATIC_PLAIN_AGENTS").unwrap_or_default()
+}
+
+/// What the drain loop does with a request after it ran.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AfterRun {
+    Done,
+    Requeue,
+}
+
+
+#[cfg(test)]
+mod queue_class_tests {
+    use super::{first_interactive, pick_next_classed};
+
+    #[test]
+    fn an_interactive_request_goes_before_a_batch_one_whatever_its_size() {
+        // A 20k-token companion turn waits behind nothing batch, even a 300-token check.
+        assert_eq!(pick_next_classed(&[300, 20_000, 500], &[true, false, true]), Some(1));
+        assert_eq!(first_interactive(&[true, false, true]), Some(1));
+        assert_eq!(first_interactive(&[true, true]), None);
+        // Inside one class the least uncached prefill still wins, then arrival order.
+        assert_eq!(pick_next_classed(&[20_000, 300, 500], &[false, true, true]), Some(0));
+        assert_eq!(pick_next_classed(&[4_000, 300, 300], &[true, true, true]), Some(1)); // both batch: least uncached
     }
 }
 
