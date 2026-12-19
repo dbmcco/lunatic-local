@@ -464,3 +464,36 @@ So a fast turn costs 0.23 s more than it would with thinking forced off, and a t
 without anyone deciding by rule. An explicit `reasoning_effort` from a caller always wins over the lane default.
 
 Restarts for this measurement: 13:26, 13:34, 13:52 ET. The soak clock (S6c) restarts from 13:52.
+
+## 12. Where our work stands against upstream, 13:45 ET (UTC-05:00)
+
+`main` is **0 commits behind `origin/main`** (everything upstream has, we have) and 56 ahead, of which 10 are code.
+v0.5.10 is still the newest tag.
+
+**Ours only, upstream does not have it, and it runs in production:**
+
+| what | commit |
+|---|---|
+| an interactive request goes before a batch one in the queue | 085bcbb |
+| a batch prefill parks at a chunk end when his turn is waiting | c2ba818 |
+| message-start and divergence anchors, harness keeps plain chunking | 0eb51c8 |
+| keep-warm and the openings export | a296ac9 |
+| usage reports the prompt the model saw, image tokens included | 7174963 |
+| the chat route accepts presence_penalty | 1565a46 |
+| reasoning_effort auto: one calibrated decision decides thinking per turn | 48ad777 |
+
+**Fixes upstream still needs:** the unlimited-draft sentinel (718a93b - `(n_draft + 1)` wraps to 0 in release builds and
+leaves MTP loaded but never drafting), and gemv_kq's K=256 path, which is faster but breaks exact-verify parity
+(9a3f7d3 keeps it off; S1e/S1f would restore it with a measurement).
+
+**Ours, not deployed, and honestly unported:** `feat/qwen4-metal-branch-ckpts`, four commits - resume a conversation
+branch from message-boundary checkpoints (ce00eae), keep checkpoints only where prefill already pauses (db7be79),
+32-token MoE tiles above 768 tokens for prefill (74d976d), and size history banks to the history they hold (c064cf9).
+None of it is on `main`, none of it is measured against v0.5.10, and prefill tiles and branch resume are the two that
+would show up as speed.
+
+**Ours and superseded, nothing to do:** the vision-chat-metal serve behaviours (re-derived on main as the seven above),
+the slots PR #28, the HC_UP_MIX fence, safe_tanh. Their branches stay only as the rollback lineage until the soak ends.
+
+**Ours, parked:** `test/qwen4-prefill-parity-tests` (rewrite against the new harness), `wip/qwen4-prefill-all-barriers`
+(diagnostic, never a fix). The five `pr/*` branches are proposals to upstream, untouched today.
