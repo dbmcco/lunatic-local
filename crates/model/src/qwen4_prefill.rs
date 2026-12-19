@@ -894,7 +894,7 @@ impl Qwen4Prefill {
             let items: Vec<Item> = meta
                 .iter()
                 .zip(pushes.iter())
-                .map(|(&(pi, gx, gy, gz, bar), p)| Item::Dispatch3(&self.pipes[pi], p, gx, gy, gz, bar))
+                .map(|(&(pi, gx, gy, gz, bar), p)| Item::Dispatch3(&self.pipes[pi], p, gx, gy, gz, bar || std::env::var_os("LUNATIC_PF_ALL_BARRIERS").is_some()))
                 .collect();
             self.cached_cmd = Some(gpu.record_items(&items)?);
             self.cached_n = n;
