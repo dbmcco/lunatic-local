@@ -177,6 +177,8 @@ struct SrvCtx {
     worker_active: AtomicBool,
     /// When this server started serving (unix ms), reported by `/health`.
     started_ms: u128,
+    /// Keep-warm interval in ms (0 off): LUNATIC_KEEP_WARM_MS at start, POST /v1/internal/keep_warm to change.
+    keep_warm_ms: std::sync::atomic::AtomicU64,
 }
 
 impl SrvCtx {
@@ -209,6 +211,9 @@ impl SrvCtx {
             queue: Mutex::new(VecDeque::new()),
             worker_active: AtomicBool::new(false),
             started_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
+            keep_warm_ms: std::sync::atomic::AtomicU64::new(
+                std::env::var("LUNATIC_KEEP_WARM_MS").ok().and_then(|v| crate::keep_warm_ms_from(format!("{{\"ms\": {v}}}").as_bytes())).unwrap_or(0),
+            ),
         })
     }
 }
@@ -237,6 +242,54 @@ pub async fn serve(engine: SharedEngine, port: u16) -> anyhow::Result<()> {
     serve_with_opts(engine, std::net::SocketAddr::from(([127, 0, 0, 1], port)), None).await
 }
 
+/// While idle, a small GPU copy every keep_warm_ms (see keep_warm_due). It only takes the engine if no request
+/// holds it (try_lock), so it never makes a request wait more than one tick (well under a millisecond).
+fn spawn_keep_warm(ctx: Arc<SrvCtx>) {
+    std::thread::spawn(move || {
+        #[cfg(feature = "vulkan")]
+        let mut bufs: Option<(vk::Buf, vk::Buf)> = None;
+        let mut last = std::time::Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let ms = ctx.keep_warm_ms.load(Ordering::Relaxed);
+            let busy = ctx.worker_active.load(Ordering::Acquire) || !ctx.queue.lock().unwrap().is_empty();
+            if busy {
+                last = std::time::Instant::now();
+            }
+            if !crate::keep_warm_due(ms, busy, last.elapsed().as_millis() as u64) {
+                continue;
+            }
+            if let Ok(eng) = ctx.engine.try_lock() {
+                #[cfg(feature = "vulkan")]
+                if let Err(e) = crate::keep_warm_tick(&eng, &mut bufs) {
+                    eprintln!("lunatic: keep-warm tick failed ({e}); keep-warm off");
+                    ctx.keep_warm_ms.store(0, Ordering::Relaxed);
+                }
+                let _ = &eng;
+            }
+            last = std::time::Instant::now();
+        }
+    });
+}
+
+/// GET /v1/internal/openings: the token ids a companion fixed opening ends at, so a restart can warm the prompt
+/// caches before he arrives. System messages and tool preamble only, never his words.
+fn openings_body(ctx: &SrvCtx) -> Value {
+    let eng = ctx.engine.lock().unwrap();
+    let im_start = eng.tok.special_id(crate::qwen4_chat::IM_START);
+    // The role token after <|im_start|> in a system message ("system\n" splits as "system", "\n").
+    let system = eng.tok.encode_ordinary("system").ok().filter(|v| v.len() == 1).map(|v| v[0]);
+    #[allow(unused_mut)]
+    let mut list: Vec<Value> = Vec::new();
+    #[cfg(feature = "vulkan")]
+    if let (Some(s), Some(sys), crate::Backend::Vulkan { graph: crate::ModelGraph::Qwen4(q4, _), .. }) = (im_start, system, &eng.backend) {
+        list = q4.openings(4, s, sys).into_iter().map(|(a, ids)| json!({ "agent": a, "ids": ids })).collect();
+    }
+    let _ = (im_start, system);
+    json!({ "openings": list })
+}
+
+
 pub async fn serve_with_opts(
     engine: SharedEngine,
     addr: std::net::SocketAddr,
@@ -244,6 +297,7 @@ pub async fn serve_with_opts(
 ) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let ctx = SrvCtx::new(engine, default_effort);
+    spawn_keep_warm(ctx.clone());
     eprintln!(
         "lunatic-local serve: http://{addr} (/v1/completions, /v1/chat/completions, /v1/responses, /v1/messages, /v1/messages/count_tokens, /v1/decisions, /v1/systemone)"
     );
@@ -376,6 +430,19 @@ async fn handle_request(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Resp
     };
     let res = match (method.as_str(), path.as_str()) {
         ("GET", "/health") => Ok(full_json(health_body(&ctx.model_name, ctx.supports_vision, ctx.started_ms))),
+        // Keep-warm interval (ms, 0 off): read it, or set it at runtime so on/off can be compared in one process.
+        ("GET", "/v1/internal/keep_warm") => Ok(full_json(json!({ "ms": ctx.keep_warm_ms.load(Ordering::Relaxed) }))),
+        ("POST", "/v1/internal/keep_warm") => match crate::keep_warm_ms_from(&body) {
+            Some(ms) => {
+                ctx.keep_warm_ms.store(ms, Ordering::Relaxed);
+                eprintln!("lunatic: keep-warm {ms} ms");
+                Ok(full_json(json!({ "ms": ms })))
+            }
+            None => Ok(err_resp("keep_warm: ms must be 0 (off) or 100..=600000", StatusCode::BAD_REQUEST)),
+        },
+        // The fixed openings a companions turns start with, so a restart can warm its prompt cache.
+        ("GET", "/v1/internal/openings") => Ok(full_json(openings_body(&ctx))),
+
         ("GET", "/v1/models") => Ok(full_json(format_models_list_with_surfaces(
             &ctx.model_name,
             ctx.created,
