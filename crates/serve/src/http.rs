@@ -682,6 +682,9 @@ pub fn sample_of(v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
     let top_k = v.get("top_k").and_then(|t| t.as_u64()).unwrap_or(40) as u32;
     let raw_min_p = v.get("min_p").and_then(|t| t.as_f64()).unwrap_or(0.0) as f32;
     let min_p = if raw_min_p.is_finite() { raw_min_p.clamp(0.0, 1.0) } else { 0.0 };
+    // OpenAI range; a presence penalty only means anything while sampling, and the greedy path returns before here.
+    let raw_pp = v.get("presence_penalty").and_then(|t| t.as_f64()).unwrap_or(0.0) as f32;
+    let presence_penalty = if raw_pp.is_finite() { raw_pp.clamp(-2.0, 2.0) } else { 0.0 };
     let seed = v
         .get("seed")
         .and_then(|s| s.as_u64().or_else(|| s.as_i64().map(|i| i as u64)))
@@ -691,7 +694,7 @@ pub fn sample_of(v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(1)
         });
-    Some((model::sample::SampleCfg { temp, top_k, top_p, min_p, presence_penalty: 0.0 }, seed))
+    Some((model::sample::SampleCfg { temp, top_k, top_p, min_p, presence_penalty }, seed))
 }
 
 // ---- incremental UTF-8 decoder, stop matcher, and Qwen4 phase tracker ----
@@ -1307,6 +1310,34 @@ mod seen_prompt_tests {
     #[test]
     fn a_request_that_never_ran_keeps_the_text_only_estimate() {
         assert_eq!(seen_or_estimate(0, 1_735), 1_735);
+    }
+}
+
+
+#[cfg(test)]
+mod presence_penalty_tests {
+    use super::sample_of;
+
+    fn cfg(v: serde_json::Value) -> f32 {
+        sample_of(&v).map(|(c, _)| c.presence_penalty).unwrap_or(-99.0)
+    }
+
+    #[test]
+    fn the_route_passes_a_presence_penalty_through() {
+        assert_eq!(cfg(serde_json::json!({"temperature": 0.7, "presence_penalty": 0.5})), 0.5);
+        assert_eq!(cfg(serde_json::json!({"temperature": 0.7, "presence_penalty": -1.25})), -1.25);
+    }
+
+    #[test]
+    fn the_penalty_is_clamped_to_the_openai_range_and_junk_falls_back_to_off() {
+        assert_eq!(cfg(serde_json::json!({"temperature": 0.7, "presence_penalty": 99.0})), 2.0);
+        assert_eq!(cfg(serde_json::json!({"temperature": 0.7, "presence_penalty": -99.0})), -2.0);
+        assert_eq!(cfg(serde_json::json!({"temperature": 0.7})), 0.0);
+    }
+
+    #[test]
+    fn greedy_requests_take_the_fast_path_and_ignore_the_penalty() {
+        assert!(sample_of(&serde_json::json!({"temperature": 0.0, "presence_penalty": 1.0})).is_none());
     }
 }
 
