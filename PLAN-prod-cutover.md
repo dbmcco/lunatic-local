@@ -50,14 +50,29 @@ The lane script's header is the spec. Port the block at deployed crates/serve/sr
 - [x] S3b DONE 12:12 ET: 7174963 - usage reports the prompt the model saw, image vision tokens included, on all six usage surfaces; the estimate stands only for a request that never ran.
 - [x] S3c DONE 12:18 ET: the route accepts presence_penalty (clamped -2..2, junk falls back to off, greedy ignores it). Answered by wiring it, not by declining.
 
-## S4. 35B proof on 8098
+## S4. The 35B proof, and why it now lives inside the switch window
 
-- [ ] S4a serve main's binary on 8098 with the production model, --ctx 131072 --slots 8 --mmproj models/mmproj-staging/mmproj-F16.gguf
-      (info measured 45.06 GiB of 77.76)
-- [ ] S4b the same image prompt (2 images, ~2k text) to 8098 and 8099, compare first token and the first 200 tokens
-- [ ] S4c the two-client preemption test against the real model: his 200-token turn must not wait for a 10k prefill
+The plan said: serve main's binary on 8098 with the production model, then compare against 8099. That is not possible
+while 8099 runs. Measured at 12:20 ET with `info`: a second copy of the 35B needs 30.07 GiB before any context
+(weights 29.43 of it), and 8099's own process holds 45.06 GiB at 131072 x 8. The card's heap is 77.76 GiB. Two copies
+is 75 GiB of 77.76 - no headroom, and a proof that might swap is not a proof.
 
-**Acceptance:** token-for-token match with 8099 on the image prompt; the interactive turn starts inside 2 s.
+So the 35B proof is the first ten minutes of the switch, with the old binary stopped and the rollback already written:
+
+- [ ] S4a stop the 8099 process, confirm the port is free, and note `started_ms` for the comparison
+- [ ] S4b start main's binary on 8099 with the production flags (--ctx 131072 --slots 8 --mmproj ...) and the same env
+      as the live lane (LUNATIC_PREEMPT=batch, LUNATIC_QUEUE=sjf, QWEN4_EXACT_VERIFY=1, LUNATIC_MTL_MATH=safe,
+      LUNATIC_KEEP_WARM_MS=1000, LUNATIC_BATCH_AGENTS/PLAIN_AGENTS); watch it load and record the time
+- [ ] S4c real traffic through it: one image request (2 images), one 40k-token text turn, one batch side call, and
+      one two-client case - a 10k batch prefill parking so his 200-token turn runs first
+- [ ] S4d token comparison: the same image prompt replayed against the old binary (rollback) and the new one, first
+      200 tokens identical. If they differ, stop and roll back - the difference is the finding, not a detail
+- [ ] S4e if anything is wrong: `./runs/lunatic/serve_default.sh ex8v` puts the old binary back and the lane is where
+      it was; the note says what failed
+
+**Acceptance:** the four live checks pass and the token comparison matches, or the rollback ran and the failure is
+written down. Nothing is pruned either way.
+
 
 ## S5. Lane and rollback
 
