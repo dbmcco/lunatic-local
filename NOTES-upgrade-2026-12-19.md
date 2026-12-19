@@ -497,3 +497,24 @@ the slots PR #28, the HC_UP_MIX fence, safe_tanh. Their branches stay only as th
 
 **Ours, parked:** `test/qwen4-prefill-parity-tests` (rewrite against the new harness), `wip/qwen4-prefill-all-barriers`
 (diagnostic, never a fix). The five `pr/*` branches are proposals to upstream, untouched today.
+
+### 11a. The decision reads the conversation, 14:35 ET
+
+The first cut fed the decision only the last user line, and it misread a greeting: "Say hello in six words" came back
+**p=0.731 -> high**, so her first turn paid a thinking span it did not need (39 s). Widening the state to the last four
+messages (2000 chars) fixed it without touching the threshold:
+
+| turn | before | after |
+|---|---|---|
+| "Say hello in six words." | p=0.731 -> high | **p=0.019 -> none**, 0.6 s |
+| "What is the capital of Japan? One word." | p=0.025 | **p=0.002 -> none**, 0.6 s |
+| "Rewrite in lowercase: THE HARBOUR CLOCK IS EARLY." | p=0.025 | **p=0.036 -> none**, 2.0 s |
+| "3 pens for $5, what do 12 cost?" | p=1.000 | **p=0.998 -> high**, 2.4 s |
+| "40 minutes, errands 9/14/22 plus 5 between; which do I drop?" | p=1.000 | **p=1.000 -> high**, 5.5 s |
+
+### 11b. Paia's own calls never reach it
+
+The 14:07 wake measured 117 chat calls through the lane and **zero** decisions: the caller sends its own
+`reasoning_effort` on every request (near-certainly `none`), and an explicit level beats the lane default, as it must.
+So the switch is built, on, and reachable, but the agents cannot escalate until their client sends `auto` - one field in
+a repo that is not this one.

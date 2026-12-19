@@ -2415,15 +2415,27 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
     let auto_effort_opt = if !want_auto {
         None
     } else {
-        let state: String = req
+        // The decision reads the conversation, not one line: a greeting after ten turns of arithmetic
+        // is still a greeting, and a bare sentence with no context misreads either way.
+        let tail: Vec<String> = req
             .messages
             .iter()
             .rev()
-            .find(|m| m.0 == "user")
-            .map(|m| m.1.clone())
-            .unwrap_or_default()
+            .take(4)
+            .map(|m| format!("{}: {}", m.0, m.1))
+            .collect();
+        let state: String = tail
+            .iter()
+            .rev()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
             .chars()
-            .take(4000)
+            .rev()
+            .take(2000)
+            .collect::<String>()
+            .chars()
+            .rev()
             .collect();
         if state.trim().is_empty() {
             None
