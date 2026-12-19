@@ -374,3 +374,33 @@ Neither is on `main`, and neither was loosened to get it there:
 `wip/qwen4-prefill-all-barriers` (94d26b4) keeps the single env-var line that was dirty: `LUNATIC_PF_ALL_BARRIERS`
 forces a fence on every prefill dispatch. Diagnostic only, off by default, never to be merged as a fix.
 
+
+## 9. The cutover, 19 Dec 12:24 ET (UTC-05:00)
+
+8099 runs `prod`: the primary tree's `target/release/lunatic-local` built from `main`, started by
+`runs/lunatic/serve_default.sh prod` with the lane's own env (batch/plain agents, preemption, sjf, exact verify, safe
+mtl math, keep-warm 1000). No worktree path is named by the live lane any more; `ex8v` stays as the rollback tag and
+`mtp|sjf|old` still resolves to it.
+
+| check | result |
+|---|---|
+| ready from launch | 7-10 s (qsc warm), banner unchanged: `metal4 (mtp+burst+f16gdn), vision=mmproj` |
+| image prompt, 2 x 768 px | content and usage byte-identical to ex8v (1205 prompt tokens, 16 generated) |
+| 30.5k-token cold text turn | 63.3 s wall, against 79.2 s on ex8v for the same input text |
+| two-client (8.2k batch vs 200-token interactive) | preemption fired, `prefill yielded at N of M tokens; re-queued` x4 |
+| interactive first token under a running batch prefill | 2.48 s - the acceptance said 2 s, so this is a miss, and it is a chunk-size question |
+| tunnel from dbmlinux | `18099 http=200`, same `started_ms` as `/health` |
+| rollback | exercised for real: ex8v served the same prompt identically, then `prod` went back on |
+
+Soak runs from 12:25 ET to the same hour tomorrow; the worktrees keep the rollback binary until it passes, then S6d
+prunes them.
+
+### Evals, 12:36 ET
+
+`cargo test --workspace --locked --features metal` on `main`: **exit 0, 126 suites ok, 0 failed, 326 tests passed**,
+with the cut-over server live on the same GPU. That includes the MTP/anchor parity test that blocked this morning
+(fixed in 9a3f7d3) and the two serve suites that grew the preemption, anchor, usage and sampler tests.
+
+The last time this suite ran before the cutover it had one failing suite and a flake. Both are gone: the MTP one is
+fixed, and the Flint batch-order case passed here and passed on pristine v0.5.10 when run alone - it flaps under
+parallel GPU load, which is a fixture-contention fact, not a green-washed test.
