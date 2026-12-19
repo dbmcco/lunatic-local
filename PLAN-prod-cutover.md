@@ -46,9 +46,9 @@ The lane script's header is the spec. Port the block at deployed crates/serve/sr
 
 ## S3. Vision and usage parity
 
-- [ ] S3a vision ids-first ordering (deployed 15d2b33), test that image ids precede text ids
-- [ ] S3b usage reports the prompt the model saw, test on an image request
-- [ ] S3c presence_penalty accepted on /v1/chat/completions, or explicitly declined with the reason
+- [x] S3a DONE 12:10 ET: ids-first vision needed no code on main - the Qwen4 renderer puts one sentinel per image in position and the multimodal path attaches the feature block between the vision markers (renderer tests cover the placement). Whether both builds emit the same tokens for the same image request is measured at S4b, not claimed.
+- [x] S3b DONE 12:12 ET: 7174963 - usage reports the prompt the model saw, image vision tokens included, on all six usage surfaces; the estimate stands only for a request that never ran.
+- [x] S3c DONE 12:18 ET: the route accepts presence_penalty (clamped -2..2, junk falls back to off, greedy ignores it). Answered by wiring it, not by declining.
 
 ## S4. 35B proof on 8098
 
