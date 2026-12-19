@@ -404,3 +404,35 @@ with the cut-over server live on the same GPU. That includes the MTP/anchor pari
 The last time this suite ran before the cutover it had one failing suite and a flake. Both are gone: the MTP one is
 fixed, and the Flint batch-order case passed here and passed on pristine v0.5.10 when run alone - it flaps under
 parallel GPU load, which is a fixture-contention fact, not a green-washed test.
+
+## 10. Speed after the cutover, measured 12:40-13:05 ET (UTC-05:00)
+
+Method: the same 3.5k-char prompt five times in a row, streamed, reasoning_effort none, 200 tokens, temperature 0.
+Decode = chunks after the first over wall time after the first chunk. The lane carries live traffic throughout, so these
+are contended numbers, not a clean bench.
+
+| | prod (main) | ex8v (rollback) |
+|---|---|---|
+| best decode | 77.5 tok/s (85 in a quieter moment) | 82.2 tok/s |
+| warm first token | 3-6 ms | 3-18 ms |
+| first reps after a switch | 6-9 tok/s for 2-3 reps, then ~80 | same ramp |
+
+Same speed within noise. The ramp is pages faulting back in, not the binary: swap sat at 16.8 of 18.4 GB through the
+measurement, which the day's own builds and test runs put there. Anything measured in the first three requests after a
+restart at midday is a page-in measurement, not a decode measurement.
+
+Cold prefill, same input text: **63.3 s on prod against 79.2 s on ex8v** for a 30.5k-token turn.
+
+### Reasoning on and off, on the live lane
+
+| request | output | wall | thinking |
+|---|---|---|---|
+| reasoning_effort none | 2 tokens | 4.3 s (cold) | no |
+| reasoning_effort high | 34 tokens | 13.6 s | yes |
+| enable_thinking false | 2 tokens | 0.48 s (cached) | no |
+| Anthropic thinking disabled | 19 tokens | 5.0 s | no |
+| Anthropic default | 65 tokens | 12.0 s | thinking + text |
+
+So the switch is real and per request on all surfaces. What does not exist is a router that flips it by itself, or a
+second lane for background work - the batch/interactive class is a priority lane, not a reasoning lane. The mlx lane
+that served alongside 8099 in mid-December was retired when 8099 took over.
