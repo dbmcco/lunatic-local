@@ -2388,7 +2388,7 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         Ok(s) => s,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
-    let req = GenReq {
+    let mut req = GenReq {
         messages: msgs,
         system: None, // openai carries system inside messages
         max_new: crate::responses::resolve_max_new(&v, ctx.max_model_len as usize),
@@ -2398,6 +2398,60 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
     };
     if req.messages.is_empty() {
         return Ok(err_resp("messages required", StatusCode::BAD_REQUEST));
+    }
+    // reasoning_effort: "auto" - one Boolean decision over the last user turn, applied to this request
+    // only. It can come from the request or from the lane default, and an explicit level always wins.
+    let want_auto = req
+        .reasoning_effort
+        .as_deref()
+        .map(|s| s.trim().eq_ignore_ascii_case("auto"))
+        .unwrap_or(false)
+        || (req.reasoning_effort.is_none()
+            && ctx
+                .default_effort
+                .as_deref()
+                .map(|s| s.trim().eq_ignore_ascii_case("auto"))
+                .unwrap_or(false));
+    let auto_effort_opt = if !want_auto {
+        None
+    } else {
+        let state: String = req
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.0 == "user")
+            .map(|m| m.1.clone())
+            .unwrap_or_default()
+            .chars()
+            .take(4000)
+            .collect();
+        if state.trim().is_empty() {
+            None
+        } else {
+            let eng = ctx.engine.clone();
+            let p = tokio::task::spawn_blocking(move || crate::decisions::auto_needs_reasoning(&eng, &state))
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+            if let Some(p) = p {
+                eprintln!(
+                    "lunatic: auto reasoning p={p:.3} -> {}",
+                    crate::decisions::auto_effort(p)
+                );
+            }
+            p.map(crate::decisions::auto_effort)
+        }
+    };
+    let base_effort = if want_auto {
+        None
+    } else {
+        ctx.default_effort.as_deref()
+    };
+    let resolved_effort = auto_effort_opt
+        .or(base_effort)
+        .or(if want_auto { Some("none") } else { None });
+    if want_auto {
+        req.reasoning_effort = None;
     }
     let stream = req.stream;
     let include_usage = v
@@ -2410,7 +2464,7 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
         ctx.dialect,
         ctx.is_qwen4,
         &ctx.extra_stops,
-        ctx.default_effort.as_deref(),
+        resolved_effort,
         &req,
         images,
         Some(&v),

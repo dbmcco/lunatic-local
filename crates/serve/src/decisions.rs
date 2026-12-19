@@ -2162,3 +2162,55 @@ mod nemotron_decision_tests {
         assert!(matches!(final_ans[2], DecisionAnswer::Score { expected, .. } if expected.abs() < 1e-12));
     }
 }
+
+/// Threshold on the calibrated probability of "this needs step-by-step reasoning".
+/// One number, named, so the policy is visible rather than buried in a comparison.
+pub const AUTO_REASONING_P: f64 = 0.5;
+
+/// `reasoning_effort: "auto"`: one Boolean decision over the user's last turn decides whether this
+/// request opens a thinking span. Nothing else - no keywords, no length rule, no per-caller list.
+pub fn auto_needs_reasoning(engine: &SharedEngine, state: &str) -> Result<f64, DecisionErr> {
+    let input = DecisionInput {
+        rendered_state: state.to_string(),
+        raw_state: None,
+        images: Vec::new(),
+    };
+    let questions = vec![DecisionQuestion {
+        id: Some("needs_reasoning".to_string()),
+        kind: QuestionKind::Boolean {
+            instructions: Some(
+                "Does answering this message correctly require step-by-step reasoning, arithmetic, or multi-step inference?"
+                    .to_string(),
+            ),
+            true_crit: None,
+            false_crit: None,
+        },
+    }];
+    let m = evaluate_decisions(engine, &input, &questions, false)?;
+    match m.answers.first() {
+        Some(DecisionAnswer::Boolean { prob_true }) => Ok(*prob_true),
+        _ => Ok(0.0),
+    }
+}
+
+/// Map the decision to the render choice the template needs.
+pub fn auto_effort(p_true: f64) -> &'static str {
+    if p_true >= AUTO_REASONING_P {
+        "high"
+    } else {
+        "none"
+    }
+}
+
+#[cfg(test)]
+mod auto_reasoning_tests {
+    use super::auto_effort;
+
+    #[test]
+    fn the_threshold_decides_between_thinking_and_a_fast_turn() {
+        assert_eq!(auto_effort(0.0), "none");
+        assert_eq!(auto_effort(0.49), "none");
+        assert_eq!(auto_effort(0.5), "high");
+        assert_eq!(auto_effort(0.97), "high");
+    }
+}

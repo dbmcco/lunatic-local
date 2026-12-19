@@ -436,3 +436,31 @@ Cold prefill, same input text: **63.3 s on prod against 79.2 s on ex8v** for a 3
 So the switch is real and per request on all surfaces. What does not exist is a router that flips it by itself, or a
 second lane for background work - the batch/interactive class is a priority lane, not a reasoning lane. The mlx lane
 that served alongside 8099 in mid-December was retired when 8099 took over.
+
+## 11. `reasoning_effort: "auto"` - thinking only when the turn needs it
+
+Built in the engine, not around it (13:30-13:55 ET). A request asking for `auto` - or a lane started
+`--reasoning-effort auto`, which is now the `prod` lane's default - runs one Boolean decision over the last user
+turn before the prompt is rendered:
+
+> "Does answering this message correctly require step-by-step reasoning, arithmetic, or multi-step inference?"
+
+That is the same calibrated `noul` primitive `/v1/systemone` exposes (`decisions::auto_needs_reasoning`), and the
+render choice is `high` above `AUTO_REASONING_P` (0.5) and `none` below it. One named number, no keyword list, no
+length rule, no per-caller table. It applies to that request only, so the next turn decides again.
+
+Measured on the live lane, 8099 with the 35B:
+
+| turn | decision | thinking | wall | tokens |
+|---|---|---|---|---|
+| "What is the capital of Japan? One word." | p=0.025 | no | 0.30 s | 5 |
+| same, explicit `reasoning_effort: none` | - | no | 0.07 s | 5 |
+| "3 pens for $5, what do 12 cost? Show the arithmetic." | p=1.000 | yes | 5.11 s | 304 |
+| same, explicit `none` | - | no | 1.42 s | 82 |
+| "I have 40 minutes, errands of 9/14/22 minutes plus 5 between; which do I drop?" | p=1.000 | yes | - | - |
+| "Rewrite this in lowercase: THE HARBOUR CLOCK IS EARLY." | p=0.025 | no | - | - |
+
+So a fast turn costs 0.23 s more than it would with thinking forced off, and a turn that needs the reasoning gets it
+without anyone deciding by rule. An explicit `reasoning_effort` from a caller always wins over the lane default.
+
+Restarts for this measurement: 13:26, 13:34, 13:52 ET. The soak clock (S6c) restarts from 13:52.
