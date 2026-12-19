@@ -102,6 +102,25 @@ Observed streaming HTTP decode tok/s (intervals after the first visible token, o
 
 The copy request took 19.28 s without drafting and 8.80 s with drafting including prefill. The assistant stayed idle for binary search and prose. Use `--no-draft` to avoid assistant memory and feature collection overhead entirely. These are workload-specific measurements, not a quality comparison with higher-precision checkpoints.
 
+#### Measure single-stream Glimmer on M5 Max
+
+Use the same target and assistant for all trials. Run on an idle, plugged-in Mac with no other model servers. The script starts and stops each loopback server, warms it up, then measures **prose and counting separately**. It compares plain greedy, adaptive DFlash-2, and an experimental configuration with both matrix acceleration and timed drafting. Pass `--baseline /path/to/v0.5.10/lunatic-local` to use an older binary for the plain run.
+
+```bash
+cargo build --release --locked --features metal --bin lunatic-local
+python3 scripts/bench_glimmer_metal.py \
+  /path/to/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  /path/to/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --trials 3 --tokens 128 --quality --output /tmp/glimmer-results
+```
+
+The report shows median time to first visible content and approximate decode rate (completion tokens minus one, divided by time from first content to stream completion). Prefix caches can be warm; per-trial JSON includes the cached token count. A changed reply hash, finish reason or token count fails the comparison. `--quality` also checks the 24 short replies and finish reasons. Check the logs for accepted proposals and verification times. Counting results do **not** predict prose speed.
+
+To isolate the experimental changes when running `serve`:
+
+- `LUNATIC_ENABLE_NAX=1` requests Metal 4 cooperative matrix operations for Q4_K prefill and verification on M5+. `LUNATIC_GLIMMER_MPP=1` also permits the Metal Performance Primitives implementation on earlier Macs with Metal 4, without M5 hardware acceleration. Both keep FP32 inputs and accumulation. Different floating-point reduction orders can change close predictions.
+- `LUNATIC_GLIMMER_PROSE=1` with `--draft` and no explicit draft width tries speculation even without repeated text when the output budget is at least 32 tokens. After three greedy steps it measures the cost per emitted token over two rounds, widens profitable fully accepted blocks, and pauses losing drafts for 48–192 greedy steps. Trials can cost more than plain decoding, so this is off by default. `LUNATIC_DFLASH_PROFILE=1` logs round timings.
+
 #### Check Glimmer quality
 
 [AtomicChat's published neutral evaluation](https://huggingface.co/AtomicChat/Muse-Glimmer-1.5-30B-GGUF/blob/main/results.json) reports perplexity 3.746 for IQ2_XS versus 3.132 for Q3_K_M and top-1 agreement with the reference of 81.42% versus 91.64% (16 chunks, 2,048 tokens each). These are publisher measurements, not local accuracy scores.
@@ -110,7 +129,13 @@ To check a running local server, run `python3 scripts/glimmer_quality.py /tmp/pl
 
 #### Reproduce Glimmer Metal checks without downloading weights
 
-The optional fixture generator requires Python `gguf` and `numpy`. It writes a reduced-width 52-layer graph with synthetic weights and reference logits, not a chat model. The bandwidth probe measures one 6,656 × 19,968 projection, not generation speed.
+To isolate Q4_K performance on an idle Mac, run the following probe. It times both directions of the 6,656 × 19,968 feed-forward projections with synthetic weights. Compare `N=1` for greedy decode, `N=8/16` for short speculative blocks, and `N=32/64` for longer batches. Each result is the median of nine warmed samples of five dispatches each. GB/s counts encoded weight bytes per second, not measured DRAM traffic or end-to-end generation speed.
+
+```bash
+cargo test --release --locked --features metal -p model --lib q4_k_projection_bench -- --ignored --nocapture
+```
+
+The optional fixture generator requires Python `gguf` and `numpy`. It writes a reduced-width 52-layer graph with synthetic weights and reference logits, not a chat model.
 
 ```bash
 d=$(mktemp -d)
@@ -336,6 +361,16 @@ Auto-discovers sibling `mmproj-F16.gguf` / `<model>-mmproj-F16.gguf` lazily (`0 
 | **Qwen4-35B-A3B (`UD-IQ4_XS`)** | `Qwen3Vl` 27L (`944 MiB`) | **453 ms** | **24.38 ms** (`13.94 ms` GPU) | **39.96 ms** (`33.77 ms` GPU) | **308 ms** (**90 ms** TTFT, `176 t/s`) | Decisions **188 ms** (`1.000`/`0.998`); SystemOne **416 ms** (pixel-exact `box`!) |
 | **Qwen3.5-27B (`IQ4_XS`)** | `Qwen3Vl` 27L (`978 MiB`) | **469 ms** | **25.45 ms** (`14.21 ms` GPU) | **42.79 ms** (`34.42 ms` GPU) | **793 ms** (**228 ms** TTFT) | Decisions **458 ms** (`0.967`/`0.951`); SystemOne **1,118 ms** (`choice` + `box`) |
 | **Inkling-2-Mini (GGUF / HF)** | `Inkling2v` 23L (`692 MiB`) | **264–269 ms** | **10.40–10.46 ms** (`9.81 ms` GPU) | **26.86 ms** (`20.95 ms` GPU) | **322–395 ms** (**137–141 ms** TTFT) | Decisions **317–325 ms** (`1.000`/`1.000`); SystemOne **715–727 ms** (`choice` + `box`) |
+
+### 8. Native `DFlash` & `DFlash 2` Speculative Decoding on `1×` RTX 3090 (`sm_86`, Zero `cuBLAS`)
+
+Unified zero-`cuBLAS` CUDA block-diffusion drafter (`dflash_ops.cu` — 14 kernels, all `STACK:0 LOCAL:0`, `0` `racecheck` hazards; dynamic 57K GPU shortlist LM head; zero-VRAM pinned host 256-rank bilinear Markov selector codebooks; coalesced `M=5..=16` verify GEMV + Swap-AB `IMMA32` `M=9..=16` GEMM + `qsc_gemv_bf16_m16_coal`; read-only recurrent replay `ro_scratch`; per-`M` CUDA Graph `verify_dflash`) wired across `Qwen4Cuda`, `Qwen35Cuda`, `Nemotron35TranscribeCuda`, and `lunatic-local serve` (`--draft` + sibling auto-discovery). See [`recipes/dflash-rtx3090.md`](../recipes/dflash-rtx3090.md).
+
+| Target + Drafter (`1×` RTX 3090, `TP=1`) | Plain (`M=1`) | **DFlash / DFlash 2 (Graphed Verify)** | Peak Speedup | Accept / Tok per Round | Live HTTP / Audio E2E & VRAM |
+|---|---:|---:|---:|---|---|
+| **Qwen4-35B-A3B (`UD-IQ4_XS`) + DFlash 2 (`Q8_0`, `B=8`)** | `168.8–170.1 t/s` | **`322.0 t/s`** math · **`453.2 t/s`** py · **`509.4 t/s`** JSON | **2.99×** | `51.3%`–**`89.4%`** (`4.57`–**`7.11 tok/rnd`** / 8) | `/v1/chat`: **`301 ms`** (128 tok JSON = **`425 t/s`** E2E HTTP!), **`19.40 GiB`** |
+| **Qwen3.5-27B (`IQ4_XS` Dense) + DFlash (`Q4_K_M`, `B=16`)** | `53.6–62.9 t/s` | **`118.0 t/s`** math · **`84.0 t/s`** py · **`168.1 t/s`** JSON | **2.67×** | `48.4%`–**`68.7%`** (`3.56`–**`10.50 tok/rnd`** / 16) | `/v1/chat`: **`813 ms`** (128 tok JSON = **`157 t/s`** E2E HTTP!), **`17.74 GiB`** |
+| **Nemotron-3.5-Transcribe-30B-A4B + DFlash 2 (`BF16`, `B=16`)** | `42.1×` (10s) / `57.1×` (25s) | **`58.0×–61.0×`** (10s EN) · **`77.7×`** (25.7s EN, ~`333 t/s` dec) | **1.36×–1.44×** E2E | `52.2%`–**`89.3%`** (`7.25`–**`9.67 tok/rnd`**) | `10.02 s` EN in **`164.3 ms`** (`exact=true`), `25.68 s` EN in **`330.4 ms`**, **`20.97 GiB`** |
 
 ## Benchmarks (NVIDIA RTX A6000 `sm_86`, `1×` 48 GB & `2×` 96 GB PCIe / NVLink 3.0, Zero `cuBLAS` / Zero `NCCL`)
 

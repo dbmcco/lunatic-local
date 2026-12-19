@@ -20,7 +20,7 @@ half.workspace = true
 image.workspace = true
 libc.workspace = true
 memmap2.workspace = true
-bytemuck = "1"
+bytemuck = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 crc32fast = "1"
 tempfile = "3"
