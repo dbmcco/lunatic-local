@@ -1,0 +1,333 @@
+# Upgrade notes - 19 Dec 2026
+
+Repo: `experiments/qwen4-local/lunatic` (LunaRoute's local runtime).
+Written by lunatic-upgrade at 09:00 ET (UTC-05:00), Sat 19 Dec 2026.
+
+## State at start, read from the box
+
+- HEAD detached at `ba8d1d9` = **v0.4.3** (10 Dec): *support all 23 GGUF quantizations, multi-shard splits, external MTP & M1-M5 fixes*.
+- Remotes: `origin` = github.com/lunaroute/lunatic-local (upstream, read only), `fork` = github.com/dbmcco/lunatic-local, `mirror` = dbmcco@192.168.86.245:/home/dbmcco/mirrors/git/experiments_qwen4-local_lunatic.git.
+- Worktrees: main (detached), `.worktrees/main` perf/qwen4-metal-interleave, `.worktrees/metal` fix/m3-qwen4-prefill, `.worktrees/upstream` feat/vision-chat-metal, plus pr, pr-a, pr-b, slots, u48tiles, up739, upbundle, v051, red, bis-13d711f, bis-88c2e6e.
+- Live service: PID 35730, 1d 05:46 elapsed, `.worktrees/upstream/target/export8/release/lunatic-local` (built 17 Dec 09:56 ET) serving `models/Qwen4-35B-A3B-abliterated-GGUF/Qwen4-35B-A3B-abliterated-Mix-31G.gguf` on 127.0.0.1:8099 with `--ctx 131072 --slots 8` and the mmproj at `qwen4-local/models/mmproj-staging/mmproj-F16.gguf`. cwd `qwen4-local/`, so relative `models/` resolves to the shared model dir one level up.
+- Deployed source: `.worktrees/upstream` @ `8123841` on `feat/vision-chat-metal`, clean tree. That is what our deployment is, not v0.4.3.
+- Newest upstream release: **v0.5.10** (`git fetch origin --tags`, fetched today). v0.4.4 through v0.5.10 all exist above our HEAD.
+
+## 1. Inventory of our fixes
+
+### 1.1 Branches
+
+| branch | tip | date | not in v0.5.10 | behind v0.5.10 | commits over v0.4.3 |
+|---|---|---|---|---|---|
+| perf/qwen4-metal-interleave | 8a81fc4 | 12-14 | 3 | 84 | 39 |
+| fix/m3-qwen4-prefill | eb80993 | 12-14 | 1 | 120 | 1 |
+| pr/serve-queue-sjf | 8776b4d | 12-15 | 1 | 69 | 52 |
+| pr/qwen4-banks-grow | 20a6a39 | 12-14 | 1 | 66 | 55 |
+| pr/serve-request-logs | aaacd5a | 12-15 | 1 | 66 | 55 |
+| feat/qwen4-metal-branch-ckpts | c064cf9 | 12-14 | 4 | 76 | 48 |
+| feat/qwen4-metal-0.4.8-bank-anchors | 17bb169 | 12-15 | 22 | 71 | 71 |
+| feat/serve-lane-interactivity | 2c534cc | 12-18 | 4 | 33 | 91 |
+| feat/vision-chat-metal | 8123841 | 12-17 | 32 | 67 | 85 |
+
+These branches are parallel lineages, not a stack: no tip contains another. They diverged at `4c00cb9` (serve-lane-interactivity against vision-chat-metal) and `9ce565e` (0.4.8-bank-anchors against vision-chat-metal). Several fixes exist twice, once per lineage, under different hashes, which is why the raw count (69) is larger than the distinct set (52).
+
+### 1.2 What is already upstream
+
+- Upstream merged our slots work: **PR #28 from dbmcco/feat/qwen4-metal-prefix-slots**, merged 12-14 as `e09cff2`, three commits: `682bef8` feat(metal) retain independent Qwen4 prompt histories with --slots, plus `1771cbb` and `9a46e42` M3 Max recipe and measured tables.
+- v0.5.10 is 120 commits and 353 files past v0.4.3 (+133019 / -10781). Most of the branch depth above is upstream ancestry, not our work: 87 of the 91 commits on feat/serve-lane-interactivity and 53 of 85 on feat/vision-chat-metal are reachable from v0.5.10.
+- Our real unmerged delta is **52 distinct commits** (69 raw, duplicated across lineages). Per branch in 1.3.
+
+### 1.3 Unmerged commits, per branch
+
+Everything below is reachable from the branch tip and not from v0.5.10.
+
+
+#### perf/qwen4-metal-interleave (tip 8a81fc4, 3 unmerged)
+
+```
+8a81fc4 2026-12-14 Experiment: retain independent Qwen4 Metal prompt histories with opt-in banks
+9231530 2026-12-14 docs: add M3 Max Mix-31G control recipe and retrieval measurements
+0bffc04 2026-12-14 test(metal): stress partial Q8 HC_UP_MIX tiles at the Qwen4 width
+```
+
+#### fix/m3-qwen4-prefill (tip eb80993, 1 unmerged)
+
+```
+eb80993 2026-12-14 fix(metal): fence HC_UP_MIX scratch reuse across SIMD groups
+```
+
+#### pr/serve-queue-sjf (tip 8776b4d, 1 unmerged)
+
+```
+8776b4d 2026-12-15 feat(serve): LUNATIC_QUEUE=sjf runs the queued request with the least uncached prefill first
+```
+
+#### pr/qwen4-banks-grow (tip 20a6a39, 1 unmerged)
+
+```
+20a6a39 2026-12-14 perf(metal,qwen4): compact history banks and anchor retention for 8 busy agents
+```
+
+#### pr/serve-request-logs (tip aaacd5a, 1 unmerged)
+
+```
+aaacd5a 2026-12-15 feat(serve): per-request log lines and a start time in /health
+```
+
+#### feat/qwen4-metal-branch-ckpts (tip c064cf9, 4 unmerged)
+
+```
+c064cf9 2026-12-14 perf(metal): size Qwen4 history banks to the history they hold
+74d976d 2026-12-14 perf(metal): Qwen4 prefill uses 32-token MoE tiles above 768 tokens
+db7be79 2026-12-14 fix(metal): keep branch checkpoints only where prefill already pauses
+ce00eae 2026-12-14 feat(metal): resume Qwen4 branches, retries and shared system prompts from message-boundary checkpoints
+```
+
+#### feat/qwen4-metal-0.4.8-bank-anchors (tip 17bb169, 22 unmerged)
+
+```
+17bb169 2026-12-15 serve: a cut-off shows in the log: done line ends gone=1 when nobody was reading any more (the run stopped at its next chunk or token), and a queued request whose client left logs 'dropped' when skipped
+458c4f0 2026-12-15 serve, qwen4: GET /v1/internal/openings: token ids of the 4 most recent companions' fixed openings (system, tools, a seat's preamble; never his words), so the restart script can warm them before he arrives
+218e9e7 2026-12-15 serve: /health carries started_ms, so a router sees every restart (and warms its companions' openings) even one it never saw fail
+5f4275c 2026-12-15 serve, qwen4: his chat never waits behind a side call: interactive requests go first in the queue, a running batch prefill yields to a waiting interactive one (LUNATIC_PREEMPT=batch), and side calls anchor at message starts too (only LUNATIC_PLAIN_AGENTS keep plain chunking)
+9330dc1 2026-12-15 serve, qwen4: one 'done' line per request (agent, prompt, cached, first-token ms, generated, total ms; no text) and a line per bank growth with its time
+4d75083 2026-12-15 qwen4, serve: message-start anchors outlast plain chunk anchors in thinning; a new interactive prompt also anchors where it parts from the closest cached conversation (and the line end before)
+bba7c53 2026-12-15 qwen4, serve: interactive prompts end a prefill chunk and save an anchor at message starts (first two, last three)
+1ac94c3 2026-12-15 serve: a batch-agent pattern may put its one * anywhere (companion-*-check), so side calls are named batch by purpose
+109825f 2026-12-15 qwen4: protect only the most recent interactive banks (LUNATIC_PROTECTED_BANKS, default half), so batch callers are never starved
+1a75607 2026-12-15 serve, qwen4: batch callers (LUNATIC_BATCH_AGENTS) never evict an interactive conversation's history bank or anchors
+04f8cd8 2026-12-15 serve: one access line per POST (unix ms, path, caller's x-gw-agent or user-agent), so trials can tell when the server was last used by anyone else
+43468d4 2026-12-15 serve: log each prefill yield (position, prompt length)
+1dd6148 2026-12-15 feat(qwen4,serve): prefill yields behind LUNATIC_PREEMPT=prefill (off by default)
+0cc3aaa 2026-12-15 test(qwen4): M-row pass cost probe (M=1 vs step_verify_slice M=2/4/8 at a long context), for the batched-decode design
+f36e9d0 2026-12-15 feat(serve): LUNATIC_QUEUE=sjf runs the queued request with the least uncached prefill first (Metal Qwen4 serves one request at a time; ordering only, tokens unchanged)
+95fda2e 2026-12-15 test(qwen4): fresh-turn cost probe, prefill with and without the MTP head and short turns per route (copy-only)
+7b2cdf4 2026-12-14 test(qwen4): real-weights exact check across spec bursts (widths to 8), corrupted predictions and short warm suffixes (copy-only probe)
+9349677 2026-12-14 test(qwen4): guard each exact-verify switch on the Q8 HC fixture; key Metal pipelines on math mode
+5ae294e 2026-12-14 fix(qwen4): speculative turns commit only what plain decoding steps
+fac1d01 2026-12-14 wip(metal,qwen4): exact MTP verify switches and M=1 vs M=2 probes (verify exact; serving routes not yet)
+968bae0 2026-12-14 perf(metal,qwen4): compact history banks and anchor retention for 8 busy agents
+3fd62b6 2026-12-14 perf(metal): Qwen4 prefill uses 32-token MoE tiles above 768 tokens
+```
+
+#### feat/serve-lane-interactivity (tip 2c534cc, 4 unmerged)
+
+```
+2c534cc 2026-12-18 fix(serve): Qwen4 vision renders ids first, so the image pad is in the token stream
+eb2b775 2026-12-18 fix(serve): the response usage reports the prompt the model saw, not the text estimate
+df6b2a7 2026-12-18 perf(serve): an interactive request goes before a batch one in the queue
+8a22d00 2026-12-18 fix(metal): clamp tanh in gelu_tanh, which is NaN past |x|~15 under fast math
+```
+
+#### feat/vision-chat-metal (tip 8123841, 32 unmerged)
+
+```
+8123841 2026-12-17 experiment(model): LUNATIC_QWEN4_TOP_K, gated and off by default - measured dead (4 of 8 experts already produces nonsense, with no speed gain)
+cac3527 2026-12-17 test(vk): measure what bandwidth this box reaches - 246 GB/s copy, 199 GB/s scattered, which puts decode at 98% of the wall
+718a93b 2026-12-17 fix(cuda): the unlimited draft sentinel must not be arithmetic - (n_draft + 1) wraps to 0 in release and leaves MTP loaded but never drafting
+fabbb30 2026-12-16 serve: the response usage reports the prompt the model saw (617 on an image, not the 42 text-only estimate)
+f0cae85 2026-12-16 fix(vision): ViT GELU goes NaN above |x|~10 - Metal fast-math tanh, not the GEMM
+ed20194 2026-12-16 test(model): a duplicate toy_branch_engine stopped the q4km target compiling
+3137a37 2026-12-16 vision: stage readback and a Metal probe, off by default; the first dispatch returns all-NaN while the same GEMM is exact in isolation (16 Dec)
+15d2b33 2026-12-16 serve: Qwen4 image requests render ids-first, expand to their 576 tokens and close their own served line; the Metal ViT still returns NaN (16 Dec)
+e40f7fa 2026-12-16 serve: a refused request closes its own line, so one terminal line per request holds on every route (16 Dec)
+9b03c04 2026-12-16 serve: one terminal line per request, so a non-generating POST is never mistaken for one in flight (Manager, 16 Dec)
+0a2103d 2026-12-16 serve: refuse a request that asks for constrained decoding instead of ignoring it (Manager, 16 Dec)
+87eb6f1 2026-12-16 sample: greedy plus presence_penalty is accepted, not refused (Manager, 16 Dec; vLLM allows it). SampleCfg::is_greedy() (temperature 0 and no penalty) decides the GPU argmax fast path everywhere it was temp <= 0, so a penalised greedy request reaches the sampler's penalised argmax; serve's 400 is gone
+d139b80 2026-12-16 sample: presence_penalty (Qwen's recommended sampling; Manager's go, 16 Dec). Subtracted once from the logit of every token this reply has emitted, as in OpenAI and vLLM, in sample, sample_f16 and both speculative accept paths; Rng now carries the emitted set and the sampler records each token it returns. serve reads presence_penalty (clamped -2..2) and refuses it with temperature 0 (400), since the greedy path never reaches the sampler. The CUDA sampler doesn't carry it yet
+8860a51 2026-12-15 serve: a request without x-gw-agent is batch whenever LUNATIC_BATCH_AGENTS is set; its user-agent no longer earns interactive priority. 15 Dec: an unnamed pi client's 10k-token test prompts ran level with the router's companion turns
+3ae9f4c 2026-12-15 serve: keep-warm: while idle, a 16 MiB GPU copy every LUNATIC_KEEP_WARM_MS (off by default; POST /v1/internal/keep_warm switches it at runtime). On an M3 Max an idle GPU drops to a deep power state within ~2 s and a short turn's first token then takes ~1.6 s vs ~0.25 s warm
+be8106f 2026-12-15 serve: the done line carries decode_ms (first to last generated token), so the work after the last token shows as total_ms - first_ms - decode_ms
+f96433d 2026-12-15 serve: the warm-up opening is role-aware: it ends where the first user message starts (system messages only), and when two conversations differ inside the system part it falls back to the system messages they share
+27ad42f 2026-12-15 serve: a cut-off shows in the log: done line ends gone=1 when nobody was reading any more (the run stopped at its next chunk or token), and a queued request whose client left logs 'dropped' when skipped
+e1e35ec 2026-12-15 serve, qwen4: GET /v1/internal/openings: token ids of the 4 most recent companions' fixed openings (system, tools, a seat's preamble; never his words), so the restart script can warm them before he arrives
+42dc9f7 2026-12-15 serve: /health carries started_ms, so a router sees every restart (and warms its companions' openings) even one it never saw fail
+cea4f99 2026-12-15 serve, qwen4: his chat never waits behind a side call: interactive requests go first in the queue, a running batch prefill yields to a waiting interactive one (LUNATIC_PREEMPT=batch), and side calls anchor at message starts too (only LUNATIC_PLAIN_AGENTS keep plain chunking)
+b575267 2026-12-15 serve, qwen4: one 'done' line per request (agent, prompt, cached, first-token ms, generated, total ms; no text) and a line per bank growth with its time
+3050f78 2026-12-15 qwen4, serve: message-start anchors outlast plain chunk anchors in thinning; a new interactive prompt also anchors where it parts from the closest cached conversation (and the line end before)
+b1d9cbf 2026-12-15 qwen4, serve: interactive prompts end a prefill chunk and save an anchor at message starts (first two, last three)
+8cb5e05 2026-12-15 serve: a batch-agent pattern may put its one * anywhere (companion-*-check), so side calls are named batch by purpose
+fa1e23e 2026-12-15 qwen4: protect only the most recent interactive banks (LUNATIC_PROTECTED_BANKS, default half), so batch callers are never starved
+22a5aa9 2026-12-15 serve, qwen4: batch callers (LUNATIC_BATCH_AGENTS) never evict an interactive conversation's history bank or anchors
+2a4eb25 2026-12-15 serve: one access line per POST (unix ms, path, caller's x-gw-agent or user-agent), so trials can tell when the server was last used by anyone else
+05e6f5f 2026-12-15 serve: log each prefill yield (position, prompt length)
+907c8c5 2026-12-15 feat(qwen4,serve): prefill yields behind LUNATIC_PREEMPT=prefill (off by default)
+27ef561 2026-12-15 feat(serve): LUNATIC_QUEUE=sjf runs the queued request with the least uncached prefill first (Metal Qwen4 serves one request at a time; ordering only, tokens unchanged)
+102a942 2026-12-14 perf(metal,qwen4): compact history banks and anchor retention for 8 busy agents
+```
+
+### 1.4 The dirty tree, before parking
+
+Three things in the main worktree, none on a branch, none pushed:
+
+| path | size | what it is |
+|---|---|---|
+| `crates/model/src/qwen4_prefill.rs` | 1 line changed | `Item::Dispatch3(... bar || std::env::var_os("LUNATIC_PF_ALL_BARRIERS").is_some())` - forces every prefill dispatch to fence when the env var is set. A diagnostic hammer, not a fix. |
+| `crates/model/tests/qwen4_q4km.rs` | +329 / -0 | extends the Q4_K_M parity test to a 3-shard all-quants case (IQ1_S..BF16): M=1 decode vs batched prefill vs M=2 MTP, cosine > 0.995 and argmax agreement. Real coverage. |
+| `crates/kernels/tests/qwen4_mm_tiles.rs` | new, 171 lines | parity of the Qwen4 prefill GEMM across N-tile boundaries (N > BN = 64), synthetic tensors per canonical quant, so no weights needed. Real coverage. |
+
+### 1.5 Fix to commit, the short list
+
+Only the substantive ones; the full per-branch list is in 1.3.
+
+| fix | commit | branch | upstream? |
+|---|---|---|---|
+| Qwen4 prefill: fence HC_UP_MIX scratch reuse across SIMD groups | eb80993 | fix/m3-qwen4-prefill | no |
+| gelu_tanh NaN past \|x\|~15 under Metal fast-math (prefill/serve path) | 8a22d00 | feat/serve-lane-interactivity | no |
+| ViT GELU NaN past \|x\|~10 (vision path) | f0cae85 | feat/vision-chat-metal | no |
+| Qwen4 speculative turns commit only what plain decoding steps | 5ae294e | feat/qwen4-metal-0.4.8-bank-anchors | no |
+| CUDA unlimited-draft sentinel must not be arithmetic | 718a93b | feat/vision-chat-metal | no |
+| compact history banks + anchor retention for 8 busy agents | 968bae0 / 102a942 / 20a6a39 | bank-anchors, vision-chat-metal, banks-grow | no |
+| 32-token MoE prefill tiles above 768 tokens | 3fd62b6 / 74d976d | bank-anchors, branch-ckpts | no |
+| branch checkpoints only where prefill already pauses | db7be79 | feat/qwen4-metal-branch-ckpts | no |
+| resume Qwen4 branches, retries, shared system prompts | ce00eae | feat/qwen4-metal-branch-ckpts | no |
+| SJF queue for queued requests (least uncached prefill first) | f36e9d0 / 27ef561 / 8776b4d | bank-anchors, vision-chat-metal, serve-queue-sjf | no |
+| prefill yields + LUNATIC_PREEMPT=prefill (off by default) | 1dd6148 / 907c8c5 | bank-anchors, vision-chat-metal | no |
+| interactive never waits behind batch; batch never evicts interactive banks | 5f4275c / 1a75607 / 109825f | bank-anchors (+ dupes) | no |
+| one terminal line per request; access line per POST; done line with cached/first-token/decode_ms/gone | 9330dc1, 04f8cd8, b575267, be8106f, 27ad42f, 17bb169 | several | no |
+| /health carries started_ms | 218e9e7 / 42dc9f7 | bank-anchors, vision-chat-metal | no |
+| GET /v1/internal/openings (recent token ids) | 458c4f0 / e1e35ec | bank-anchors, vision-chat-metal | no |
+| keep-warm copy while idle (LUNATIC_KEEP_WARM_MS) | 3ae9f4c | vision-chat-metal | no |
+| usage reports the prompt the model saw, not the text estimate | eb2b775 / fabbb30 | serve-lane-interactivity, vision-chat-metal | no |
+| Qwen4 vision: render ids first, image pad in the token stream, 576 tokens | 2c534cc / 15d2b33 | serve-lane-interactivity, vision-chat-metal | no |
+| presence_penalty accepted with greedy | d139b80 / 87eb6f1 | vision-chat-metal | no |
+| refuse a request that asks for constrained decoding instead of ignoring it | 0a2103d | vision-chat-metal | no |
+| LUNATIC_QWEN4_TOP_K (measured dead, off by default) | 8123841 | feat/vision-chat-metal | no |
+| bandwidth probe of this box (246 GB/s copy, 199 GB/s read) | cac3527 | feat/vision-chat-metal | no |
+
+
+## 2. The one line the manager asked for
+
+**v0.5.10 contains the correctness commits we depend on and none of the serve layer we depend on:** the HC_UP_MIX
+threadgroup fence and `safe_tanh` are in it (upstream landed both independently), while the classed queue, prefill
+preemption, bank protection, keep-warm and the openings export are not - so the port carries those, as named commits,
+not as a squashed pile.
+
+Evidence, per commit:
+
+| we depend on | commit | in v0.5.10? | how we know |
+|---|---|---|---|
+| HC_UP_MIX fence across SIMD groups | eb80993 | yes | the `threadgroup_barrier` after the staging loop is in `qwen4_mm.metal` and the file is unchanged by our merge |
+| ViT GELU NaN past \|x\|~10 | f0cae85 / 8a22d00 | yes | `safe_tanh` in `vit_ops.metal` with the same saturation argument |
+| unlimited-draft sentinel is not arithmetic | 718a93b | **no** | upstream still computes `n_draft.saturating_add(1).min(4)`; carried in the merge |
+| classed queue (interactive before batch) | cea4f99, 8860a51 | **no** | carried: 085bcbb |
+| prefill yields / `LUNATIC_PREEMPT=batch` | 5f4275c, 907c8c5 | **no** | model side present (set_yield_probe, release_park, Yielded); serve wiring not carried |
+| bank protection for interactive anchors | fa1e23e, 22a5aa9 | **no** | `anchor_protected` carried into `qwen4_gpu.rs` by the merge; the class that reaches it is carried by 085bcbb |
+| keep-warm | 3ae9f4c | **no** | carried: a296ac9 |
+| /v1/internal/openings | e1e35ec | **no** | carried: a296ac9 |
+| usage = the prompt the model saw | fabbb30 | partly | upstream reports `first_cached`/`prompt` from the engine; not yet proven equal on an image request |
+| vision ids-first | 15d2b33 | partly | upstream renders vision with IMAGE_SENTINEL; the ids-first ordering fix is not in it |
+| presence_penalty accepted | d139b80, 87eb6f1 | **no** | field and sampler carried in the merge; the route does not accept it yet |
+| SJF queue | 27ef561 | yes | upstream's own `LUNATIC_QUEUE=sjf` with a `max_wait` starvation bound ours lacked |
+| per-request logs, started_ms, gone/dropped | several | yes | upstream's `access_line` (parameterised by `LUNATIC_AGENT_HEADER`, control characters sanitised, name capped) is better than ours |
+
+## 3. The port
+
+Branches: `main` (and `port/v0.5.10`, the same tip) in `.worktrees/up510`.
+
+- `fae1869` merge our work onto v0.5.10. Upstream wholesale for `serve/src/http.rs` and `lib.rs`; upstream's
+  `grow_bank`/`best_prefix` in `qwen4_gpu.rs` with our `split_chunk`/`opening_end`/`anchor_protected` kept; our CUDA
+  sentinel fix; upstream's `qwen4_q4km.rs` tests.
+- `d10c74a` merge origin/main (three more commits past the tag, CUDA and Glimmer; no conflicts).
+- `a296ac9` keep-warm and /v1/internal/openings.
+- `085bcbb` the classed queue.
+
+Dropped on purpose, with the reason in each case: 102a942 (compact banks - upstream's `preserve_rows` supersedes it),
+the `t_unused` variants of our own serve logs (upstream's are better), 8123841 (`LUNATIC_QWEN4_TOP_K`, measured dead),
+3137a37 (vision stage probe, off by default), cac3527 (bandwidth probe test).
+
+## 4. Suite
+
+`cargo test --workspace --locked --features metal`, this tip: 96 suites pass, one suite fails, and that failure is
+upstream's, not the port's:
+
+1. `qwen4_multislot_branching_periodic_anchors_exact_retry_and_mtp_parity` fails every run: *Agent 0 Turn 3 MTP diverged
+   from cold oracle*, one token early. **Reproduced on a pristine v0.5.10 checkout, 3 of 3 runs**, same assertion. The
+   turn-anchor logic that commit 5ae294e fixed on our branch (`keep_d0`) is already in upstream, so this is a second
+   defect in the same path, not the one we fixed.
+2. Also flapping, and also on pristine v0.5.10: `flint_eval_logits_batch_swa_wrap_order_and_chat_interleave` - the
+   batch and reversed-order answers agree exactly (order diff 0.0) while the sequential reference is off by up to
+   2.7e-2 against a 1e-4 bound; 1 pass in 4 runs on pristine, 2 in 6 here.
+
+Neither was loosened, skipped or re-toleranced. Both are reported, not patched, because a fix would be a change to
+upstream's kernels and belongs on its own branch with the measurement that proves it.
+
+## 5. Cutover, and why production still runs the old binary
+
+The live process was started with:
+
+```
+LUNATIC_BATCH_AGENTS  LUNATIC_PLAIN_AGENTS  LUNATIC_PREEMPT  LUNATIC_KEEP_WARM_MS  LUNATIC_QUEUE=sjf
+QWEN4_EXACT_VERIFY=1  LUNATIC_MTL_MATH=safe
+```
+
+(read from the process, names only). `LUNATIC_PREEMPT=batch` is real production behaviour: a running batch prefill
+yields at a chunk end when his chat is waiting. This build does not implement that yet (085bcbb carries the queue
+class only). Cutting 8099 over to it today would put his chat behind a full Paia prefill again, so the binary was
+proven on a spare port and **not** switched, and no worktree was pruned: `.worktrees/upstream/target/export8` is still
+the binary that is serving.
+
+Proven on the spare port (8098, 4B model, this build): a real chat completion returns exactly *staged runtime is alive*;
+GET/POST /v1/internal/keep_warm read and set the interval and refuse 50 ms with a 400; /v1/internal/openings answers
+(empty for a model without slots); /v1/messages answers.
+
+To finish the cutover, in this order:
+1. serve-side preemption: set the yield probe from the queue, park at the chunk end, and re-queue the parked request
+   (`AfterRun::Requeue`), with a two-client test where a 10k-token batch prefill yields to a 200-token interactive turn.
+2. `LUNATIC_PLAIN_AGENTS` message-start anchors, if a harness's numerics still need the plain chunking.
+3. build from `main`, prove on 8098 with the 35B model, switch 8099, prove the tunnel from dbmlinux, then prune.
+
+
+## 6. Worktree ledger
+
+Every worktree, what it was carrying, and where that work lives now. Nothing below was pruned: the binary that serves
+8099 still runs out of `.worktrees/upstream`, so the prune waits on the cutover. Everything unpushed was pushed to the
+fork today except the scratch branches, which held nothing unique and were deleted.
+
+| worktree | branch / commit | what it carried | where it lives now |
+|---|---|---|---|
+| (primary) | `main` | the port: upstream v0.5.10 + origin/main, our merge, keep-warm/openings, classed queue | fork `main` |
+| `.worktrees/up510` | `port/v0.5.10` | the port and its build/test tree | same tip as `main`; prune after cutover (it holds `target/` and the release build) |
+| `.worktrees/pristine0510` | detached `v0.5.10` | clean baseline used to prove the two suite failures are upstream's | disposable; delete when the note is trusted |
+| `.worktrees/upstream` | `feat/vision-chat-metal` 8123841 | **the deployed source**; `target/export8/release/lunatic-local` is PID 35730 on 8099 | fork `feat/vision-chat-metal`; keep until the cutover |
+| `.worktrees/upbundle` | `feat/serve-lane-interactivity` 2c534cc | 18 Dec lane work: vision ids-first, usage as the prompt the model saw, SJF, gelu_tanh clamp | fork; the ids-first and usage fixes are still to carry |
+| `.worktrees/metal` | `fix/m3-qwen4-prefill` eb80993 | the HC_UP_MIX threadgroup fence and its partial-tile test | fork; the fence is upstream, the test is not |
+| `.worktrees/u48tiles` | `feat/qwen4-metal-0.4.8-bank-anchors` 17bb169 | 15 Dec bank/anchor stack, protected banks, message-start anchors, one line per request | fork; the run-time protections are what the cutover still needs |
+| `.worktrees/main` | `perf/qwen4-metal-interleave` 8a81fc4 | retained prompt histories (--slots) + M3 Max recipes | fork; upstream PR #28 carried the feature |
+| `.worktrees/slots` | `feat/qwen4-metal-branch-ckpts` c064cf9 | branch checkpoints only where prefill pauses, resume retries, 32-token MoE tiles | fork |
+| `.worktrees/pr` | `pr/serve-queue-sjf` 8776b4d | SJF queue proposal | fork (was already pushed) |
+| `.worktrees/pr-a` | `pr/qwen4-banks-grow` 20a6a39 | banks grow proposal | fork (was already pushed) |
+| `.worktrees/pr-b` | `pr/serve-request-logs` aaacd5a | per-request log proposal | fork (was already pushed) |
+| `.worktrees/v051` | detached 7b0c56c | `target/export10` and `export11` binaries, referenced by `runs/lunatic/serve_default.sh` lanes ex10/ex11 | keep: the lane script names those paths |
+| `.worktrees/up739` | detached 9ce565e | 0.4.8 bank-anchor experiment build | fork via `feat/qwen4-metal-0.4.8-bank-anchors` |
+| `.worktrees/red` | detached ba8d1d9 | v0.4.3 baseline checkout | tag v0.4.3 |
+| `.worktrees/bis-13d711f`, `.worktrees/bis-88c2e6e` | detached | bisect checkouts from an earlier session | nothing unique |
+
+Deleted as scratch (no commits of their own): `lane/v0.5.10`, `port2/v0.5.10`, `port/vision-chat-metal`,
+`port/serve-lane`, `upgrade/v0.5.10`.
+
+## 7. Survey: what v0.5.10 can do that our deployment does not use
+
+Sized for the two consumers: the Paia worker on dbmlinux through the 18099 tunnel to 8099, and consolidate/classify
+through the gateway at 8792. Read from the crate surfaces and the upstream commit subjects, not benchmarked here.
+
+**Worth taking, in this order.**
+
+1. **Batched decisions (`/v1/decisions`, `/v1/systemone`).** v0.5.10 added `eval_logits_batch` across engines
+   (qwen35 dense and MoE, Flint, Inkling) with sub-batch chunking and slot reassembly, plus Nemotron decision batching.
+   Classify and consolidate are decision-shaped: N questions over one state, answered in one batched pass instead of N
+   prefills. This is the largest win available to Paia and it is already in the binary we built - it needs a caller, not
+   code. Where it lands: `crates/serve/src/decisions.rs`, reached through the tunnel.
+2. **The queue starvation bound.** `LUNATIC_QUEUE_MAX_WAIT_SECS` promotes the earliest overdue request, so a flood of
+   Paia batch calls cannot starve a long cold prompt. We get it free; it also softens the risk of the classed queue
+   starving batch work, which ours had no bound for.
+3. **Bank growth with `preserve_rows`.** Upstream grows a slot's bank by copying only the live prefix. At `--slots 8`
+   with 20k-token companions that is less GPU copy per growth and less memory held; it also removed our need for the
+   compact-banks commit (102a942).
+4. **`presence_penalty` is not upstream.** If a caller wants Qwen's recommended sampling, that stays ours to finish
+   (field and sampler are in, the route is not).
+
+**Not worth taking now.** Native CUDA engines (Nemotron 3/3.5, NemoChonk, Mistral 5, DFlash-2) need NVIDIA silicon
+dbmlinux does not have; Intel XMX/Whisper ASR duplicates what msgvault does elsewhere; the Mistral, Hunyuan, Glimmer and
+NemotronDecision dialects only matter if the model changes; the RDNA/Glimmer perf work is AMD. `LUNATIC_QWEN4_TOP_K`
+was measured dead upstream-side by us (4 of 8 experts already nonsense) and stays off.
+
