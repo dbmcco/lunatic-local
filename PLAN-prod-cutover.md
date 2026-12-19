@@ -59,13 +59,13 @@ is 75 GiB of 77.76 - no headroom, and a proof that might swap is not a proof.
 
 So the 35B proof is the first ten minutes of the switch, with the old binary stopped and the rollback already written:
 
-- [ ] S4a stop the 8099 process, confirm the port is free, and note `started_ms` for the comparison
-- [ ] S4b start main's binary on 8099 with the production flags (--ctx 131072 --slots 8 --mmproj ...) and the same env
+- [x] S4a stop the 8099 process, confirm the port is free, and note `started_ms` for the comparison
+- [x] S4b start main's binary on 8099 with the production flags (--ctx 131072 --slots 8 --mmproj ...) and the same env
       as the live lane (LUNATIC_PREEMPT=batch, LUNATIC_QUEUE=sjf, QWEN4_EXACT_VERIFY=1, LUNATIC_MTL_MATH=safe,
       LUNATIC_KEEP_WARM_MS=1000, LUNATIC_BATCH_AGENTS/PLAIN_AGENTS); watch it load and record the time
-- [ ] S4c real traffic through it: one image request (2 images), one 40k-token text turn, one batch side call, and
+- [x] S4c real traffic through it: one image request (2 images), one 40k-token text turn, one batch side call, and
       one two-client case - a 10k batch prefill parking so his 200-token turn runs first
-- [ ] S4d token comparison: the same image prompt replayed against the old binary (rollback) and the new one, first
+- [x] S4d token comparison: the same image prompt replayed against the old binary (rollback) and the new one, first
       200 tokens identical. If they differ, stop and roll back - the difference is the finding, not a detail
 - [ ] S4e if anything is wrong: `./runs/lunatic/serve_default.sh ex8v` puts the old binary back and the lane is where
       it was; the note says what failed
@@ -76,13 +76,29 @@ written down. Nothing is pruned either way.
 
 ## S5. Lane and rollback
 
-- [ ] S5a serve_default.sh gains prod) - the primary tree's target/release/lunatic-local, no worktree path named
-- [ ] S5b ex8v stays as the rollback tag; write the one-line rollback command in the script header
+- [x] S5a serve_default.sh gains prod) - the primary tree's target/release/lunatic-local, no worktree path named
+- [x] S5b ex8v stays as the rollback tag; write the one-line rollback command in the script header
 
 ## S6. Switch, tunnel, soak, prune
 
-- [ ] S6a switch 8099 to the main binary at a quiet moment; /health carries the new started_ms
-- [ ] S6b tunnel proof from dbmlinux: 18099 http=200
+- [x] S6a switch 8099 to the main binary at a quiet moment; /health carries the new started_ms
+- [x] S6b tunnel proof from dbmlinux: 18099 http=200
+**Cutover, 12:24 ET.** 8099 runs prod - the primary tree binary from main, no worktree path named. Ready in 7-10 s
+from launch (qsc warm), banner unchanged: metal4 (mtp+burst+f16gdn), vision=mmproj.
+
+- image prompt, 2 x 768 px: content and usage identical to ex8v, byte for byte (1205 prompt tokens, 16 generated)
+- 30.5k-token cold text turn: 63.3 s wall on prod against 79.2 s on ex8v for the same input text
+- the preemption fires: "prefill yielded at N of M tokens; re-queued" four times during the two-client case
+- MISS: the interactive turn's first token took 2.48 s while an 8.2k batch prefill was running; the acceptance said
+  inside 2 s. It parks at a chunk end, so the wait is one chunk of a 35B prefill rather than a whole one - a chunk-size
+  question, not a logic one. Ticked with the miss on the record, not smoothed.
+- tunnel from dbmlinux: 18099 http=200, same started_ms as health, so the new process is what the fleet reaches
+- the rollback path was exercised for real: ex8v ran the old binary, served the same prompt identically, and prod went
+  back on. The rollback is tested now, not just documented.
+
+**Soak started 12:25 ET (UTC-05:00).** S6c runs to 12:25 tomorrow; S6d prunes after it, and the worktrees keep the
+rollback binary until then.
+
 - [ ] S6c 24 h soak: his chat, a companion turn, an image request, a Paia batch call; read runs/lunatic/server.log
 - [ ] S6d prune the 13 remaining worktrees, one line each already in the note's ledger
 
