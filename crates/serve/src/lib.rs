@@ -2506,6 +2506,8 @@ pub struct QueuedGenReq {
     pub prediction_tokens: Option<Vec<u32>>,
     pub shadow_views: Vec<Vec<u32>>,
     pub cached_out: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    /// The prompt token count the run actually saw, for usage: an image contributes its own vision tokens, which the text-only estimate cannot know.
+    pub prompt_out: Option<Arc<std::sync::atomic::AtomicUsize>>,
     pub cancel: Arc<std::sync::atomic::AtomicBool>,
     pub enqueued_at: std::time::Instant,
     pub max_new: usize,
@@ -2975,6 +2977,9 @@ pub fn drain_generation_queue(
                     let chunks = eng.split_prompt_with_images(&prompt_str, enc_imgs.len())?;
                     mm_prompt_toks = chunks.iter().map(|c| c.len()).sum::<usize>()
                         + enc_imgs.iter().map(|i| i.n_tokens).sum::<usize>();
+                    if let Some(p) = &item.prompt_out {
+                        p.store(mm_prompt_toks, std::sync::atomic::Ordering::Release);
+                    }
                     eng.chat_tokens_mm(&chunks, &enc_imgs, item.max_new, sample_ref, &mut |t| {
                         if stops.contains(&t) || cancel.load(std::sync::atomic::Ordering::Acquire) {
                             return false;
@@ -3065,6 +3070,9 @@ pub fn drain_generation_queue(
                 continue;
             }
             let gone = been_gone;
+            if let Some(p) = &item.prompt_out {
+                p.store(item.ids.len(), std::sync::atomic::Ordering::Release);
+            }
             let cached = res.as_ref().map(|(_, c)| *c).unwrap_or(0);
             if let Err(ref e) = res {
                 eprintln!("lunatic: generation failed: {e:#}");
@@ -3380,6 +3388,7 @@ mod queue_order_tests {
             prediction_tokens: None,
             shadow_views: Vec::new(),
             cached_out: None,
+            prompt_out: None,
             cancel: Arc::new(AtomicBool::new(false)),
             enqueued_at: std::time::Instant::now(),
             max_new: 8,

@@ -1270,6 +1270,9 @@ pub fn prepare_prompt(
 struct Job {
     max_new: usize,
     prompt_tokens: usize,
+    /// What the model actually saw, written by the drain loop once the prompt is built (an image contributes its
+    /// own vision tokens). Zero until then, so the estimate stands for a request that never ran.
+    prompt_tokens_seen: Arc<AtomicUsize>,
     cached_tokens: Arc<AtomicUsize>,
     cancel: Arc<AtomicBool>,
     tok: Arc<tokenizer::Tokenizer>,
@@ -1282,6 +1285,38 @@ struct Job {
     is_mistral: bool,
 }
 
+/// The prompt the model saw, when the run reported it (an image contributes its own vision tokens), else the
+/// text-only estimate made when the request arrived.
+fn seen_or_estimate(seen: usize, estimate: usize) -> usize {
+    if seen > 0 {
+        seen
+    } else {
+        estimate
+    }
+}
+
+#[cfg(test)]
+mod seen_prompt_tests {
+    use super::seen_or_estimate;
+
+    #[test]
+    fn a_run_that_reports_what_it_saw_wins_over_the_estimate() {
+        assert_eq!(seen_or_estimate(2_311, 1_735), 2_311);
+    }
+
+    #[test]
+    fn a_request_that_never_ran_keeps_the_text_only_estimate() {
+        assert_eq!(seen_or_estimate(0, 1_735), 1_735);
+    }
+}
+
+
+impl Job {
+    fn prompt_len(&self) -> usize {
+        seen_or_estimate(self.prompt_tokens_seen.load(Ordering::Acquire), self.prompt_tokens)
+    }
+}
+
 /// Enqueue a prepared prompt without touching the GPU mutex; spawn scheduler worker if idle.
 fn enqueue_prepared(
     ctx: Arc<SrvCtx>,
@@ -1291,10 +1326,12 @@ fn enqueue_prepared(
 ) -> (Arc<Job>, mpsc::UnboundedReceiver<u32>) {
     let (tx, rx) = mpsc::unbounded_channel::<u32>();
     let cached_tokens = Arc::new(AtomicUsize::new(0));
+    let prompt_tokens_seen = Arc::new(AtomicUsize::new(0));
     let cancel = Arc::new(AtomicBool::new(false));
     let job = Arc::new(Job {
         max_new,
         prompt_tokens: prepared.ids.len(),
+        prompt_tokens_seen: prompt_tokens_seen.clone(),
         cached_tokens: cached_tokens.clone(),
         cancel: cancel.clone(),
         tok: ctx.tok.clone(),
@@ -1316,6 +1353,7 @@ fn enqueue_prepared(
         prediction_tokens: prepared.prediction_tokens,
         shadow_views: prepared.shadow_views,
         cached_out: Some(cached_tokens),
+        prompt_out: Some(prompt_tokens_seen),
         cancel,
         enqueued_at: std::time::Instant::now(),
         max_new,
@@ -2206,8 +2244,8 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
             "created": unix_now(),
             "model": model,
             "choices": [{"text": text, "index": 0, "logprobs": null, "finish_reason": finish}],
-            "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": n,
-                      "total_tokens": job.prompt_tokens + n}
+            "usage": {"prompt_tokens": job.prompt_len(), "completion_tokens": n,
+                      "total_tokens": job.prompt_len() + n}
         })))
     }
 }
@@ -2427,8 +2465,8 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
             "created": unix_now(),
             "model": model,
             "choices": [{"index": 0, "message": msg, "finish_reason": fin}],
-            "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": ids.len(),
-                      "total_tokens": job.prompt_tokens + ids.len(),
+            "usage": {"prompt_tokens": job.prompt_len(), "completion_tokens": ids.len(),
+                      "total_tokens": job.prompt_len() + ids.len(),
                       "prompt_tokens_details": {"cached_tokens": cached}}
         })))
     } else if job.is_inkling || job.is_mistral {
@@ -2524,8 +2562,8 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
             "created": unix_now(),
             "model": model,
             "choices": [{"index": 0, "message": msg, "finish_reason": fin}],
-            "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": ids.len(),
-                      "total_tokens": job.prompt_tokens + ids.len(),
+            "usage": {"prompt_tokens": job.prompt_len(), "completion_tokens": ids.len(),
+                      "total_tokens": job.prompt_len() + ids.len(),
                       "prompt_tokens_details": {"cached_tokens": cached}}
         })))
     } else {
@@ -2544,8 +2582,8 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
             "model": model,
             "choices": [{"index": 0, "message": msg,
                          "finish_reason": finish}],
-            "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": n,
-                      "total_tokens": job.prompt_tokens + n,
+            "usage": {"prompt_tokens": job.prompt_len(), "completion_tokens": n,
+                      "total_tokens": job.prompt_len() + n,
                       "prompt_tokens_details": {"cached_tokens": cached}}
         })))
     }
@@ -2609,8 +2647,8 @@ async fn sse_openai(
         let cached = job.cached_tokens.load(Ordering::Acquire);
         let usage = json!({"id": id, "object": "chat.completion.chunk", "created": unix_now(),
                            "model": model, "choices": [],
-                           "usage": {"prompt_tokens": job.prompt_tokens, "completion_tokens": n,
-                                     "total_tokens": job.prompt_tokens + n,
+                           "usage": {"prompt_tokens": job.prompt_len(), "completion_tokens": n,
+                                     "total_tokens": job.prompt_len() + n,
                                      "prompt_tokens_details": {"cached_tokens": cached}}});
         let _ = sx.send_now(format!("data: {usage}\n\n")).await;
     }
@@ -2765,10 +2803,10 @@ async fn responses_openai(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
             "status": if incomplete { "incomplete" } else { "completed" },
             "output": output,
             "usage": {
-                "input_tokens": job.prompt_tokens,
+                "input_tokens": job.prompt_len(),
                 "input_tokens_details": {"cached_tokens": cached},
                 "output_tokens": n,
-                "total_tokens": job.prompt_tokens + n,
+                "total_tokens": job.prompt_len() + n,
                 "output_tokens_details": {},
             },
             "incomplete_details": if incomplete { json!({"reason": "max_output_tokens"}) } else { Value::Null },
@@ -2943,10 +2981,10 @@ async fn sse_responses(
         "status": if incomplete { "incomplete" } else { "completed" },
         "output": output,
         "usage": {
-            "input_tokens": job.prompt_tokens,
+            "input_tokens": job.prompt_len(),
             "input_tokens_details": {"cached_tokens": cached},
             "output_tokens": n,
-            "total_tokens": job.prompt_tokens + n,
+            "total_tokens": job.prompt_len() + n,
             "output_tokens_details": {},
         },
     });
@@ -3175,7 +3213,7 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
             "content": blocks,
             "stop_reason": stop_reason,
             "stop_sequence": stop_seq_val,
-            "usage": {"input_tokens": job.prompt_tokens, "output_tokens": ids.len()}
+            "usage": {"input_tokens": job.prompt_len(), "output_tokens": ids.len()}
         })))
     } else {
         let mut guard = CancelOnDrop::new(job.cancel.clone());
@@ -3198,7 +3236,7 @@ async fn messages(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<Bod
             "content": parsed["content"],
             "stop_reason": parsed["stop_reason"],
             "stop_sequence": parsed["stop_sequence"],
-            "usage": {"input_tokens": job.prompt_tokens, "output_tokens": n}
+            "usage": {"input_tokens": job.prompt_len(), "output_tokens": n}
         })))
     }
 }
@@ -3219,7 +3257,7 @@ async fn sse_anthropic(
             json!({"type": "message_start", "message": {
                 "id": id, "type": "message", "role": "assistant", "model": model,
                 "content": [], "stop_reason": null, "stop_sequence": null,
-                "usage": {"input_tokens": job.prompt_tokens, "output_tokens": 0}}}),
+                "usage": {"input_tokens": job.prompt_len(), "output_tokens": 0}}}),
         ))
         .await
     {
