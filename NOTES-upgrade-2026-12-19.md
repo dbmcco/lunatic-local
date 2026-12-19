@@ -251,6 +251,29 @@ upstream's, not the port's:
 Neither was loosened, skipped or re-toleranced. Both are reported, not patched, because a fix would be a change to
 upstream's kernels and belongs on its own branch with the measurement that proves it.
 
+### 4a. Correction, 09:40 ET: the MTP failure is a real cutover blocker
+
+§4 above said both failures are "upstream'''s, not the port'''s". Reproduced on pristine v0.5.10 they are - but that is
+not the test that matters. Run against the **deployed** tree (`feat/vision-chat-metal`, v0.4.8 lineage) with the
+identical test body:
+
+```
+.worktrees/upstream  $ cargo test -p model --features metal --test qwen4_q4km qwen4_multislot
+test qwen4_multislot_branching_periodic_anchors_exact_retry_and_mtp_parity ... ok   (12.30s)
+```
+
+The two test functions are byte-identical (`diff` clean). So v0.5.10 regresses a path the deployed build gets right, and
+that path is live: the server banner is `metal4 (mtp+burst+f16gdn)` with `--slots 8` and message-start anchors on.
+Cutting over as-is would trade a working MTP path for one that diverges at turn 3.
+
+Symbol counts for our anchor logic (`anchor_protected`, `opening_end`, `split_chunk`, `set_anchor_points`,
+`keep_d0`, `thinnest_anchor`) are identical in both trees, so this is not a dropped function - it is a behavioural
+difference between v0.4.8 and v0.5.10 in the same code. The fixture is a 12-second oracle; bisect our patches against
+upstream v0.5.10 to find which one the failing path depends on.
+
+The Flint batch-order failure is unchanged in status: it flaps on pristine too and its two batch paths agree exactly,
+so it is a sequential-reference tolerance issue, not a cutover blocker.
+
 ## 5. Cutover, and why production still runs the old binary
 
 The live process was started with:
