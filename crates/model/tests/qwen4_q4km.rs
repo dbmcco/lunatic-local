@@ -1066,3 +1066,332 @@ fn qwen4_3shard_split_and_exotic_quants_end_to_end_parity() -> Result<()> {
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+/// Batched prefill must match sequential M=1 decode when one prefill chunk holds more than 64
+/// tokens (the matmul N-tile, `BN = 64`). The test above stops at 20 tokens.
+#[test]
+fn qwen4_prefill_matches_m1_past_64_tokens() -> Result<()> {
+    let gpu = match Gpu::new() {
+        Ok(g) => g,
+        Err(_) => return Ok(()),
+    };
+    let tmp = std::env::temp_dir().join(format!("lunatic_qwen4_pf64_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    let gguf_path = build_single_file_qwen4_q4km(&tmp)?;
+    let qsc_path = tmp.join("Qwen4-Toy-Q4_K_M.qsc");
+    let g = Gguf::open(&gguf_path)?;
+    sidecar::build(&g, &qsc_path, 16384)?;
+    let sc = Sidecar::open(&qsc_path)?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut eng = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 256, 1, None, false)?;
+
+    let mut fails = Vec::new();
+    for n in [20usize, 64, 65, 80, 130] {
+        let prompt: Vec<u32> = (0..n).map(|i| ((i * 7 + 3) % 120) as u32).collect();
+        eng.reset_state(&gpu)?;
+        let mut seq_logits = Vec::new();
+        let mut seq_arg = 0u32;
+        for (i, &t) in prompt.iter().enumerate() {
+            let (a, lg, _) = eng.step_logits(&gpu, t, i as u32)?;
+            seq_arg = a;
+            seq_logits = lg;
+        }
+        eng.reset_state(&gpu)?;
+        let (pf_logits, _) = eng.eval_logits(&gpu, &prompt)?;
+        let cos = cosine(&seq_logits, &pf_logits);
+        let pf_arg = pf_logits.iter().enumerate().max_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0 as u32;
+        eprintln!("prefill vs M=1 at n={n:3}: cos={cos:.6} m1_arg={seq_arg} pf_arg={pf_arg}");
+        if !(cos > 0.995 && pf_arg == seq_arg) {
+            fails.push((n, cos, seq_arg, pf_arg));
+        }
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    assert!(fails.is_empty(), "prefill diverges from M=1 (n, cos, m1_arg, pf_arg): {fails:?}");
+    Ok(())
+}
+
+// Same model and checks as the 18-token test above, with an 80-token prompt (> one 64-token N-tile).
+#[test]
+fn qwen4_exotic_quants_prefill_matches_m1_past_64_tokens() -> Result<()> {
+    use quant::Canonical::*;
+    let gpu = match Gpu::new() {
+        Ok(g) => g,
+        Err(_) => return Ok(()),
+    };
+
+    let tmp = std::env::temp_dir().join(format!("lunatic_qwen4_exotic80_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+
+    // Build ggml-org style 3-shard split:
+    // - shard 1 (`-00001-of-00003.gguf`): metadata only (`0` tensors!)
+    // - shard 2 (`-00002-of-00003.gguf`): token_embd + blk.0 + blk.1 + Q4_0 per_layer_token_embd.weight
+    // - shard 3 (`-00003-of-00003.gguf`): blk.2 + blk.3 (MTP) + output head
+    // Exercising IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, Q2_K, Q3_K, Q4_0, Q4_1, Q5_1, IQ4_NL, BF16, F16!
+    let (n_embd, hc, lr, vocab, n_trunk, block_count) = (256usize, 4usize, 256usize, 256usize, 3usize, 4usize);
+    let hc_dim = hc * n_embd;
+    let (nk, nv, ds) = (2usize, 4usize, 128usize);
+    let (val_dim, conv_dim) = (nv * ds, 2 * nk * ds + nv * ds);
+    let qkvz_dim = conv_dim + val_dim;
+    let (nh, nkv, hd, idx_h, idx_hd) = (4usize, 2usize, 256usize, 4usize, 128usize);
+    let (n_exp, top_k, n_ff, n_ff_sh) = (256usize, 8usize, 256usize, 256usize);
+    let (ple_n_heads, ple_hd) = (8usize, 32usize);
+    let ple_emb_dim = ple_n_heads * ple_hd;
+    let ple_head_vocabs = [29u64, 31, 37, 41, 43, 47, 53, 59];
+    let mut ple_head_offs = [0u64; 8];
+    let mut running = 0u64;
+    for i in 0..8 {
+        ple_head_offs[i] = running;
+        running += ple_head_vocabs[i];
+    }
+    let ple_total_rows = running as usize;
+
+    let mut kv = Vec::new();
+    let mut n_kv = 0u64;
+    macro_rules! kv { ($e:expr) => {{ $e; n_kv += 1; }}; }
+    kv!(put_kv_str(&mut kv, "general.architecture", "qwen4exp"));
+    kv!(put_kv_str(&mut kv, "general.name", "Toy-Qwen4-3Shard-AllQuants"));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.block_count", n_trunk as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.embedding_length", n_embd as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.expert_feed_forward_length", n_ff as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.expert_shared_feed_forward_length", n_ff_sh as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.expert_count", n_exp as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.expert_used_count", top_k as u32));
+    kv!(put_kv_f32(&mut kv, "qwen4exp.expert_weights_scale", 1.0));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.head_count", nh as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.head_count_kv", nkv as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.key_length", hd as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.value_length", hd as u32));
+    kv!(put_kv_f32(&mut kv, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.rope.dimension_count", 64));
+    kv!(put_kv_f32(&mut kv, "qwen4exp.rope.freq_base", 10_000_000.0));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ssm.inner_size", val_dim as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ssm.state_size", ds as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ssm.conv_kernel", 4));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ssm.group_count", nk as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ssm.time_step_rank", nv as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.hyper_connection.count", hc as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.hyper_connection.low_rank", lr as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.indexer.head_count", idx_h as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.indexer.key_length", idx_hd as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.attention.indexer.top_k", 16));
+    kv!(put_kv_bool_arr(&mut kv, "qwen4exp.attention.recurrent_layers", &[true, true, false]));
+    kv!(put_kv_u32_arr(&mut kv, "qwen4exp.attention.compress_ratios", &[0, 0, 4]));
+    kv!(put_kv_u32_arr(&mut kv, "qwen4exp.ple.layers", &[1]));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ple.ngram_size", 3));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ple.heads_per_ngram", 4));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.embedding_length_per_layer_input", ple_hd as u32));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ple.conv_kernel", 4));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.ple.eos_token_id", 1));
+    kv!(put_kv_u64_arr(&mut kv, "qwen4exp.ple.layer_multipliers", &[17, 31, 53]));
+    kv!(put_kv_u64_arr(&mut kv, "qwen4exp.ple.head_offsets", &ple_head_offs));
+    kv!(put_kv_u64_arr(&mut kv, "qwen4exp.ple.head_vocab_sizes", &ple_head_vocabs));
+    kv!(put_kv_u32(&mut kv, "qwen4exp.context_length", 512));
+
+    fn ggml_id(c: quant::Canonical) -> u32 {
+        use quant::Canonical::*;
+        match c {
+            F32 => 0, F16 => 1, Q4_0 => 2, Q4_1 => 3, Q5_0 => 6, Q5_1 => 7, Q8 => 8,
+            Q2K => 10, Q3K => 11, Q4K => 12, Q5K => 13, Q6K => 14,
+            Iq2Xxs => 16, Iq2Xs => 17, Iq3Xxs => 18, Iq1S => 19, Iq4Nl => 20,
+            Iq3S => 21, Iq2S => 22, Iq4Xs => 23, Iq1M => 29, Bf16 => 30, Nvfp4 => 40,
+        }
+    }
+    fn mk_t(seed: &mut u64, name: String, dims: Vec<u64>, canon: quant::Canonical) -> TensorDef {
+        *seed += 1;
+        let k = dims[0] as usize;
+        let rows: usize = dims[1..].iter().product::<u64>().max(1) as usize;
+        TensorDef { name, dims, ty: ggml_id(canon), bytes: synth_raw_ggml(canon, rows, k, *seed) }
+    }
+    fn mk_f32(seed: &mut u64, name: String, dims: Vec<u64>, scale: f32, bias: f32) -> TensorDef {
+        *seed += 1;
+        let ne: usize = dims.iter().product::<u64>() as usize;
+        let vals: Vec<f32> = gen_f32(ne, *seed, scale).into_iter().map(|v| v + bias).collect();
+        TensorDef { name, dims, ty: 0, bytes: bytemuck::cast_slice(&vals).to_vec() }
+    }
+
+    let mut seed = 900u64;
+    let mut s2 = Vec::<TensorDef>::new();
+    let mut s3 = Vec::<TensorDef>::new();
+    let mut s_mtp = Vec::<TensorDef>::new();
+
+    s2.push(mk_t(&mut seed, "token_embd.weight".into(), vec![n_embd as u64, vocab as u64], Iq4Nl));
+    // Q4_0 PLE table inside shard 2 (alongside blk.0 & blk.1 — exact ggml-org 3-shard layout!)
+    s2.push(mk_t(&mut seed, "per_layer_token_embd.weight".into(), vec![ple_hd as u64, ple_total_rows as u64], Q4_0));
+
+    let exp_triples = [
+        (Iq1S, Iq1M, Iq2S),       // blk.0: 1-bit & 2-bit IQ routed experts!
+        (Iq2Xxs, Iq2Xs, Iq3Xxs),  // blk.1: 2-bit & 3-bit IQ routed experts!
+        (Q2K, Q3K, Bf16),         // blk.2: Q2_K, Q3_K, and unquantized BF16 routed experts!
+        (Q4_0, Q4_1, Q5_1),       // blk.3 (MTP): legacy Q4_0 / Q4_1 / Q5_1 routed experts!
+    ];
+    let sh_triples = [
+        (Q4_0, Q4_1, Q5_1),
+        (Iq2S, Iq3S, Iq4Nl),
+        (Q2K, Q3K, F16),
+        (Iq1M, Iq2Xs, Bf16),
+    ];
+
+    for il in 0..block_count {
+        let dst = if il < 2 {
+            &mut s2
+        } else if il < n_trunk {
+            &mut s3
+        } else {
+            &mut s_mtp
+        };
+        let p = |s: &str| format!("blk.{il}.{s}");
+        if il == 1 {
+            dst.push(mk_t(&mut seed, p("ple_key.weight"), vec![ple_emb_dim as u64, hc_dim as u64], Q4_0));
+            dst.push(mk_t(&mut seed, p("ple_value.weight"), vec![ple_emb_dim as u64, n_embd as u64], Q5_1));
+            dst.push(mk_f32(&mut seed, p("ple_norm_key.weight"), vec![hc_dim as u64], 0.1, 1.0));
+            dst.push(mk_f32(&mut seed, p("ple_norm_query.weight"), vec![hc_dim as u64], 0.1, 1.0));
+            dst.push(mk_f32(&mut seed, p("ple_norm_conv.weight"), vec![hc_dim as u64], 0.1, 1.0));
+            dst.push(mk_t(&mut seed, p("ple_conv1d.weight"), vec![4, hc_dim as u64], F16));
+        }
+        if il == n_trunk {
+            dst.push(mk_f32(&mut seed, p("nextn.enorm.weight"), vec![n_embd as u64], 0.1, 1.0));
+            dst.push(mk_f32(&mut seed, p("nextn.hnorm.weight"), vec![hc_dim as u64], 0.1, 1.0));
+            dst.push(mk_t(&mut seed, p("nextn.eh_proj.weight"), vec![(2 * n_embd) as u64, n_embd as u64], Q4_0));
+            dst.push(mk_f32(&mut seed, p("nextn.hc_head_norm.weight"), vec![hc_dim as u64], 0.1, 1.0));
+            dst.push(mk_t(&mut seed, p("nextn.hc_head_down.weight"), vec![hc_dim as u64, lr as u64], Q4_0));
+            dst.push(mk_t(&mut seed, p("nextn.hc_head_up.weight"), vec![lr as u64, hc_dim as u64], Q4_1));
+        }
+
+        dst.push(mk_f32(&mut seed, p("hc_attn_norm.weight"), vec![hc_dim as u64], 0.1, 1.0));
+        dst.push(mk_t(&mut seed, p("hc_attn_down_inject.weight"), vec![hc_dim as u64, (lr + hc) as u64], if il == 3 { Q4_0 } else { Bf16 }));
+        dst.push(mk_t(&mut seed, p("hc_attn_up.weight"), vec![lr as u64, hc_dim as u64], Bf16));
+
+        if il < 2 {
+            dst.push(mk_t(&mut seed, p("attn_qkv_gate.weight"), vec![n_embd as u64, qkvz_dim as u64], if il == 0 { Q3K } else { Iq3Xxs }));
+            dst.push(mk_t(&mut seed, p("ssm_beta_alpha.weight"), vec![n_embd as u64, (2 * nv) as u64], Bf16));
+            dst.push(mk_f32(&mut seed, p("ssm_conv1d.weight"), vec![4, conv_dim as u64], 0.12, 0.0));
+            dst.push(mk_f32(&mut seed, p("ssm_dt.bias"), vec![nv as u64], 0.2, -0.5));
+            dst.push(mk_f32(&mut seed, p("ssm_a"), vec![nv as u64], 0.1, -0.4));
+            dst.push(mk_f32(&mut seed, p("ssm_norm.weight"), vec![ds as u64], 0.1, 1.0));
+            dst.push(mk_t(&mut seed, p("ssm_out.weight"), vec![val_dim as u64, n_embd as u64], if il == 0 { Iq4Nl } else { Bf16 }));
+        } else {
+            dst.push(mk_t(&mut seed, p("attn_q.weight"), vec![n_embd as u64, (nh * 2 * hd) as u64], Q4_0));
+            dst.push(mk_t(&mut seed, p("attn_k.weight"), vec![n_embd as u64, (nkv * hd) as u64], Q4_1));
+            dst.push(mk_t(&mut seed, p("attn_v.weight"), vec![n_embd as u64, (nkv * hd) as u64], Q5_1));
+            dst.push(mk_f32(&mut seed, p("attn_q_norm.weight"), vec![hd as u64], 0.1, 1.0));
+            dst.push(mk_f32(&mut seed, p("attn_k_norm.weight"), vec![hd as u64], 0.1, 1.0));
+            dst.push(mk_t(&mut seed, p("indexer.q_proj.weight"), vec![n_embd as u64, (idx_h * idx_hd) as u64], Bf16));
+            dst.push(mk_t(&mut seed, p("indexer.k_proj.weight"), vec![n_embd as u64, idx_hd as u64], Bf16));
+            dst.push(mk_f32(&mut seed, p("indexer.q_norm.weight"), vec![idx_hd as u64], 0.1, 1.0));
+            dst.push(mk_f32(&mut seed, p("indexer.k_norm.weight"), vec![idx_hd as u64], 0.1, 1.0));
+            dst.push(mk_t(&mut seed, p("attn_output.weight"), vec![(nh * hd) as u64, n_embd as u64], Q2K));
+        }
+
+        dst.push(mk_f32(&mut seed, p("hc_ffn_norm.weight"), vec![hc_dim as u64], 0.1, 1.0));
+        dst.push(mk_t(&mut seed, p("hc_ffn_down_inject.weight"), vec![hc_dim as u64, (lr + hc) as u64], Bf16));
+        dst.push(mk_t(&mut seed, p("hc_ffn_up.weight"), vec![lr as u64, hc_dim as u64], Bf16));
+
+        let (eg, eu, ed) = exp_triples[il];
+        let (sg, su, sd) = sh_triples[il];
+        dst.push(mk_f32(&mut seed, p("ffn_gate_inp.weight"), vec![n_embd as u64, n_exp as u64], 0.15, 0.0));
+        dst.push(mk_t(&mut seed, p("ffn_gate_exps.weight"), vec![n_embd as u64, n_ff as u64, n_exp as u64], eg));
+        dst.push(mk_t(&mut seed, p("ffn_up_exps.weight"), vec![n_embd as u64, n_ff as u64, n_exp as u64], eu));
+        dst.push(mk_t(&mut seed, p("ffn_down_exps.weight"), vec![n_ff as u64, n_embd as u64, n_exp as u64], ed));
+        dst.push(mk_f32(&mut seed, p("ffn_gate_inp_shexp.weight"), vec![n_embd as u64], 0.1, 0.0));
+        dst.push(mk_t(&mut seed, p("ffn_gate_shexp.weight"), vec![n_embd as u64, n_ff_sh as u64], sg));
+        dst.push(mk_t(&mut seed, p("ffn_up_shexp.weight"), vec![n_embd as u64, n_ff_sh as u64], su));
+        dst.push(mk_t(&mut seed, p("ffn_down_shexp.weight"), vec![n_ff_sh as u64, n_embd as u64], sd));
+    }
+
+    s3.push(mk_f32(&mut seed, "output_hc_norm.weight".into(), vec![hc_dim as u64], 0.15, 1.0));
+    s3.push(mk_t(&mut seed, "output_hc_down.weight".into(), vec![hc_dim as u64, lr as u64], Bf16));
+    s3.push(mk_t(&mut seed, "output_hc_up.weight".into(), vec![lr as u64, hc_dim as u64], Bf16));
+    s3.push(mk_t(&mut seed, "output.weight".into(), vec![n_embd as u64, vocab as u64], Q8));
+
+    let p1 = tmp.join("Qwen4-AllQuants-00001-of-00003.gguf");
+    let p2 = tmp.join("Qwen4-AllQuants-00002-of-00003.gguf");
+    let p3 = tmp.join("Qwen4-AllQuants-00003-of-00003.gguf");
+    let p_mtp = tmp.join("mtp-Qwen4-AllQuants-Q4_0.gguf");
+    let mut min_kv = Vec::new();
+    put_kv_str(&mut min_kv, "general.architecture", "qwen4exp");
+    write_gguf(&p1, &kv, n_kv, &[])?;
+    write_gguf(&p2, &min_kv, 1, &s2)?;
+    write_gguf(&p3, &min_kv, 1, &s3)?;
+    write_gguf(&p_mtp, &min_kv, 1, &s_mtp)?;
+
+    let g = Gguf::open(&p1)?;
+    // `per_layer_token_embd.weight` in secondary shard 2 must NOT be duplicated into `.qsc`!
+    assert!(
+        !g.tensors.iter().any(|t| t.name == "per_layer_token_embd.weight"),
+        "secondary-shard PLE table should stay out of .qsc sidecar"
+    );
+    let qsc_path = tmp.join("Qwen4-AllQuants.qsc");
+    sidecar::build(&g, &qsc_path, 16384)?;
+    let sc = Sidecar::open(&qsc_path)?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    assert_eq!(cfg.nextn_layers, 0, "base 3-shard model has external MTP only");
+
+    let mut eng = Qwen4Gpu::new(&g, &cfg, &sc, &gpu, 256, 2, None, true)?;
+    assert!(eng.has_mtp, "expected external mtp-*.gguf auto-discovery to enable MTP!");
+    let n_prompt: usize = std::env::var("PF_N").ok().and_then(|v| v.parse().ok()).unwrap_or(80);
+    let prompt: Vec<u32> = (0..n_prompt).map(|i| ((i * 11 + 5) % 120) as u32).collect();
+
+    // 1. M=1 sequential
+    eng.reset_state(&gpu)?;
+    let mut seq_arg = 0u32;
+    let mut seq_logits = Vec::new();
+    for (i, &t) in prompt.iter().enumerate() {
+        let (a, lg, _) = eng.step_logits(&gpu, t, i as u32)?;
+        seq_arg = a;
+        seq_logits = lg;
+    }
+
+    // 2. M=2 batched decode
+    eng.reset_state(&gpu)?;
+    let mut batch_arg = 0u32;
+    for (ci, chunk) in prompt.chunks_exact(2).enumerate() {
+        let (args, _) = eng.step_batch(&gpu, chunk, (ci * 2) as u32)?;
+        eng.commit_state(&gpu, 2)?;
+        batch_arg = args[1];
+    }
+    assert_eq!(batch_arg, seq_arg, "3-shard AllQuants M=2 vs M=1 argmax mismatch");
+
+    // 3. Hardware-matrix prefill (`simdgroup_matrix` across IQ1/IQ2/IQ3/Q2K/Q3K/Q4_0/Q4_1/Q5_1/BF16/F16!)
+    eng.reset_state(&gpu)?;
+    let (pf_logits, _) = eng.eval_logits(&gpu, &prompt)?;
+    let cos = cosine(&seq_logits, &pf_logits);
+    for rep in 0..3 {
+        eng.reset_state(&gpu)?;
+        let (pf2, _) = eng.eval_logits(&gpu, &prompt)?;
+        eng.reset_state(&gpu)?;
+        let mut seq2 = Vec::new();
+        for (i, &t) in prompt.iter().enumerate() {
+            seq2 = eng.step_logits(&gpu, t, i as u32)?.1;
+        }
+        eprintln!("repeat {rep}: cos(pf,pf2)={:.6} cos(m1,m1_2)={:.6}", cosine(&pf_logits, &pf2), cosine(&seq_logits, &seq2));
+    }
+    let pf_arg = pf_logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+        .unwrap()
+        .0 as u32;
+    eprintln!("Qwen4 3-Shard All-Quants (IQ1_S..BF16): cos={cos:.6}, m1={seq_arg}, m2={batch_arg}, pf={pf_arg}");
+    assert!(cos > 0.995, "3-shard AllQuants prefill cosine too low: {cos}");
+    assert_eq!(pf_arg, seq_arg, "3-shard AllQuants prefill vs M=1 argmax mismatch");
+
+    // 4. Plain vs MTP speculative parity
+    eng.reset_state(&gpu)?;
+    let mut plain_toks = Vec::new();
+    eng.generate_stream(&gpu, &prompt, 6, None, &mut |t| {
+        plain_toks.push(t);
+        true
+    })?;
+    eng.reset_state(&gpu)?;
+    let mut mtp_toks = Vec::new();
+    eng.generate_stream_mtp(&gpu, &prompt, 6, 1, &mut |t| {
+        mtp_toks.push(t);
+        true
+    })?;
+    assert_eq!(plain_toks, mtp_toks, "3-shard AllQuants MTP diverged from plain greedy");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
