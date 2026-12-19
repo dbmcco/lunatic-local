@@ -291,6 +291,8 @@ pub enum ModelGraph {
     Qwen35(model::qwen35_gpu::Qwen35Gpu, usize),
     Qwen4(model::qwen4_gpu::Qwen4Gpu, usize),
     Flint(model::flint_gpu::FlintGpu),
+    #[cfg(not(target_os = "macos"))]
+    GlimmerVk(Box<model::glimmer_gpu::GlimmerGpu>, Option<model::qwen4_dflash2_gpu::Qwen4DFlash2Gpu>),
     NemotronH(Box<model::nemotron_h_gpu::NemotronHGpu>, bool),
     #[cfg(target_os = "macos")]
     Glimmer(Box<model::glimmer::Glimmer>),
@@ -914,10 +916,8 @@ impl Engine {
         #[cfg(feature = "vulkan")]
         {
             let g = gguf::Gguf::open(model)?;
+            #[cfg(target_os = "macos")]
             if g.meta.get_str("general.architecture") == Some("muse-glimmer") {
-                #[cfg(not(target_os = "macos"))]
-                bail!("Muse Glimmer requires Apple Silicon Metal");
-                #[cfg(target_os = "macos")]
                 {
                     anyhow::ensure!(tp_size == 1 && mmproj_path.is_none(), "native Glimmer is single-GPU text only");
                     let (gpu,glimmer) = model::glimmer::Glimmer::open(&g, ctx, draft_path, n_draft)?;
@@ -1074,6 +1074,34 @@ impl Engine {
                     }
                 }
                 (ModelGraph::Flint(fl), stops)
+            } else if arch == "muse-glimmer" {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let cfg = model::glimmer_vk::GlimmerConfig::from_gguf(&g)?;
+                    let gl = model::glimmer_gpu::GlimmerGpu::new(&g, &cfg, &sc, &gpu, ctx)?;
+                    let df2 = if n_draft > 0 {
+                        if let Some(df_path) = model::qwen4_dflash2_gpu::discover_qwen4_dflash2(model, draft_path) {
+                            match model::qwen4_dflash2_gpu::Qwen4DFlash2Gpu::open(&df_path, &g, &sc, &gpu, 256) {
+                                Ok(d) => {
+                                    eprintln!("lunatic-local: loaded Muse Glimmer DFlash-2 drafter {}", df_path.display());
+                                    Some(d)
+                                }
+                                Err(e) => {
+                                    eprintln!("lunatic-local: DFlash-2 drafter {} skipped: {e:#}", df_path.display());
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let stops = ["<|eot|>", "<|eom|>"].iter().filter_map(|s| tok.special_id(s)).collect();
+                    (ModelGraph::GlimmerVk(Box::new(gl), df2), stops)
+                }
+                #[cfg(target_os = "macos")]
+                unreachable!("handled above")
             } else if arch == "hunyuan-dense" {
                 anyhow::ensure!(cfg!(target_os = "macos"), "Hy-MT3 requires Apple Silicon Metal");
                 anyhow::ensure!(draft_path.is_none() && mmproj_path.is_none(), "Hy-MT3 is text only without a drafter");
@@ -1135,7 +1163,7 @@ impl Engine {
             };
             let is_nd = matches!(graph, ModelGraph::NemotronDecision { .. });
             let is_nh = matches!(graph, ModelGraph::NemotronH(..));
-            let resolved_mmproj = if no_mmproj || matches!(arch, "flint" | "hunyuan-dense") || is_nd || is_nh {
+            let resolved_mmproj = if no_mmproj || matches!(arch, "flint" | "hunyuan-dense" | "muse-glimmer") || is_nd || is_nh {
                 None
             } else if let Some(p) = mmproj_path {
                 Some(p.to_path_buf())
@@ -1150,6 +1178,8 @@ impl Engine {
                     ModelGraph::Qwen4(q4, _) => q4.cfg.n_embd,
                     ModelGraph::Inkling(ig, _) => ig.cfg.n_embd as u32,
                     ModelGraph::Flint(_) | ModelGraph::NemotronH(..) | ModelGraph::NemotronDecision { .. } => 0,
+                    #[cfg(not(target_os = "macos"))]
+                    ModelGraph::GlimmerVk(..) => 0,
                     #[cfg(target_os = "macos")]
                     ModelGraph::Glimmer(_) => 0,
                 };
@@ -1316,6 +1346,8 @@ impl Engine {
                 ModelGraph::Qwen35(q35, nd) => (q35.has_mtp || q35.has_dflash()) && *nd > 0,
                 ModelGraph::Qwen4(q4, nd) => (q4.dflash2.is_some() || q4.has_mtp) && *nd > 0,
                 ModelGraph::Flint(_) | ModelGraph::NemotronDecision { .. } => false,
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::GlimmerVk(_, df2) => df2.is_some(),
                 ModelGraph::NemotronH(nh, use_mtp) => *use_mtp && nh.has_mtp(),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(_) => false,
@@ -1372,6 +1404,19 @@ impl Engine {
         }
     }
 
+    pub fn is_glimmer(&self) -> bool {
+        match &self.backend {
+            #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+            Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::GlimmerVk(..)),
+            #[cfg(all(feature = "vulkan", target_os = "macos"))]
+            Backend::Vulkan { graph, .. } => matches!(graph, ModelGraph::Glimmer(_)),
+            #[cfg(feature = "cuda")]
+            Backend::Cuda { .. } => false,
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => unreachable!(),
+        }
+    }
+
     pub fn is_nemotron_decision(&self) -> bool {
         match &self.backend {
             #[cfg(feature = "vulkan")]
@@ -1402,6 +1447,8 @@ impl Engine {
             ModelDialect::Inkling
         } else if self.is_flint() {
             ModelDialect::Flint
+        } else if self.is_glimmer() {
+            ModelDialect::Glimmer
         } else {
             ModelDialect::Qwen
         }
@@ -1581,6 +1628,8 @@ impl Engine {
                 ModelGraph::Qwen4(q4, _) => q4.eval_logits_mm(gpu, &segs),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
                 ModelGraph::Inkling(ig, _) => ig.eval_logits_mm(gpu, &segs),
                 ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
                 ModelGraph::NemotronH(..) => anyhow::bail!("Nemotron-H is text-only and does not support vision"),
@@ -1628,6 +1677,8 @@ impl Engine {
                 ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
                 ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|v| v.len()),
                 ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
                 ModelGraph::NemotronH(..) => anyhow::bail!("Nemotron-H is text-only and does not support vision"),
@@ -1687,6 +1738,8 @@ impl Engine {
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(gl) => gl.eval_logits(gpu, ids),
                 ModelGraph::Flint(fl) => fl.eval_logits(gpu, ids),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::GlimmerVk(gl, _) => Ok((gl.eval_logits(g, gpu, ids)?, 0)),
                 ModelGraph::NemotronH(nh, _) => nh.eval_logits(gpu, ids),
                 ModelGraph::Inkling(ig, _) => ig.eval_logits(gpu, g, ids),
                 ModelGraph::NemotronDecision { .. } => {
@@ -1718,6 +1771,8 @@ impl Engine {
                 ModelGraph::Inkling(ig, _) => return ig.eval_logits_batch(gpu, g, prefix, suffixes),
                 ModelGraph::NemotronH(nh, _) => return nh.eval_logits_batch(gpu, prefix, suffixes),
                 ModelGraph::NemotronDecision { .. } | ModelGraph::Qwen(_, _) => {}
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::GlimmerVk(..) => {} // sequential fallback below
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(_) => {} // sequential fallback below
             }
@@ -1926,6 +1981,11 @@ impl Engine {
                             cached = prefix;
                             let suffix = &ids[prefix..];
                             let _ = fl.generate_stream(gpu, suffix, max_new, sample, &mut s)?;
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        ModelGraph::GlimmerVk(gl, df2) => {
+                            let sc_ref = sc.as_ref().expect("GlimmerVk requires sidecar");
+                            let _ = gl.generate_stream(g, sc_ref, gpu, df2.as_mut(), ids, max_new, sample, &mut s)?;
                         }
                         ModelGraph::NemotronH(nh, use_mtp) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);

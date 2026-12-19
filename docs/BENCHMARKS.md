@@ -553,6 +553,18 @@ Native Wave32 `16×16×16` FP16 WMMA kernels (`flint_attn_wmma`, `qwen4_mm_wmma`
 | **Flint v1.1** (`Flint-v1.1-NVFP4.gguf`) | **`985.2`** (`pp512`) / **`1,014.2`** (`pp1024`) | **`38.8 t/s`** `c=1` (`36.9 t/s` @ 4K NIAH) · **`87.0 t/s`** `c=16` | **`1.33 s`** / **`1.32 s`** (`61–64%` KV hit) | **+42% faster prefill** than ArifiLabs `llama.cpp` v1.2.2 on Radeon 890M (`708.8`); 4K & 8K NIAH PASS; scales to `~116–130 t/s` `c=1` / `~260–295 t/s` `c=16` / `~4,000+ t/s` `pp2048` on 40-CU Strix Halo (`gfx1151`) — [`recipes/flint-v1.1/flint-v1.1-rdna35.md`](../recipes/flint-v1.1/flint-v1.1-rdna35.md) |
 | **Qwen4-35B-A3B / Swift-Qwen4-35B-A3B** (`UD-IQ4_XS` / `GSQ-RCO-IQ3_S` + zero-copy `mmap` Engram PLE) | **`599.5 t/s`** (`pp512`: `66.5 ms` 30L GDN + `7.1 ms` 10L QSA + `0.99 ms` 40L `moe_sort`) | **`26.91 t/s`** plain (`M=1`) · **`42.26 t/s`** MTP (`M=2`, 100% parity) · **`124.9–131.3 t/s`** `M=8` burst/DFlash2 verify | **`1.24 s`** / **`1.21 s`** (`64%` KV hit, **6.2× faster** vs scalar!) | Full RDNA 3.5 Wave32 WMMA + FP16 GDN + `ReplaySSM` (`batch_m=8`, `19.47 GiB` GPU, `0 GiB` VRAM PLE), single-pass batched `Q6KP`, 128-bit `ivec4`/`uvec4` Q8/Q4_K/Q5_K & 16-lane LDS `IQ3_S`/`IQ3_XXS`; scales to `~70+ t/s` plain / `~110+ t/s` MTP / `~330+ t/s` `M=8` / `~1,500+ t/s` `pp512` on 40-CU Strix Halo (`gfx1151`) — [`recipes/qwen4-35b-a3b/qwen4-35b-a3b-rdna35.md`](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-rdna35.md) |
 | **Inkling 2 Mini** (`UD-IQ4_XS`) | **`656.9 t/s`** (`pp2048`) | **`30.9–35.2 t/s`** DSpark · **`203.9 t/s`** `c=48` | **`1.81 s`** / **`1.40 s`** | `LOG2E`/`exp2` + conditional `O`-rescale skip in `ink_attn_prefill_wmma` & `ink_attn` |
+| **Muse Glimmer 1.5 30B** (`Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf` + `dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf`) | **`137.9 t/s`** (`pp512`, INT8 WMMA) | **`5.34 t/s`** plain (`M=1`, `96.7%` DRAM) · **`18.57 t/s`** DFlash-2 (`M=8`, `avg_accept=4.27`, **3.50×** over M=1) · **`16.27 t/s`** live HTTP | supported | **93.17% of raw DRAM ceiling** (`73.70 / 79.10 GB/s`) across full 57-layer speculative step (`14.69 GiB` @ `ctx=32768`, `Q8_0` KV); scales to `~50+ t/s` on 40-CU Strix Halo (`gfx1151`, `230 GB/s`) |
+
+#### Muse Glimmer 1.5 30B + DFlash-2 Bandwidth Breakdown (AMD Radeon 890M `gfx1150`, `79.10 GB/s` raw read)
+
+Measured with `perf_glimmer --dflash models/Muse-Glimmer-1.5-30B/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --n-gen 128` against `vk::probe_bw` (`512 MiB` streaming read = `79.10 GB/s`). Parity verified `4/4` exact top-1 vs CPU F32 oracle (`--parity`) and `16/16` exact argmax match on `verify_block16` vs sequential `M=1` decode (`--gpu-parity`):
+
+| Stage | GPU Weight Bytes | DRAM Floor @ `79.10 GB/s` | Measured | Effective BW | % of Raw DRAM Ceiling |
+|---|---:|---:|---:|---:|---:|
+| `verify (M=8)` (52L target + 202K `output.weight`, `TWO_ROWS` + `HAS_ASUM` + `uvec4` `params4`) | `14.917 GB` | `188.58 ms` | **`200.3 ms`** | **`74.47 GB/s`** | **`94.15%`** |
+| `propose (M=8)` (5L DFlash-2 + 49K shortlist LM head + coalesced BF16 `conv_proj`) | `1.723 GB` | `21.79 ms` | **`24.6 ms`** | **`70.06 GB/s`** | **`88.57%`** |
+| `commit` (`fc` + 5L K/V inject via `gemv_kq`) | `0.163 GB` | `2.06 ms` | **`3.1 ms`** | `52.58 GB/s` | `66.45%` |
+| **Full speculative step (57 layers + attention + norms + SwiGLU + selector)** | **`16.803 GB`** | **`212.43 ms`** | **`228.0 ms`** | **`73.70 GB/s`** | **`93.17%`** |
 
 ### Vulkan Environment Tuning Knobs
 

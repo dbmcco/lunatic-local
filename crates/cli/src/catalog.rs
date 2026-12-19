@@ -611,7 +611,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.0,
         supports_vision: false,
         supports_tp: false,
-        features: "Native Metal, mixed IQ2–4, K-quants and classic GGUF, SWA, optional DFlash-2 (greedy), text only",
+        features: "Native Metal & Vulkan RDNA 3.5/XMX, SWA-2048 + Global NoPE, DFlash-2 speculative decoding, text only",
         quants: &[glimmer_profile("IQ2_XXS", 7.41), QuantEntry {
             name: "IQ2_XS",
             weights_gib: 8.12,
@@ -637,10 +637,10 @@ pub const MODELS: &[ModelSpec] = &[
         QuantEntry {
             name: "Q4_K",
             weights_gib: 14.61,
-            recommended: false,
+            recommended: true,
             min_tp: 1,
-            hardware_ids: &["apple-silicon"],
-            notes: "Meta INT4 GGUF; full checkpoint unverified",
+            hardware_ids: &["apple-silicon", "amd-rdna-apu", "intel-arc-igpu"],
+            notes: "Meta QAD native INT4 GGUF (+1.88 GiB DFlash-2; verified on AMD Strix Point RDNA 3.5 @ 18.6 tok/s)",
         },
         glimmer_profile("Q4_K_M", 15.78),
         glimmer_profile("Q5_K_M", 18.46),
