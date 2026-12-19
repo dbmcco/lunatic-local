@@ -44,7 +44,6 @@ required-features = ["vulkan"]
 [[bin]]
 name = "perf_nemotron"
 path = "src/bin/perf_nemotron.rs"
-required-features = ["vulkan"]
 
 [[bin]]
 name = "perf_qwen35"
