@@ -2790,6 +2790,8 @@ fn pop_next(eng: &Engine, queue: &Mutex<std::collections::VecDeque<QueuedGenReq>
 pub fn drain_generation_queue(
     engine: &SharedEngine,
     queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>,
+    #[allow(unused_variables)] yield_probe: Option<model::qwen4_gpu::YieldProbe>,
+    #[allow(unused_variables)] interactive_probe: Option<model::qwen4_gpu::YieldProbe>,
 ) {
     loop {
         // Brief coalescing window when idle so simultaneous client bursts (c4/c8/c32) batch together
@@ -2911,7 +2913,7 @@ pub fn drain_generation_queue(
             break;
         }
         if front_is_mm || max_slots <= 1 || (q_len == 1 && !front_is_sampled_cuda) {
-            let Some(item) = pop_next(&eng, queue, queue_policy_sjf() && !front_is_mm) else { continue };
+            let Some(mut item) = pop_next(&eng, queue, queue_policy_sjf() && !front_is_mm) else { continue };
             if item.tx.is_closed() || item.cancel.load(std::sync::atomic::Ordering::Acquire) {
                 eprintln!("{}", dropped_line(unix_ms(), &item.agent, item.ids.len()));
                 continue;
@@ -2919,11 +2921,27 @@ pub fn drain_generation_queue(
             #[cfg(feature = "vulkan")]
             if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
                 q4.set_cancel_flag(Some(item.cancel.clone()));
+                q4.set_request_batch(item.batch);
+                // A batch prefill (a side call, an eval, a harness check) parks at a prefill chunk end when one of
+                // his turns is waiting; a plain prefill only parks for a strictly smaller queued prompt. Multimodal
+                // prompts are excluded: an image prefill cannot resume as cheaply as its token count suggests.
+                let batch_yields = preempt_batch() && item.batch && item.mm.is_none();
+                q4.set_yield_probe(if batch_yields {
+                    interactive_probe.clone()
+                } else if preempt_prefill() && item.mm.is_none() {
+                    yield_probe.clone()
+                } else {
+                    None
+                });
+                q4.set_yield_any(batch_yields);
+            }
+            if item.first_cached.is_none() {
+                item.first_cached = Some(item.ids.len().saturating_sub(eng.uncached_tokens(&item.ids)));
             }
             let sample_ref = item.sample.as_ref().map(|(c, s)| (c, *s));
-            let stops = item.stops;
-            let tx = item.tx;
-            let cancel = item.cancel;
+            let stops = item.stops.clone();
+            let tx = item.tx.clone();
+            let cancel = item.cancel.clone();
             if let Some((prompt_str, img_bytes_list)) = item.mm {
                 let t_run = std::time::Instant::now();
                 let mut first_tok: Option<u128> = None;
@@ -3001,13 +3019,40 @@ pub fn drain_generation_queue(
                     true
                 },
             );
-            let gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
+            #[cfg(feature = "vulkan")]
+            if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+                q4.set_yield_probe(None);
+                q4.set_yield_any(false);
+                q4.set_request_batch(false);
+                q4.set_cancel_flag(None);
+            }
+            let been_gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
+            let yielded = matches!(&res, Err(e) if e.downcast_ref::<model::qwen4_gpu::Yielded>().is_some());
+            if yielded {
+                if let Err(ref e) = res {
+                    if let Some(y) = e.downcast_ref::<model::qwen4_gpu::Yielded>() {
+                        eprintln!(
+                            "lunatic: prefill yielded at {} of {} tokens{}",
+                            y.pos,
+                            item.ids.len(),
+                            if been_gone { ", caller gone" } else { "; re-queued" }
+                        );
+                    }
+                }
+                if been_gone {
+                    eprintln!("{}", dropped_line(unix_ms(), &item.agent, item.ids.len()));
+                } else {
+                    queue.lock().unwrap().push_back(item);
+                }
+                continue;
+            }
+            let gone = been_gone;
             let cached = res.as_ref().map(|(_, c)| *c).unwrap_or(0);
             if let Err(ref e) = res {
                 eprintln!("lunatic: generation failed: {e:#}");
                 exit_if_device_lost(e);
             }
-            eprintln!("{}", done_line(unix_ms(), &item.agent, item.ids.len(), cached, first_tok, n_gen, t_run.elapsed().as_millis(), gone));
+            eprintln!("{}", done_line(unix_ms(), &item.agent, item.ids.len(), item.first_cached.unwrap_or(cached), first_tok, n_gen, t_run.elapsed().as_millis(), gone));
             if res.is_ok() {
                 if let Some(ref c_out) = item.cached_out {
                     c_out.store(cached, std::sync::atomic::Ordering::Release);
@@ -3559,6 +3604,28 @@ pub fn preempt_batch() -> bool {
 pub fn plain_agents() -> String {
     std::env::var("LUNATIC_PLAIN_AGENTS").unwrap_or_default()
 }
+
+#[cfg(test)]
+mod after_run_tests {
+    use super::{after_run, AfterRun};
+
+    #[test]
+    fn a_parked_prefill_is_requeued_when_its_caller_is_still_there() {
+        assert_eq!(after_run(true, false), AfterRun::Requeue);
+    }
+
+    #[test]
+    fn a_parked_prefill_whose_caller_left_is_dropped() {
+        assert_eq!(after_run(true, true), AfterRun::Done);
+    }
+
+    #[test]
+    fn a_finished_run_is_never_requeued() {
+        assert_eq!(after_run(false, false), AfterRun::Done);
+        assert_eq!(after_run(false, true), AfterRun::Done);
+    }
+}
+
 
 /// What the drain loop does with a request after it ran.
 #[derive(Debug, PartialEq, Eq)]

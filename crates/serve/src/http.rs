@@ -181,6 +181,33 @@ struct SrvCtx {
     keep_warm_ms: std::sync::atomic::AtomicU64,
 }
 
+/// The waiting prompts (not multimodal): a running prefill parks when one of these would start sooner than the
+/// rest of its own prompt.
+fn queued_prompts(ctx: Arc<SrvCtx>) -> model::qwen4_gpu::YieldProbe {
+    Arc::new(move || {
+        ctx.queue
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.mm.is_none())
+            .map(|r| r.ids.clone())
+            .collect()
+    })
+}
+
+/// The waiting interactive prompts (not batch, not multimodal): a running batch prefill parks for any of them.
+fn queued_interactive(ctx: Arc<SrvCtx>) -> model::qwen4_gpu::YieldProbe {
+    Arc::new(move || {
+        ctx.queue
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.mm.is_none() && !r.batch)
+            .map(|r| r.ids.clone())
+            .collect()
+    })
+}
+
 impl SrvCtx {
     fn new(engine: SharedEngine, default_effort: Option<String>) -> Arc<Self> {
         let (tok, model_name, max_model_len, dialect, supports_vision, decision_only, is_qwen4, extra_stops) = {
@@ -1309,7 +1336,12 @@ fn enqueue_prepared(
             let armed = std::cell::Cell::new(true);
             let _guard = WorkerActiveGuard { ctx: &ctx_w, armed: &armed };
             loop {
-                drain_generation_queue(&ctx_w.engine, &ctx_w.queue);
+                drain_generation_queue(
+                    &ctx_w.engine,
+                    &ctx_w.queue,
+                    Some(queued_prompts(ctx_w.clone())),
+                    Some(queued_interactive(ctx_w.clone())),
+                );
                 ctx_w.worker_active.store(false, Ordering::Release);
                 armed.set(false);
                 if ctx_w.queue.lock().unwrap().is_empty() {
