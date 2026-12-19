@@ -39,9 +39,8 @@ The test passed on the deployed v0.4.8 line and failed on main and on pristine v
 The lane script's header is the spec. Port the block at deployed crates/serve/src/lib.rs:2089-2270 onto main's shape.
 
 - [x] S2a DONE 10:58 ET: probes from the queue, request class, park at a chunk end, requeue with first_cached intact, caller-gone drops. after_run tests + serve suite 34/28/13 green. End-to-end proof is S4c on the 35B, not claimed here.
-- [ ] S2b message-start anchors + LUNATIC_PLAIN_AGENTS: set_anchor_points wired both ways, test that a harness caller
-      keeps plain chunking
-- [ ] S2c new-chat divergence anchors (divergence_points), test that a new chat resumes after the skill preamble
+- [x] S2b DONE 11:41 ET: message-start anchors wired (first two and last three im_start); LUNATIC_PLAIN_AGENTS keeps plain chunking for the harness. Five plan tests + serve suite 39/28/13 green.
+- [x] S2c DONE 11:41 ET: the divergence anchor landed with S2b - one call site, one test, one commit. Visible effect proven at S4, not claimed here.
 - [ ] S2d bank priority: the 4 most recent interactive banks protected from eviction, test that a batch flood never
       evicts them
 
