@@ -41,9 +41,7 @@ The lane script's header is the spec. Port the block at deployed crates/serve/sr
 - [x] S2a DONE 10:58 ET: probes from the queue, request class, park at a chunk end, requeue with first_cached intact, caller-gone drops. after_run tests + serve suite 34/28/13 green. End-to-end proof is S4c on the 35B, not claimed here.
 - [x] S2b DONE 11:41 ET: message-start anchors wired (first two and last three im_start); LUNATIC_PLAIN_AGENTS keeps plain chunking for the harness. Five plan tests + serve suite 39/28/13 green.
 - [x] S2c DONE 11:41 ET: the divergence anchor landed with S2b - one call site, one test, one commit. Visible effect proven at S4, not claimed here.
-- [ ] S2d bank priority: the 4 most recent interactive banks protected from eviction, test that a batch flood never
-      evicts them
-
+- [x] S2d DONE 11:50 ET: already implemented upstream and reached by S2a - set_request_batch feeds may_take_bank / victim_bank / mark_protected, and LUNATIC_PROTECTED_BANKS defaults to half the banks (4 of 8, which is what the lane documents). Bank-class tests 5/5 green, including a batch request never evicting a protected interactive bank.
 **Acceptance:** cargo test -p serve --features metal green; the workspace suite no worse than 126 ok.
 
 ## S3. Vision and usage parity
