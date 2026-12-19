@@ -1085,6 +1085,11 @@ fn format_shared_prefix(dialect: ModelDialect, rendered_state: &str) -> String {
             "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n\
              <|im_start|>user\nContent to evaluate:\n{rendered_state}\n\n"
         ),
+        ModelDialect::Mistral => format!(
+            "<s>[SYSTEM_PROMPT]{SYSTEM_PROMPT}[/SYSTEM_PROMPT]\
+             [MODEL_SETTINGS]{{\"reasoning_effort\": \"low\"}}[/MODEL_SETTINGS]\
+             [INST]Content to evaluate:\n{rendered_state}\n\n"
+        ),
     }
 }
 
@@ -1100,6 +1105,7 @@ fn format_assistant_anchor(dialect: ModelDialect) -> &'static str {
         ModelDialect::Qwen | ModelDialect::NemotronDecision => {
             "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         }
+        ModelDialect::Mistral => "[/INST]",
     }
 }
 
@@ -1739,7 +1745,52 @@ pub fn evaluate_decisions(
             let _ = eng.prime_prefix(&shared_prefix_ids);
         }
 
-        if eval_items.len() >= 2 {
+        let multi_q = eval_items.len() >= 2;
+        if dialect == ModelDialect::Mistral {
+            // Mistral 5 (`NemoChonk`) is trained exclusively with `[THINK]...[/THINK]` (even at
+            // `reasoning_effort: "low"`); advance through its short `[THINK]...[/THINK]` span and
+            // score exact calibrated token logits immediately after `[/THINK]`.
+            let id_think_o = eng.tok.special_id(crate::mistral_chat::THINK_O).unwrap_or(34);
+            let id_think_c = eng.tok.special_id(crate::mistral_chat::THINK_C).unwrap_or(35);
+            let eos = eng.tok.eos();
+            let think_cap = if eng.tok.vocab_size() < 4096 { 4 } else { 96 };
+            for (orig_idx, label_groups, suffix_ids) in eval_items {
+                let mut full_ids = Vec::with_capacity(shared_prefix_ids.len() + suffix_ids.len() + think_cap + 2);
+                full_ids.extend_from_slice(&shared_prefix_ids);
+                full_ids.extend_from_slice(&suffix_ids);
+                total_input_tokens += full_ids.len();
+                let mut hit_close = false;
+                let mut think_ids = Vec::with_capacity(think_cap);
+                let _ = eng.chat_tokens(&full_ids, think_cap, None, &mut |t| {
+                    if t == id_think_c {
+                        hit_close = true;
+                        think_ids.push(t);
+                        return false;
+                    }
+                    if t == eos {
+                        return false;
+                    }
+                    think_ids.push(t);
+                    true
+                });
+                if !hit_close {
+                    if !think_ids.contains(&id_think_o) {
+                        think_ids.push(id_think_o);
+                    }
+                    think_ids.push(id_think_c);
+                }
+                full_ids.extend_from_slice(&think_ids);
+                let (logits, _) = eng
+                    .eval_logits(&full_ids)
+                    .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits: {e}")))?;
+                total_cached_tokens += shared_prefix_ids.len();
+                if multi_q {
+                    let _ = eng.prime_prefix(&shared_prefix_ids);
+                }
+                let probs = score_label_groups(&eng.tok, &logits, &label_groups);
+                answers[orig_idx] = Some(build_decision_answer(&questions[orig_idx], probs));
+            }
+        } else if multi_q {
             let suffix_slices: Vec<&[u32]> = eval_items.iter().map(|(_, _, s)| s.as_slice()).collect();
             for s in &suffix_slices {
                 total_input_tokens += shared_prefix_ids.len() + s.len();
