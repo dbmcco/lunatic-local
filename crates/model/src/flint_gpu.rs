@@ -1764,7 +1764,7 @@ impl FlintGpu {
         if prompt.is_empty() {
             bail!("empty prompt");
         }
-        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
         let mut rng = sample.map(|(_, seed)| Rng::new(seed));
         let mut logits_buf = if !greedy { vec![0.0f32; self.cfg.vocab_size as usize] } else { Vec::new() };
 

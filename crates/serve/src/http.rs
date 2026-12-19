@@ -589,7 +589,7 @@ pub fn sample_of(v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(1)
         });
-    Some((model::sample::SampleCfg { temp, top_k, top_p, min_p }, seed))
+    Some((model::sample::SampleCfg { temp, top_k, top_p, min_p, presence_penalty: 0.0 }, seed))
 }
 
 // ---- incremental UTF-8 decoder, stop matcher, and Qwen4 phase tracker ----

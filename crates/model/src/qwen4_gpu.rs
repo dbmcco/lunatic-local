@@ -651,6 +651,10 @@ struct AttentionBank {
     mtp_kv_len: usize,
     last_prompt_len: usize,
     last_used_tick: u64,
+    /// Last written by a batch request (see `victim_bank`); true while free.
+    batch: bool,
+    /// The caller that last wrote it (`set_request_agent`), for `openings`.
+    agent: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -663,12 +667,36 @@ enum AnchorBank {
     Bank(usize),
 }
 
+/// Returned (as the error) by prefill when it yields at a chunk end: the prompt's first `pos` tokens are saved to a
+/// pinned history bank, and running the same prompt again resumes there through `restore_prefix_or_reset`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Yielded {
+    pub pos: usize,
+}
+impl std::fmt::Display for Yielded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "prefill yielded at {} tokens", self.pos)
+    }
+}
+impl std::error::Error for Yielded {}
+
+/// Lists the prompts waiting in the server's queue (multimodal ones left out); consulted at prefill chunk ends.
+pub type YieldProbe = std::sync::Arc<dyn Fn() -> Vec<Vec<u32>> + Send + Sync>;
+
+/// A queued prompt must have this many fewer uncached tokens than the running prefill's remainder before the
+/// running prefill yields to it (`QWEN4_YIELD_MARGIN`, default 1024: about a second of long-context prefill).
+fn yield_margin() -> usize {
+    std::env::var("QWEN4_YIELD_MARGIN").ok().and_then(|s| s.parse().ok()).unwrap_or(1024)
+}
+
 struct PrefixSlot {
     bank: AnchorBank,
     tokens: Vec<u32>,
     has_mtp: bool,
     has_df2: bool,
     is_periodic: bool,
+    /// A parked request's yield point (prefill yield): never evicted, nor its bank, until `release_park`.
+    pinned: bool,
     last_used_tick: u64,
     i_gdn: usize,
     i_gconv: usize,
@@ -731,6 +759,62 @@ fn anchor_thinning() -> bool {
 /// Periodic prefill anchors at every chunk end by default (`QWEN4_ANCHOR_STRIDE` overrides): prefill already splits
 /// there, so an anchor costs one recurrent-state copy and never changes the floating-point path. A second agent
 /// sharing a long system prefix then resumes within one chunk of where the prefixes part.
+/// The next prefill chunk's length at absolute position `pos` with `rem` tokens left: `chunk_cap`, cut short to end
+/// at the first anchor point inside it (`set_anchor_points`) so an anchor can be saved exactly there. A point closer
+/// than 8 tokens is skipped (chunked prefill needs 8 rows).
+fn split_chunk(pos: usize, rem: usize, chunk_cap: usize, points: &[usize]) -> usize {
+    let n = rem.min(chunk_cap);
+    points.iter().find(|&&b| b >= pos + 8 && b < pos + n).map(|&b| b - pos).unwrap_or(n)
+}
+
+#[cfg(test)]
+#[test]
+fn chunks_end_at_anchor_points() {
+    assert_eq!(split_chunk(0, 10_000, 2048, &[]), 2048);
+    assert_eq!(split_chunk(8192, 2233, 2048, &[10_001]), 1809); // the fixed opening ends inside this chunk
+    assert_eq!(split_chunk(10_001, 424, 2048, &[10_001, 10_380]), 379); // a point at pos itself is behind us
+    assert_eq!(split_chunk(100, 500, 2048, &[104]), 500); // closer than 8: no split
+    assert_eq!(split_chunk(0, 300, 2048, &[400]), 300); // beyond the prompt
+}
+
+/// Where a companion's warm-up opening ends, so it never holds his words: at the end of the system messages it starts
+/// with (`msgs`: each message's start and whether its role is system; the first holds the effort line and tools).
+/// A role can't tell a seat's preamble from his first line, so no user message is ever included. If two of this
+/// companion's conversations (`lcp`: the prefix they share) differ inside the system part, the opening is the system
+/// messages both share, if that is at least 512 tokens. None when nothing qualifies.
+fn opening_end(msgs: &[(usize, bool)], lcp: Option<usize>) -> Option<usize> {
+    let first_other = msgs.iter().position(|&(_, system)| !system)?;
+    if first_other == 0 {
+        return None;
+    }
+    let sys_end = msgs[first_other].0;
+    match lcp {
+        Some(lcp) if lcp < sys_end => msgs[1..first_other].iter().map(|&(s, _)| s).filter(|&s| s <= lcp && s >= 512).last(),
+        _ => Some(sys_end),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn openings_stop_before_his_words() {
+    // (start, is_system) per message. Seat: [effort+tools ..6_358][system ..21_183][preamble 1_100 ..22_283][his ..][her ..]
+    let seat = [(0, true), (6_358, true), (21_183, false), (22_283, false), (22_300, false)];
+    assert_eq!(opening_end(&seat, None), Some(21_183)); // one conversation: system messages only
+    // A preamble can't be told from his first line by role, so it never comes, however much two chats share.
+    assert_eq!(opening_end(&seat, Some(22_290)), Some(21_183));
+    assert_eq!(opening_end(&seat, Some(30_000)), Some(21_183));
+    // Two conversations differ inside the second system message (fresh context each time): keep the shared one.
+    assert_eq!(opening_end(&seat, Some(9_000)), Some(6_358));
+    assert_eq!(opening_end(&seat, Some(300)), None); // nothing shared worth warming
+    // No system prompt of its own: [effort ..20][his words ..600][her ..]: only the effort line, never his words.
+    let bare = [(0, true), (20, false), (600, false)];
+    assert_eq!(opening_end(&bare, None), Some(20));
+    assert_eq!(opening_end(&bare, Some(700)), Some(20)); // his 580-token line shared by two chats: still not
+    assert_eq!(opening_end(&[(0, false), (900, false)], None), None); // no system message first: nothing
+    // Worker path: [effort+system ..9_800][context message 380 ..10_180][his message]: context is never included.
+    assert_eq!(opening_end(&[(0, true), (9_800, false), (10_180, false), (10_200, false)], Some(10_190)), Some(9_800));
+}
+
 fn anchor_stride(chunk_cap: usize) -> usize {
     std::env::var("QWEN4_ANCHOR_STRIDE").ok().and_then(|s| s.parse().ok()).unwrap_or(chunk_cap).clamp(16, 8192)
 }
@@ -853,6 +937,14 @@ pub struct Qwen4Gpu {
     live_bank_idx: Option<usize>,
     live_restored_len: usize,
     restored_exact_pred: Option<u32>,
+    /// The running request is batch (`set_request_batch`): it saves only into free or batch banks.
+    request_batch: bool,
+    /// Absolute prompt positions where prefill splits a chunk and saves an anchor (`set_anchor_points`).
+    anchor_points: Vec<usize>,
+    /// The running request's caller (`set_request_agent`).
+    request_agent: String,
+    /// Yield to any prompt the probe lists, whatever its size (`set_yield_any`: a batch request, interactive waiting).
+    yield_any: bool,
     restored_exact_logits: Option<Vec<f32>>,
     gpu_kv_tokens: Vec<u32>,
     gpu_mtp_kv_tokens: Vec<u32>,
@@ -869,6 +961,10 @@ pub struct Qwen4Gpu {
     scratch_res_in: Vec<f32>,
     scratch_ple_in: Vec<f32>,
     cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    yield_probe: Option<YieldProbe>,
+    /// Prefill yields taken, and yields skipped because the save wasn't acknowledged (logged by the server).
+    pub yields_taken: u64,
+    pub yields_unacked: u64,
     pub ple_io_secs: f64,
     pub elide_barriers: bool,
 }
@@ -884,6 +980,112 @@ fn check_metal_slots(slots: usize, used: u64, heap: u64, per_slot: u64) -> Resul
         bail!("Qwen4: --slots {slots} exceeds the working set ({fit} fit); reduce --slots or --ctx");
     }
     Ok(())
+}
+
+/// One history bank as eviction sees it.
+#[derive(Clone, Copy)]
+struct BankView {
+    empty: bool,
+    /// Last written by a batch request (`LUNATIC_BATCH_AGENTS`); a free bank counts as batch.
+    batch: bool,
+    pinned: bool,
+    tick: u64,
+    /// One of the `protected_banks()` most recently used interactive banks (`mark_protected`).
+    protected: bool,
+}
+
+/// How many of the most recently used interactive banks batch callers may not take (`LUNATIC_PROTECTED_BANKS`,
+/// default half the banks): interactive conversations stay warm and batch callers always keep the rest.
+fn protected_banks(n_banks: usize) -> usize {
+    std::env::var("LUNATIC_PROTECTED_BANKS").ok().and_then(|s| s.parse().ok()).unwrap_or(n_banks / 2).min(n_banks)
+}
+
+/// Marks the `keep` most recently used non-empty interactive banks protected.
+fn mark_protected(banks: &mut [BankView], keep: usize) {
+    let mut inter: Vec<usize> = (0..banks.len()).filter(|&i| !banks[i].empty && !banks[i].batch).collect();
+    inter.sort_by_key(|&i| std::cmp::Reverse(banks[i].tick));
+    for (rank, &i) in inter.iter().enumerate() {
+        banks[i].protected = rank < keep;
+    }
+}
+
+/// A batch request (an eval or replay harness) may not take a protected interactive bank; an interactive request may
+/// take any bank.
+fn may_take_bank(request_batch: bool, b: BankView) -> bool {
+    !request_batch || !b.protected
+}
+
+/// The bank a new conversation or true branch is saved into: a free bank, else the least recently used bank the
+/// request may take (not the live one, not pinned), interactive requests evicting batch banks first; else any bank it
+/// may take, pinned ones last. `None`: a batch request found only protected banks, so its prompt isn't saved.
+/// With no batch callers configured every bank is interactive and this is plain LRU, as before.
+fn victim_bank(banks: &[BankView], live: Option<usize>, request_batch: bool) -> Option<usize> {
+    if let Some(i) = banks.iter().position(|b| b.empty) {
+        return Some(i);
+    }
+    let ok = |b: &BankView| may_take_bank(request_batch, *b);
+    if banks.len() > 1 {
+        if let Some((i, _)) = banks
+            .iter()
+            .enumerate()
+            .filter(|(i, b)| Some(*i) != live && !b.pinned && ok(b))
+            .min_by_key(|(_, b)| (!b.batch, b.tick))
+        {
+            return Some(i);
+        }
+    }
+    banks.iter().enumerate().filter(|(_, b)| ok(b)).min_by_key(|(_, b)| (b.pinned, !b.batch, b.tick)).map(|(i, _)| i)
+}
+
+#[cfg(test)]
+mod bank_class_tests {
+    use super::*;
+    fn bank(batch: bool, tick: u64) -> BankView {
+        BankView { empty: false, batch, pinned: false, tick, protected: false }
+    }
+    fn marked(mut v: Vec<BankView>, keep: usize) -> Vec<BankView> {
+        mark_protected(&mut v, keep);
+        v
+    }
+
+    #[test]
+    fn a_free_bank_goes_first_for_either_class() {
+        let free = BankView { empty: true, batch: true, pinned: false, tick: 0, protected: false };
+        assert_eq!(victim_bank(&[bank(false, 1), free], None, true), Some(1));
+        assert_eq!(victim_bank(&[bank(false, 1), free], None, false), Some(1));
+    }
+
+    #[test]
+    fn a_batch_request_never_evicts_a_protected_interactive_bank() {
+        // Bank 0 is interactive and least recently used; the batch request takes batch bank 2.
+        let v = marked(vec![bank(false, 1), bank(false, 5), bank(true, 9)], 2);
+        assert_eq!(victim_bank(&v, None, true), Some(2));
+        // Only protected banks left: nothing is evicted and the prompt goes unsaved.
+        assert_eq!(victim_bank(&marked(vec![bank(false, 1), bank(false, 5)], 2), None, true), None);
+        assert_eq!(victim_bank(&marked(vec![bank(false, 1)], 1), None, true), None);
+    }
+
+    #[test]
+    fn only_the_most_recent_interactive_banks_are_protected_so_batch_is_never_starved() {
+        // Four interactive banks, two protected: the batch request takes the older unprotected one (tick 1).
+        let v = marked(vec![bank(false, 4), bank(false, 1), bank(false, 9), bank(false, 2)], 2);
+        assert!(v[0].protected && v[2].protected && !v[1].protected && !v[3].protected);
+        assert_eq!(victim_bank(&v, None, true), Some(1));
+        assert_eq!(protected_banks(8), 4);
+    }
+
+    #[test]
+    fn an_interactive_request_evicts_batch_banks_before_its_own_class() {
+        assert_eq!(victim_bank(&[bank(false, 1), bank(true, 9), bank(false, 3)], None, false), Some(1));
+        assert_eq!(victim_bank(&[bank(false, 4), bank(false, 2)], None, false), Some(1));
+    }
+
+    #[test]
+    fn with_no_batch_callers_it_is_plain_lru_sparing_live_and_pinned() {
+        let pinned = BankView { pinned: true, ..bank(false, 0) };
+        assert_eq!(victim_bank(&[pinned, bank(false, 7), bank(false, 3)], Some(2), false), Some(1));
+        assert_eq!(victim_bank(&[bank(false, 7)], Some(0), false), Some(0)); // one bank: the live one is reused
+    }
 }
 
 #[cfg(test)]
@@ -1014,7 +1216,14 @@ impl Qwen4Gpu {
         }
         let eps = cfg.rms_eps;
         let inv_hc = 1.0f32 / hc as f32;
-        let k_exp = cfg.n_expert_used as usize;
+        // Experiment knob: how many experts a token actually reads. The file says 8 of 256; a token streams the weights of
+        // every selected expert, so this is a direct lever on bytes per token - the only lever left on a bandwidth-bound
+        // box. Gated and defaulted to the model's own value; LUNATIC_QWEN4_TOP_K=4 halves expert traffic.
+        let k_exp = std::env::var("LUNATIC_QWEN4_TOP_K")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&k| k > 0 && k <= cfg.n_expert_used as usize)
+            .unwrap_or(cfg.n_expert_used as usize);
         let n_exp = cfg.n_expert as usize;
         let n_ff = cfg.n_ff_exp as usize;
         let n_ff_sh = cfg.n_ff_shexp as usize;
@@ -2332,6 +2541,8 @@ impl Qwen4Gpu {
                     mtp_kv_len: 0,
                     last_prompt_len: 0,
                     last_used_tick: 0,
+                    batch: true,
+                    agent: String::new(),
                 });
             }
             // Allocate lightweight extra recurrent anchors (`~123 MiB` each in FP16 GDN, `0 B` extra KV!)
@@ -2375,6 +2586,7 @@ impl Qwen4Gpu {
                 has_mtp: false,
                 has_df2: false,
                 is_periodic: false,
+                pinned: false,
                 last_used_tick: 0,
                 i_gdn,
                 i_gconv,
@@ -2456,6 +2668,10 @@ impl Qwen4Gpu {
             live_bank_idx: None,
             live_restored_len: 0,
             restored_exact_pred: None,
+            request_batch: false,
+            anchor_points: Vec::new(),
+            request_agent: String::new(),
+            yield_any: false,
             restored_exact_logits: None,
             gpu_kv_tokens: Vec::new(),
             gpu_mtp_kv_tokens: Vec::new(),
@@ -2471,6 +2687,9 @@ impl Qwen4Gpu {
             scratch_res_in: Vec::with_capacity(m_cap * hc_dim),
             scratch_ple_in: Vec::with_capacity(m_cap * ple_dim),
             cancel_flag: None,
+            yield_probe: None,
+            yields_taken: 0,
+            yields_unacked: 0,
             ple_io_secs: 0.0,
             elide_barriers: true,
         };
@@ -2493,6 +2712,8 @@ impl Qwen4Gpu {
             b.mtp_kv_len = 0;
             b.last_prompt_len = 0;
             b.last_used_tick = 0;
+            b.batch = true;
+            b.agent.clear();
         }
         for ps in &mut self.prefix_slots {
             ps.bank = AnchorBank::Unbanked;
@@ -2726,15 +2947,18 @@ impl Qwen4Gpu {
         }
     }
 
-    fn choose_anchor_slot(&mut self, target_bank: AnchorBank, len: usize) -> usize {
+    /// The slot a new anchor goes in; `None` only for a batch request whose every candidate belongs to an
+    /// interactive bank (`anchor_protected`): then the anchor isn't saved.
+    fn choose_anchor_slot(&mut self, target_bank: AnchorBank, len: usize) -> Option<usize> {
         if let Some(i) = self.prefix_slots.iter().position(|s| {
             s.bank == target_bank && s.tokens.len() == len && s.tokens[..] == self.tok_hist[..len]
         }) {
-            return i;
+            return Some(i);
         }
         if let Some(i) = self.prefix_slots.iter().position(|s| s.tokens.is_empty()) {
-            return i;
+            return Some(i);
         }
+        let views = self.bank_views();
         if self.banked() {
             let mut bank_counts = vec![0usize; self.attn_banks.len()];
             for s in &self.prefix_slots {
@@ -2749,7 +2973,9 @@ impl Qwen4Gpu {
             // and each conversation keeps fork points spread over its whole history (branches from older turns).
             if anchor_thinning() {
                 if let Some(i) = self.thinnest_anchor_in_fullest_bank(&bank_counts) {
-                    return i;
+                    if !self.anchor_protected(&self.prefix_slots[i], &views) {
+                        return Some(i);
+                    }
                 }
             }
             // Protect every active `AttentionBank`'s sole anchor by evicting from multi-anchor banks
@@ -2758,38 +2984,42 @@ impl Qwen4Gpu {
                 .prefix_slots
                 .iter()
                 .enumerate()
+                .filter(|(_, s)| !s.pinned && !self.anchor_protected(s, &views))
                 .filter(|(_, s)| match s.bank {
                     AnchorBank::Bank(bi) => bank_counts[bi] >= 2,
                     AnchorBank::PendingLive | AnchorBank::Unbanked => true,
                 })
                 .min_by_key(|(_, s)| (!s.is_periodic, s.last_used_tick))
             {
-                return best_i;
+                return Some(best_i);
             }
             return self
                 .prefix_slots
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, s)| s.last_used_tick)
+                .filter(|(_, s)| !self.anchor_protected(s, &views))
+                .min_by_key(|(_, s)| (s.pinned, s.last_used_tick))
                 .map(|(i, _)| i)
-                .unwrap_or(0);
+                .or_else(|| (!self.request_batch).then_some(0));
         }
-        self.prefix_slots
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, s)| (!s.is_periodic, s.last_used_tick))
-            .map(|(i, _)| i)
-            .unwrap_or_else(|| {
-                let s = self.next_prefix_evict % self.prefix_slots.len();
-                self.next_prefix_evict = (s + 1) % self.prefix_slots.len();
-                s
-            })
+        Some(
+            self.prefix_slots
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, s)| (s.pinned, !s.is_periodic, s.last_used_tick))
+                .map(|(i, _)| i)
+                .unwrap_or_else(|| {
+                    let s = self.next_prefix_evict % self.prefix_slots.len();
+                    self.next_prefix_evict = (s + 1) % self.prefix_slots.len();
+                    s
+                }),
+        )
     }
 
     /// Evict from the owner (a bank, or all `PendingLive` anchors counted as one provisional owner) holding the most
     /// anchors. Within it, old periodic anchors go before turn boundaries, and among those the one whose removal
     /// leaves the smallest span between its neighbours; the owner's latest prompt and latest turn are kept.
-    /// (With many agents, keeping fork points matters more than saving anchors often.)
+    /// (Astra's challenge, DESIGN-rebase-0.4.8.md: retention matters more than cadence.)
     fn thinnest_anchor_in_fullest_bank(&self, bank_counts: &[usize]) -> Option<usize> {
         let pending = self.prefix_slots.iter().filter(|s| !s.tokens.is_empty() && s.bank == AnchorBank::PendingLive).count();
         let fullest_bank = (0..bank_counts.len()).filter(|&b| bank_counts[b] >= 2).max_by_key(|&b| bank_counts[b]);
@@ -2814,13 +3044,15 @@ impl Qwen4Gpu {
                 let s = &self.prefix_slots[own[k].1];
                 ((!s.is_periodic, own[k + 1].0 - prev, s.last_used_tick), own[k].1)
             })
+            .filter(|&(_, i)| !self.prefix_slots[i].pinned)
             .min_by_key(|&(key, _)| key)
             .map(|(_, i)| i)
     }
-
     /// Lightweight mid-prefill recurrent anchor (~0.3 ms GPU->GPU copy, zero KV bank copy):
     /// bound to the prompt's `AttentionBank` once `save_prefix_ckpt` syncs at prompt end!
-    fn save_periodic_prefill_anchor(&mut self, gpu: &Gpu, with_mtp: bool) -> Result<()> {
+    /// `periodic`: a plain chunk-end anchor, thinned first; false for an anchor at a requested point
+    /// (`set_anchor_points`), which thinning keeps ahead of plain ones.
+    fn save_periodic_prefill_anchor(&mut self, gpu: &Gpu, with_mtp: bool, periodic: bool) -> Result<()> {
         let len = self.tok_hist.len();
         if len < 16 || self.prefix_slots.len() < 2 {
             return Ok(());
@@ -2841,7 +3073,9 @@ impl Qwen4Gpu {
         } else {
             AnchorBank::Unbanked
         };
-        let slot_idx = self.choose_anchor_slot(target_bank, len);
+        let Some(slot_idx) = self.choose_anchor_slot(target_bank, len) else {
+            return Ok(()); // a batch request: every slot holds an interactive conversation's anchor
+        };
         self.prefix_slots[slot_idx].tokens.clear();
         self.prefix_slots[slot_idx].exact_pred = None;
         self.prefix_slots[slot_idx].exact_logits = None;
@@ -2900,7 +3134,7 @@ impl Qwen4Gpu {
         ps.tokens.extend_from_slice(&self.tok_hist[..len]);
         ps.has_mtp = mtp_ok;
         ps.has_df2 = df2_ok;
-        ps.is_periodic = true;
+        ps.is_periodic = periodic;
         ps.last_used_tick = tick;
         ps.tail_base_slot = tail_base as u32;
         Ok(())
@@ -2936,6 +3170,7 @@ impl Qwen4Gpu {
 
         // 1. Select `(target_bank, sync_from)` for `attn_banks` (append-only delta copy on extensions,
         //    separate bank allocation on new agents or true branches so parent histories stay warm!).
+        let views = self.bank_views();
         let bank_plan: Option<(usize, usize)> = if self.banked() {
             // (a) Pure extension of an existing bank (`self.tok_hist` starts with `b.tokens`):
             let pure_ext = self
@@ -2943,11 +3178,16 @@ impl Qwen4Gpu {
                 .iter()
                 .enumerate()
                 .filter(|(_, b)| !b.tokens.is_empty() && b.tokens.len() <= len && self.tok_hist[..b.tokens.len()] == b.tokens[..])
+                .filter(|(i, _)| may_take_bank(self.request_batch, views[*i]))
                 .max_by_key(|(_, b)| (b.tokens.len(), b.last_used_tick))
                 .map(|(bi, b)| (bi, b.tokens.len()));
             if let Some(plan) = pure_ext {
                 Some(plan)
-            } else if let Some(bi) = self.live_bank_idx.filter(|&bi| {
+            } else if let Some(bi) = self
+                .live_bank_idx
+                .filter(|&bi| !self.pinned_bank(bi))
+                .filter(|&bi| may_take_bank(self.request_batch, views[bi]))
+                .filter(|&bi| {
                 let r = self.live_restored_len;
                 let b = &self.attn_banks[bi];
                 r >= 16
@@ -2960,31 +3200,12 @@ impl Qwen4Gpu {
                 Some((bi, self.live_restored_len))
             } else {
                 // (c) Brand-new conversation OR true branch from an older turn (`> 1024` tokens prior to bank tip):
-                //     allocate a free bank or evict the LRU bank (preferring `bi != live_bank_idx` so the parent stays intact!).
-                let bi = self
-                    .attn_banks
-                    .iter()
-                    .position(|b| b.tokens.is_empty())
-                    .or_else(|| {
-                        (self.attn_banks.len() > 1)
-                            .then(|| {
-                                self.attn_banks
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(i, _)| Some(*i) != self.live_bank_idx)
-                                    .min_by_key(|(_, b)| b.last_used_tick)
-                                    .map(|(i, _)| i)
-                            })
-                            .flatten()
-                    })
-                    .unwrap_or_else(|| {
-                        self.attn_banks
-                            .iter()
-                            .enumerate()
-                            .min_by_key(|(_, b)| b.last_used_tick)
-                            .map(|(i, _)| i)
-                            .unwrap_or(0)
-                    });
+                //     a free bank or the LRU one this request may take (`victim_bank`; the live bank last, so the
+                //     parent stays intact). A batch request that finds only interactive banks saves nothing.
+                let Some(bi) = victim_bank(&views, self.live_bank_idx, self.request_batch) else {
+                    eprintln!("Qwen4: batch request left the protected interactive banks alone; prompt not saved");
+                    return Ok(());
+                };
                 Some((bi, 0))
             }
         } else {
@@ -3026,7 +3247,10 @@ impl Qwen4Gpu {
             Some((bi, _)) => AnchorBank::Bank(bi),
             None => AnchorBank::Unbanked,
         };
-        let slot_idx = self.choose_anchor_slot(target_bank, len);
+        let Some(slot_idx) = self.choose_anchor_slot(target_bank, len) else {
+            eprintln!("Qwen4: batch request left the interactive anchors alone; prompt not saved");
+            return Ok(());
+        };
         self.prefix_slots[slot_idx].tokens.clear();
         self.prefix_slots[slot_idx].exact_pred = None;
         self.prefix_slots[slot_idx].exact_logits = None;
@@ -3112,6 +3336,8 @@ impl Qwen4Gpu {
                 bank.last_prompt_len = len;
             }
             bank.last_used_tick = tick;
+            bank.batch = self.request_batch;
+            bank.agent = self.request_agent.clone();
             self.live_bank_idx = Some(bi);
             self.live_restored_len = len;
 
@@ -3170,8 +3396,6 @@ impl Qwen4Gpu {
         self.best_prefix(prompt, need_mtp, false).map(|(_, l)| l).unwrap_or(0)
     }
 
-    /// Restore the longest valid cached prefix of `prompt` (`<= prompt.len()`, allowing `l == prompt.len()`
-    /// on exact prompt retries when prompt-end logits are cached), or cold-reset if no prefix matches.
     pub fn restore_prefix_or_reset(&mut self, gpu: &Gpu, prompt: &[u32], need_mtp: bool) -> Result<usize> {
         self.restore_prefix_or_reset_ex(gpu, prompt, need_mtp, false)
     }
@@ -3632,7 +3856,7 @@ impl Qwen4Gpu {
                 continue;
             }
 
-            let chunk_n = safe_idx_ring_chunk(pos, rem.min(chunk_cap));
+            let chunk_n = safe_idx_ring_chunk(pos, split_chunk(pos, rem, chunk_cap, &self.anchor_points));
             let slice = &prompt[off..off + chunk_n];
             let is_middle_chunk = off + chunk_n < prompt.len();
 
@@ -3664,7 +3888,7 @@ impl Qwen4Gpu {
                 if is_middle_chunk {
                     let next_off = off + chunk_n;
                     let next_rem = prompt.len() - next_off;
-                    let next_n = next_rem.min(chunk_cap);
+                    let next_n = split_chunk(pos + chunk_n, next_rem, chunk_cap, &self.anchor_points);
                     let next_slice = &prompt[next_off..next_off + next_n];
                     let mut pf_hist: Vec<u32> = tmp_hist[tmp_hist.len().saturating_sub(2)..].to_vec();
                     let mut next_rows = Vec::with_capacity(next_n * self.cfg.ple_n_heads as usize);
@@ -3707,12 +3931,24 @@ impl Qwen4Gpu {
             self.record_kv_written(pos, slice, with_mtp && self.has_mtp);
             pos += chunk_n;
             off += chunk_n;
-            if is_middle_chunk && pos.saturating_sub(last_periodic_pos) >= periodic_stride {
+            let at_point = self.anchor_points.contains(&pos);
+            if is_middle_chunk && (at_point || pos.saturating_sub(last_periodic_pos) >= periodic_stride) {
                 if with_mtp && self.has_mtp {
                     self.mtp_kv_len = pos as u32;
                 }
-                let _ = self.save_periodic_prefill_anchor(gpu, with_mtp && self.has_mtp);
+                let _ = self.save_periodic_prefill_anchor(gpu, with_mtp && self.has_mtp, !at_point);
                 last_periodic_pos = pos;
+            }
+            // Prefill yield (DESIGN-interleave §7): only at a chunk end, before any token is emitted, and only with a
+            // hard save acknowledgement; otherwise carry on. Resume restores exactly here, so chunk boundaries match.
+            if is_middle_chunk && self.should_yield(prompt.len() - off) {
+                match self.yield_save(gpu, with_mtp)? {
+                    Some(at) => {
+                        self.yields_taken += 1;
+                        return Err(Yielded { pos: at }.into());
+                    }
+                    None => self.yields_unacked += 1,
+                }
             }
         }
 
@@ -3737,6 +3973,133 @@ impl Qwen4Gpu {
         if let Some(ref mut pf) = self.prefill {
             pf.set_chunk_override(cap);
         }
+    }
+
+    /// Prefill yields on (`Some`) or off (`None`). See `Yielded`.
+    pub fn set_yield_probe(&mut self, probe: Option<YieldProbe>) {
+        self.yield_probe = probe;
+    }
+
+    /// Unpin every parked yield point that is a prefix of `prompt` (call before running or dropping a parked request).
+    pub fn release_park(&mut self, prompt: &[u32]) {
+        for a in &mut self.prefix_slots {
+            if a.pinned && a.tokens.len() <= prompt.len() && prompt[..a.tokens.len()] == a.tokens[..] {
+                a.pinned = false;
+            }
+        }
+    }
+
+    /// Every bank as eviction sees it, protection marked.
+    fn bank_views(&self) -> Vec<BankView> {
+        let mut v: Vec<BankView> = (0..self.attn_banks.len())
+            .map(|i| {
+                let b = &self.attn_banks[i];
+                BankView { empty: b.tokens.is_empty(), batch: b.batch, pinned: self.pinned_bank(i), tick: b.last_used_tick, protected: false }
+            })
+            .collect();
+        let keep = protected_banks(v.len());
+        mark_protected(&mut v, keep);
+        v
+    }
+
+    pub fn set_request_agent(&mut self, agent: &str) {
+        self.request_agent = agent.to_string();
+    }
+
+    /// The fixed openings (system, tools, a seat's preamble; never his words, see `opening_end`) of the `n` most
+    /// recently used interactive callers, for warming them after a restart. A warm-up caller `curl/warm-<name>` counts
+    /// as `<name>`. Most recent first.
+    pub fn openings(&self, n: usize, im_start: u32, system: u32) -> Vec<(String, Vec<u32>)> {
+        let name = |a: &str| a.strip_prefix("curl/warm-").unwrap_or(a).to_string();
+        let mut by: Vec<(String, Vec<&AttentionBank>)> = Vec::new();
+        let mut banks: Vec<&AttentionBank> = self.attn_banks.iter().filter(|b| !b.tokens.is_empty() && !b.batch && !b.agent.is_empty()).collect();
+        banks.sort_by_key(|b| std::cmp::Reverse(b.last_used_tick));
+        for b in banks {
+            let a = name(&b.agent);
+            match by.iter_mut().find(|(k, _)| *k == a) {
+                Some((_, v)) => v.push(b),
+                None => by.push((a, vec![b])),
+            }
+        }
+        by.into_iter()
+            .take(n)
+            .filter_map(|(a, v)| {
+                let t = &v[0].tokens;
+                let msgs: Vec<(usize, bool)> =
+                    t.iter().enumerate().filter(|&(_, &x)| x == im_start).map(|(i, _)| (i, t.get(i + 1) == Some(&system))).collect();
+                let lcp = v.get(1).map(|o| t.iter().zip(&o.tokens).take_while(|(x, y)| x == y).count());
+                opening_end(&msgs, lcp).map(|e| (a, t[..e].to_vec()))
+            })
+            .collect()
+    }
+
+    /// With a probe that lists only waiting interactive prompts: yield at the next chunk end if any is waiting.
+    pub fn set_yield_any(&mut self, any: bool) {
+        self.yield_any = any;
+    }
+
+    /// The longest prefix `ids` shares with any history bank (what the closest cached conversation can give it).
+    pub fn best_prefix_len(&self, ids: &[u32]) -> usize {
+        self.attn_banks.iter().map(|b| b.tokens.iter().zip(ids).take_while(|(a, b)| a == b).count()).max().unwrap_or(0)
+    }
+
+    /// Message starts in the next prompt where prefill should end a chunk and save an anchor (the server sets them
+    /// for interactive requests; empty leaves chunking exactly as before).
+    pub fn set_anchor_points(&mut self, points: Vec<usize>) {
+        self.anchor_points = points;
+    }
+
+    /// Marks the next request batch or interactive (the server sets it per request from `LUNATIC_BATCH_AGENTS`).
+    pub fn set_request_batch(&mut self, batch: bool) {
+        self.request_batch = batch;
+    }
+
+    /// An anchor a batch request must not evict: one bound to a bank an interactive request last wrote.
+    fn anchor_protected(&self, s: &PrefixSlot, views: &[BankView]) -> bool {
+        self.request_batch && !s.tokens.is_empty() && matches!(s.bank, AnchorBank::Bank(bi) if views[bi].protected)
+    }
+
+    fn pinned_bank(&self, bi: usize) -> bool {
+        self.prefix_slots.iter().any(|a| a.pinned && a.bank == AnchorBank::Bank(bi))
+    }
+
+    fn pinned_bank_count(&self) -> usize {
+        (0..self.attn_banks.len()).filter(|&bi| self.pinned_bank(bi)).count()
+    }
+
+    /// At a chunk end with `own_remaining` prompt tokens left: yield if some queued prompt has fewer uncached tokens by
+    /// the margin, and a bank is left for it (parked + running + one free <= banks).
+    fn should_yield(&self, own_remaining: usize) -> bool {
+        let Some(probe) = self.yield_probe.as_ref() else { return false };
+        if !self.banked() || self.pinned_bank_count() + 2 >= self.attn_banks.len() {
+            return false;
+        }
+        if self.yield_any {
+            return !probe().is_empty();
+        }
+        let margin = yield_margin();
+        probe().iter().any(|p| p.len() - self.reusable_prefix_len(p).min(p.len()) + margin < own_remaining)
+    }
+
+    /// Save the live prefix to a bank for a yield, with a hard acknowledgement: `Some(pos)` only if an anchor now
+    /// holds exactly `tok_hist` in a bank (with MTP state when MTP is in use), and that anchor is pinned.
+    fn yield_save(&mut self, gpu: &Gpu, with_mtp: bool) -> Result<Option<usize>> {
+        let len = self.tok_hist.len();
+        let need_mtp = with_mtp && self.has_mtp;
+        if need_mtp {
+            self.mtp_kv_len = len as u32;
+        }
+        self.save_prefix_ckpt_exact(gpu, with_mtp, None, None)?;
+        let ack = self.prefix_slots.iter().position(|a| {
+            matches!(a.bank, AnchorBank::Bank(_))
+                && a.tokens.len() == len
+                && a.tokens[..] == self.tok_hist[..len]
+                && (!need_mtp || a.has_mtp)
+        });
+        Ok(ack.map(|i| {
+            self.prefix_slots[i].pinned = true;
+            len
+        }))
     }
 
     pub fn set_cancel_flag(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
@@ -3778,7 +4141,7 @@ impl Qwen4Gpu {
         }
         let _ple_ka = self.ple_table.as_ref().map(|p| p.enter_active());
         let mut stats = SpecStats::default();
-        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
         let mut rng = sample.map(|(_, seed)| Rng::new(seed));
         let mut logits_buf = if !greedy { vec![0.0f32; self.cfg.vocab_size as usize] } else { Vec::new() };
 
@@ -4330,7 +4693,7 @@ impl Qwen4Gpu {
         sample: Option<(&SampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<usize> {
-        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
         let mut rng = sample.map(|(_, seed)| Rng::new(seed));
         let mut logits_buf = if !greedy { vec![0.0f32; self.cfg.vocab_size as usize] } else { Vec::new() };
         let (mut next_tok, total) = self.prefill_fast_mm(gpu, segs)?;
@@ -4816,7 +5179,7 @@ impl Qwen4Gpu {
         if prompt.is_empty() && !self.has_restored_exact() {
             bail!("empty prompt");
         }
-        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
         let has_pred_or_shadow = prediction_tokens.map(|p| !p.is_empty()).unwrap_or(false) || !shadow_views.is_empty();
         let can_verify = self.batch_m >= 2 && self.cmd_batch.is_some();
 

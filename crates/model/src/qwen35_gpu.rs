@@ -935,7 +935,7 @@ fn ends_burst(target: u32, proposal: Option<&u32>) -> bool {
 
 #[test]
 fn wave_point_proposals_preserve_target_distribution() {
-    let cfg = SampleCfg { temp: 0.5, top_k: 3, top_p: 1.0, min_p: 0.05 };
+    let cfg = SampleCfg { temp: 0.5, top_k: 3, top_p: 1.0, min_p: 0.05, presence_penalty: 0.0 };
     // After temperature and truncation p=(4/7, 2/7, 1/7, 0).
     for draft in [0, 2, 3] {
         let mut sampler = WaveSampler {
@@ -2821,7 +2821,7 @@ impl Qwen35Gpu {
         if suffix.is_empty() || max_new == 0 {
             return Ok(0);
         }
-        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
         let mut rng = sample.map(|(_, seed)| Rng::new(seed));
         let mut logits_buf = if !greedy { vec![0.0f32; self.cfg.vocab_size as usize] } else { Vec::new() };
         let pos0 = self.tok_hist.len() as u32;
@@ -3150,7 +3150,7 @@ impl Qwen35Gpu {
         sample: Option<(&SampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<usize> {
-        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
+        let greedy = sample.map(|(sc, _)| sc.is_greedy()).unwrap_or(true);
         let mut rng = sample.map(|(_, seed)| Rng::new(seed));
         let mut logits_buf = if !greedy { vec![0.0f32; self.cfg.vocab_size as usize] } else { Vec::new() };
         let (mut next_tok, total) = self.prefill_fast_mm(gpu, segs, !greedy)?;

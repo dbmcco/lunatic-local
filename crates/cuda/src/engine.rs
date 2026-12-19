@@ -123,6 +123,13 @@ enum Rank1Ack {
     Err(String),
 }
 
+/// Speculative width for a requested draft depth. usize::MAX means "as deep as the batch allows" and must not
+/// wrap: (usize::MAX + 1) is 0 in a release build, which clamped batch_m to 1, made k_max 0, loaded the MTP head
+/// and then never drafted - a lane that advertised mtp+burst at 70 tok/s while --n-draft 1 measured 76.
+fn draft_batch_m(n_draft: usize) -> usize {
+    if n_draft == 0 { 1 } else { n_draft.saturating_add(1).min(4) }
+}
+
 pub struct Tp2Inkling {
     rank0: InklingCuda,
     cmd_tx: mpsc::SyncSender<Rank1Cmd>,
@@ -1841,7 +1848,7 @@ impl CudaEngine {
         devices_spec: Option<&str>,
     ) -> Result<Self> {
         let load_mtp = n_draft > 0;
-        let batch_m = if load_mtp { n_draft.saturating_add(1).min(4) } else { 1 };
+        let batch_m = draft_batch_m(n_draft);
         if pp_size <= 1 {
             let devs = resolve_tp_devices(tp_size, devices_spec)?;
             if tp_size == 1 {
@@ -1880,7 +1887,7 @@ impl CudaEngine {
         ple_pref: PleModePref,
     ) -> Result<Self> {
         let load_mtp = n_draft > 0;
-        let batch_m = if load_mtp { n_draft.saturating_add(1).min(4) } else { 1 };
+        let batch_m = draft_batch_m(n_draft);
         let stage_devs = vec![vec![dev; tp_size]; pp_size];
         let bundle = Qwen4Cuda::open_pp_tp(
             &stage_devs, g, sc, ctx_len, chunk, batch_m, ple_path, ple_pref, load_mtp,
@@ -1929,7 +1936,7 @@ impl CudaEngine {
         ple_pref: PleModePref,
     ) -> Result<Self> {
         let load_mtp = n_draft > 0;
-        let batch_m = if load_mtp { n_draft.saturating_add(1).min(4) } else { 1 };
+        let batch_m = draft_batch_m(n_draft);
         let (r0, r1, comm) =
             Qwen4Cuda::open_tp2([dev, dev], g, sc, ctx_len, chunk, batch_m, ple_path, ple_pref, load_mtp)?;
         Ok(Self::Qwen4Tp2(Box::new(Tp2Qwen4::spawn(r0, r1, comm, n_draft))))
@@ -3603,5 +3610,20 @@ impl Drop for Tp2Qwen4Hf {
             // Worker is wedged; detach it instead of joining unconditionally.
             self.worker.take();
         }
+    }
+}
+
+#[cfg(test)]
+mod draft_width_tests {
+    use super::draft_batch_m;
+    #[test]
+    fn unlimited_draft_depth_does_not_wrap_to_zero() {
+        // usize::MAX is the documented "as deep as the batch allows" request, so it must give the widest batch and
+        // not 1. It used to wrap: (usize::MAX + 1).min(4) == 0, batch_m clamped to 1, k_max 0, drafting dead.
+        assert_eq!(draft_batch_m(usize::MAX), 4);
+        assert_eq!(draft_batch_m(0), 1);
+        assert_eq!(draft_batch_m(1), 2);
+        assert_eq!(draft_batch_m(3), 4);
+        assert_eq!(draft_batch_m(9), 4);
     }
 }
