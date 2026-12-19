@@ -2,6 +2,14 @@
 // active token count; recorded dispatches never bake in a cache position.
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
+#if QTYPE == 12 && (OP == 5 || OP == 6 || OP == 10 || OP == 12) && \
+    (LUNATIC_HAS_NAX || GLIMMER_REQUEST_MPP) && __METAL_VERSION__ >= 400 && defined(__HAVE_TENSOR__)
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#define GLIMMER_MPP 1
+#else
+#define GLIMMER_MPP 0
+#endif
 using namespace metal;
 struct Frame { uint pos, n; };
 struct Params { uint k, m, ring, window; float eps, theta, scale, cap; };
@@ -151,15 +159,30 @@ inline float4 unpack4(device const uchar *block, uint offset) {
 }
 #endif
 
+#if QTYPE == 12
+// The low and high nibbles of 32 consecutive bytes encode two 32-wide
+// groups. Decode their six-bit scale/min pairs together, without divergence.
+inline void q4_pair(device const uchar *block, uint pair,
+                    thread float2 &scale, thread float2 &bias) {
+    float2 dm = float2(*reinterpret_cast<device const half2 *>(block));
+    device const uchar2 *s = reinterpret_cast<device const uchar2 *>(block+4);
+    uint2 a = uint2(s[pair%2]), b = uint2(s[2+pair%2]), c = uint2(s[4+pair%2]);
+    uint2 d = pair<2 ? a&63u : (c&15u) | ((a>>6)<<4);
+    uint2 z = pair<2 ? b&63u : (c>>4) | ((b>>6)<<4);
+    scale = dm.x * float2(d);
+    bias = dm.y * float2(z);
+}
+#endif
+
 #if OP == 0
-// Eight rows per threadgroup. Q3_K and grouped IQ use two SIMD groups of four rows;
-// splitting each 16-value subblock over two lanes balances the 26-block K.
+// Eight rows per threadgroup. Q3_K, Q4_K and grouped IQ use two SIMD
+// groups of four rows to reuse each activation across four dot products.
 kernel void main0(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
                   device float *out [[buffer(2)]], constant Frame &f [[buffer(3)]],
                   constant Params &p [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
-    constexpr uint rows=(QTYPE==11 || IQ_GROUPED) ? 4 : 2;
-    constexpr uint lanes=(QTYPE==11 || IQ_GROUPED) ? 16 : 8;
+    constexpr uint rows=(QTYPE==11 || QTYPE==12 || IQ_GROUPED) ? 4 : 2;
+    constexpr uint lanes=rows*4;
     uint row = group.x * 8 + sg*rows;
     uint t = p.ring ? f.n-1 : group.y;
     if (row >= p.m) return;
@@ -170,6 +193,12 @@ kernel void main0(device const uchar *w [[buffer(0)]], device const float *x [[b
 #if QTYPE == 10
       uint col=(lane%4)*8, half_idx=(lane/4)%2;
       device const float4 *v=reinterpret_cast<device const float4 *>(x+t*p.k+b*256+half_idx*128+col);
+#elif QTYPE == 12
+      // Two blocks per SIMD group divide both 26- and 78-block FFN rows exactly.
+      uint plane=(lane/4)%4, col=(lane%4)*8;
+      device const float4 *v=reinterpret_cast<device const float4 *>(x+t*p.k+b*256+plane*64+col);
+      // Factor the minimum correction out of the per-weight dot products.
+      float2 vsum=float2(dot(v[0]+v[1],float4(1)),dot(v[8]+v[9],float4(1)));
 #elif IQ_GROUPED
       uint sub=lane%16;
       device const float4 *v=reinterpret_cast<device const float4 *>(x+t*p.k+b*256+sub*16);
@@ -183,6 +212,8 @@ kernel void main0(device const uchar *w [[buffer(0)]], device const float *x [[b
 #endif
       #pragma unroll
       for (uint r=0; r<rows; ++r) {
+        // A Q4_K vocabulary head can end with only two rows in this group.
+        if (QTYPE==12 && row+r>=p.m) continue;
         device const uchar *block = w + ulong((row+r) * nb + b) * BLOCK_BYTES;
 #if QTYPE == 10
         // One eight-byte load supplies all four 2-bit planes.
@@ -218,7 +249,15 @@ kernel void main0(device const uchar *w [[buffer(0)]], device const float *x [[b
             acc.y+=dot(float4(as_type<uchar4>(high))-4.f,v[u+32]);
         }
         sums[r]+=dot(acc,scales);
-#elif QTYPE == 12 || QTYPE == 13
+#elif QTYPE == 12
+        float2 scale,bias;
+        q4_pair(block,plane,scale,bias);
+        uint2 codes=*reinterpret_cast<device const uint2 *>(block+16+plane*32+col);
+        uint2 lo=codes&0x0f0f0f0fu, hi=(codes>>4)&0x0f0f0f0fu;
+        float2 acc=float2(dot(float4(as_type<uchar4>(lo.x)),v[0])+dot(float4(as_type<uchar4>(lo.y)),v[1]),
+                          dot(float4(as_type<uchar4>(hi.x)),v[8])+dot(float4(as_type<uchar4>(hi.y)),v[9]));
+        sums[r]+=dot(acc,scale)-dot(vsum,bias);
+#elif QTYPE == 13
         float2 dm = float2(*reinterpret_cast<device const half2 *>(block));
         device const uchar *s = block + 4;
         // Q4_K and Q5_K share eight six-bit scales and minima.
@@ -231,17 +270,14 @@ kernel void main0(device const uchar *w [[buffer(0)]], device const float *x [[b
             d = (hi & 15u) | ((uint2(s[a-4], s[a-3]) >> 6) << 4);
             z = (hi >> 4) | ((uint2(s[a], s[a+1]) >> 6) << 4);
         }
-        constexpr uint base=QTYPE==13 ? 48 : 16;
-        device const uchar4 *codes = reinterpret_cast<device const uchar4 *>(block + base + pair * 32 + j);
+        device const uchar4 *codes = reinterpret_cast<device const uchar4 *>(block + 48 + pair * 32 + j);
         #pragma unroll
         for (uint u = 0; u < 4; ++u) {
             uchar4 q = codes[u];
             uchar4 low=q&uchar(15), high=q>>4;
-#if QTYPE == 13
             uint msb=(*reinterpret_cast<device const uint *>(block+16+j+4*u))>>a;
             low |= as_type<uchar4>((msb&0x01010101u)<<4);
             high |= as_type<uchar4>((msb&0x02020202u)<<3);
-#endif
             float4 lo = float4(low) * (dm.x * d.x) - dm.y * z.x;
             float4 hi = float4(high) * (dm.x * d.y) - dm.y * z.y;
             sums[r] += dot(lo, v[u]) + dot(hi, v[u+8]);
@@ -263,30 +299,65 @@ kernel void main0(device const uchar *w [[buffer(0)]], device const float *x [[b
             // Metal implementation to avoid overflow in saturated logits.
             if (p.cap > 0) val = p.cap * tanh(clamp(val / p.cap, -10.f, 10.f));
         }
-        if (lane == 0) out[group.y*p.m + row+r] = val;
+        if (lane == 0 && row+r < p.m) out[group.y*p.m + row+r] = val;
     }
 }
 #elif OP == 5 || OP == 6 || OP == 10 || OP == 12
-// Short verifiers use one SIMD group for 8x16 or 16x32 outputs and load
-// activations directly from CHUNK-padded scratch. Longer prefill tiles
+// Short verifiers produce 8x16 or 16x32 outputs and load activations
+// directly from CHUNK-padded scratch. Longer prefill tiles
 // share activations across SIMD groups. Padding never enters KV.
-kernel void main0(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
+// Metal tensor inputs require a non-const element type. X is read only.
+kernel void main0(device const uchar *w [[buffer(0)]], device float *x [[buffer(1)]],
                   device float *out [[buffer(2)]], constant Frame &f [[buffer(3)]],
                   constant Params &p [[buffer(4)]], uint2 g [[threadgroup_position_in_grid]],
                   uint i [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     constexpr bool small=OP==10 || OP==12;
     constexpr uint tile=OP==12 ? 16 : OP==6 ? 64 : 32;
-    constexpr uint ks=OP==10 ? 16 : 32;
-    constexpr uint cols=small ? tile/8 : 2;
+    constexpr uint ks=(QTYPE==12 && small) ? 64 : OP==10 ? 16 : 32;
+    constexpr uint cols=small && QTYPE!=12 ? tile/8 : 2;
     constexpr uint rows=tile/16;
     constexpr uint groups=tile/(cols*8);
     threadgroup float sw[tile*ks], sx[small ? 1 : tile*32];
     uint tr=(sg/groups)*rows*8, wr=(sg%groups)*cols*8;
+#if GLIMMER_MPP
+    // W[M,K] x X[N,K]^T. Keep both inputs and the accumulator in FP32.
+    // Short verifiers have private per-SIMD scratch, not a workgroup barrier.
+    constexpr int M=cols*8, N=rows*8, K=ks;
+    constexpr auto desc=mpp::tensor_ops::matmul2d_descriptor(
+        M,N,K,false,true,false,mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    mpp::tensor_ops::matmul2d<desc,execution_simdgroup> op;
+    using Tile=tensor<threadgroup float,dextents<int32_t,2>,tensor_inline>;
+#if OP == 10 || OP == 12
+    using Input=tensor<device float,dextents<int32_t,2>,tensor_inline>;
+#else
+    using Input=Tile;
+#endif
+    auto acc=op.get_destination_cooperative_tensor<Tile,Input,float>();
+    #pragma unroll
+    for(uint16_t j=0;j<acc.get_capacity();++j)
+        if(acc.is_valid_element(j)) acc[j]=0.f;
+#else
     simdgroup_float8x8 acc[rows][cols];
     for (uint a=0;a<rows;++a) for (uint b=0;b<cols;++b)
         acc[a][b]=make_filled_simdgroup_matrix<float,8,8>(0.f);
+#endif
     for (uint k=0;k<p.k;k+=ks) {
         if(small) simdgroup_barrier(mem_flags::mem_threadgroup);
+#if QTYPE == 12 && (OP == 10 || OP == 12)
+        // Each SIMD group stages both planes for 16 output rows. The
+        // 16-token verifier uses two groups with disjoint scratch ranges.
+        uint row=g.x*tile+i/2, col=(i%2)*16, pair=(k/64)%4;
+        device const uchar *block=w+ulong(row*(p.k/256)+k/256)*BLOCK_BYTES;
+        float2 scale,bias;
+        q4_pair(block,pair,scale,bias);
+        uint4 codes=*reinterpret_cast<device const uint4 *>(block+16+pair*32+col);
+        #pragma unroll
+        for(uint a=0;a<4;++a) {
+            threadgroup float4 *dst=reinterpret_cast<threadgroup float4 *>(sw+(i/2)*64+col+4*a);
+            dst[0]=float4(as_type<uchar4>(codes[a]&0x0f0f0f0fu))*scale.x-bias.x;
+            dst[8]=float4(as_type<uchar4>((codes[a]>>4)&0x0f0f0f0fu))*scale.y-bias.y;
+        }
+#else
         #pragma unroll
         for (uint halfTile=0;halfTile<(small?2:1);++halfTile) {
             uint ix=i+halfTile*32;
@@ -318,8 +389,18 @@ kernel void main0(device const uchar *w [[buffer(0)]], device const float *x [[b
             if(!small) *reinterpret_cast<threadgroup float4 *>(sx+i*8+a*4)=token<f.n ? *reinterpret_cast<device const float4 *>(x+token*p.k+k+col+a*4) : float4(0);
         }
         }
+#endif
         if(small) simdgroup_barrier(mem_flags::mem_threadgroup);
         else threadgroup_barrier(mem_flags::mem_threadgroup);
+#if GLIMMER_MPP
+        auto weights=Tile(sw+wr*ks,dextents<int32_t,2>(K,M),array<int32_t,2>{1,K});
+#if OP == 10 || OP == 12
+        auto inputs=Input(x+(g.y*tile+tr)*p.k+k,dextents<int32_t,2>(K,N),array<int32_t,2>{1,int(p.k)});
+#else
+        auto inputs=Input(sx+tr*ks,dextents<int32_t,2>(K,N),array<int32_t,2>{1,K});
+#endif
+        op.run(weights,inputs,acc);
+#else
         #pragma unroll
         for (uint j0=0;j0<ks;j0+=8) {
             simdgroup_float8x8 mx[rows],mw[cols];
@@ -332,9 +413,22 @@ kernel void main0(device const uchar *w [[buffer(0)]], device const float *x [[b
             for (uint a=0;a<rows;++a) for (uint b=0;b<cols;++b)
                 simdgroup_multiply_accumulate(acc[a][b],mx[a],mw[b],acc[a][b]);
         }
+#endif
     }
+#if GLIMMER_MPP
+    #pragma unroll
+    for(uint16_t j=0;j<acc.get_capacity();++j) {
+        if(acc.is_valid_element(j)) {
+            auto coord=acc.get_multidimensional_index(j);
+            uint t=g.y*tile+tr+uint(coord[0]);
+            uint row=g.x*tile+wr+uint(coord[1]);
+            if(t<f.n) out[t*p.m+row]=acc[j];
+        }
+    }
+#else
     for (uint a=0;a<rows;++a) for (uint b=0;b<cols;++b)
         simdgroup_store(acc[a][b],out+(g.y*tile+tr+a*8)*p.m+g.x*tile+wr+b*8,p.m);
+#endif
 }
 #elif OP == 1 || OP == 7
 // Pre-norm or fused post-norm + residual. 256 threads per token.
