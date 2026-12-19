@@ -331,3 +331,23 @@ dbmlinux does not have; Intel XMX/Whisper ASR duplicates what msgvault does else
 NemotronDecision dialects only matter if the model changes; the RDNA/Glimmer perf work is AMD. `LUNATIC_QWEN4_TOP_K`
 was measured dead upstream-side by us (4 of 8 experts already nonsense) and stays off.
 
+
+## 8. The parked test work
+
+`test/qwen4-prefill-parity-tests` (e34f3f6) holds what was in the dirty tree: 329 lines added to
+`crates/model/tests/qwen4_q4km.rs` for a 3-shard all-quants parity case, and `crates/kernels/tests/qwen4_mm_tiles.rs`,
+a synthetic prefill GEMM parity test across N-tile boundaries.
+
+Neither is on `main`, and neither was loosened to get it there:
+
+- the `q4km.rs` additions are written against v0.4.3's test harness, which upstream has since rebuilt (its own
+  all-quants and `eval_logits_batch` parity tests now live there), so they need rewriting against the new harness, not
+  a merge;
+- `qwen4_mm_tiles.rs` **fails on v0.5.10**: fused HC_UP_MIX is off the f32 reference by 5.0e-3 for Q4_K and up to
+  5.6e-3 for Q6_K at N=128, against a bound the test author set for Q8 (2.3e-4). The error is identical at N=64 and
+  N=70 for Q4_K, so it is f16 accumulation in the coarser quant, not tile-boundary corruption. The right fix is a
+  per-format bound with a stated basis, which is a calibration decision, not a silent widening.
+
+`wip/qwen4-prefill-all-barriers` (94d26b4) keeps the single env-var line that was dirty: `LUNATIC_PF_ALL_BARRIERS`
+forces a fence on every prefill dispatch. Diagnostic only, off by default, never to be merged as a fix.
+
