@@ -140,3 +140,31 @@ comparison, which is what the 16:07 note said it needed.
 
 No rollback. The lane answers normally; the one real defect stays the slow first turn in a new conversation, which is
 engine-side and tracked outside the soak.
+
+## 16. S6c finding, 20 Dec 18:07 ET - the soak is clean, but the port halved prefill
+
+Nothing crashed: as of 18:07 the lane has been the same process since the 08:27 restart, 0 panics, health ok, and the
+gone=1 lines are the python-httpx caller walking away at about five seconds.
+
+What is not clean is throughput, and it was measured today against the log's own history. Prefill rate
+(prompt_tokens - cached_tokens)/first_ms, split at the 12:24 ET cutover on 19 Dec, requests with >=1000 new tokens:
+
+| prompt size | before, export8 | after, the port |
+|---|---|---|
+| 2-4k | 809 tok/s (n=219) | 328 (n=78) |
+| 4-8k | 831 (n=323) | 384 (n=117) |
+| 8-16k | 781 (n=782) | 437 (n=97) |
+| 16-33k | 776 (n=429) | 459 (n=18) |
+
+Daily prefill medians: 15-18 Dec 667/700/735/761 tok/s, 19 Dec 373, 20 Dec 370. A cold 11k-token turn now takes 30-38 s
+to first token where it took about 15.
+
+Ruled out on the live lane: anchors (anchored and plain callers both read at 285-325 tok/s), the gateway hop, machine
+contention, cache configuration, and our gemv_kq exact-parity gate (the old binary never had that path).
+
+Open: crates/model/src/qwen4_gpu.rs:4356 caps segmented sub-batches at 512 tokens for bit-identical decision parity,
+against PF_CHUNK = 2048 on the ordinary prefill path; and upstream e1c9acc rewrote the Q8/KQ GEMV dispatch. A separate
+agent (Claude Code, herdr w69:pT) is working the root cause; this section is the evidence it starts from.
+
+**Rollback is on the table and stays there:** ex8v is the old binary and one tag switch away. The gate at 08:29 ET on
+21 Dec should not be treated as automatic until this is either fixed or the rollback is taken.
