@@ -1584,12 +1584,35 @@ fn build_decision_answer(q: &DecisionQuestion, probs: Vec<f64>) -> DecisionAnswe
 /// Execute all questions in a decision request against the loaded `Engine`.
 /// Primes the shared `state`/`input` prefix once on prefix-caching engines (`Qwen4`, `Flint`),
 /// then evaluates multiple text questions in one segmented forward sweep when supported (or single-pass per question).
+/// Locked form: the queue calls this from inside a request that already owns the engine, so a
+/// decision never takes the lock outside the queue and can never be blocked by one.
+pub fn evaluate_decisions_locked(
+    eng: &mut crate::Engine,
+    input: &DecisionInput,
+    questions: &[DecisionQuestion],
+    is_systemone_err: bool,
+) -> Result<EvalMetrics, DecisionErr> {
+    evaluate_decisions_body(eng, input, questions, is_systemone_err)
+}
+
+/// Unlocked wrapper for the HTTP decision routes, which have no request in the queue.
 pub fn evaluate_decisions(
     engine: &SharedEngine,
     input: &DecisionInput,
     questions: &[DecisionQuestion],
     is_systemone_err: bool,
 ) -> Result<EvalMetrics, DecisionErr> {
+    let mut eng = engine.lock().unwrap_or_else(|p| p.into_inner());
+    evaluate_decisions_body(&mut eng, input, questions, is_systemone_err)
+}
+
+fn evaluate_decisions_body(
+    eng: &mut crate::Engine,
+    input: &DecisionInput,
+    questions: &[DecisionQuestion],
+    is_systemone_err: bool,
+) -> Result<EvalMetrics, DecisionErr> {
+
     let mk_err = |st: StatusCode, msg: String| {
         if is_systemone_err {
             DecisionErr::systemone_bad(st, msg)
@@ -1599,15 +1622,7 @@ pub fn evaluate_decisions(
     };
 
     let has_box = questions.iter().any(|q| matches!(q.kind, QuestionKind::Box { .. }));
-    let mut eng = match engine.lock() {
-        Ok(g) => g,
-        Err(_) => {
-            return Err(mk_err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "engine unavailable: a previous request panicked while holding the engine lock".into(),
-            ))
-        }
-    };
+
     if (!input.images.is_empty() || has_box) && !eng.supports_vision() {
         return Err(mk_err(
             StatusCode::UNPROCESSABLE_ENTITY,
