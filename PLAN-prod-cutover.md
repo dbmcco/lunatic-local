@@ -96,6 +96,11 @@ from launch (qsc warm), banner unchanged: metal4 (mtp+burst+f16gdn), vision=mmpr
 - the rollback path was exercised for real: ex8v ran the old binary, served the same prompt identically, and prod went
   back on. The rollback is tested now, not just documented.
 
+**Soak clock, corrected 20:07 ET.** It started at 12:25, then restarted four times for measurement and diagnosis
+(13:26 and 13:52 for the reasoning work, 19:18 and 19:33 for the bank-growth experiment). The clock that counts is the
+last restart, **19:33 ET**, so S6d opens at 19:35 ET on 20 Dec, not 12:25. Soak from 19:33 to 20:07: 21 requests,
+21 done, 10 gone=1 (callers walking away, not the lane dropping work), 0 re-queued, 0 cancelled, 0 errors.
+
 **Soak started 12:25 ET (UTC-05:00).** S6c runs to 12:25 tomorrow; S6d prunes after it, and the worktrees keep the
 rollback binary until then.
 
