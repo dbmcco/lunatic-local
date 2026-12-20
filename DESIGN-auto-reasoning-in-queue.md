@@ -50,3 +50,39 @@ At the **head of the queue, inside the request's own turn**, before the assistan
 
 The decision itself - one Boolean noul over the conversation, threshold 0.2 set from sixty real turns - is unchanged.
 This is where it runs, and who owns it, not what it asks.
+
+## Escalation instead of prediction
+
+Added 20 Dec 08:12 ET, after watching a companion turn churn: her seat was pinned at high, so a
+"make me a picture" turn paid a thinking span, then a tool call, then a gateway `504 upstream-timeout`, then retried with
+another thinking span, and by turn twelve she was still grepping her own knowledge base for a proposal that never
+existed. Predicting "does this need thinking" up front would not have helped - the first attempt was simple, and the
+thing that went wrong was the *outcome*.
+
+So the default path is not a prediction. It is:
+
+1. **Every turn runs fast first** - `none`, no thinking span.
+2. **Escalate on evidence, not on guesswork.** A turn escalates to `high` and runs exactly once more when the outcome
+   says it did not land:
+   - the answer came back empty, or stopped before any content with a non-content finish reason;
+   - a tool call or tool result came back as an error, including an upstream or gateway failure the caller marks
+     retryable;
+   - a requested artifact is missing - an image call that returned no image, a file write that produced no file;
+   - the caller explicitly asks for a retry.
+3. **The retry is cheap and honest.** It reuses the same queued slot, so the prefix is already cached and only the
+   assistant turn is re-rendered at `high`. It happens once; a second failure is reported as a failure, not escalated
+   again.
+4. **Every turn's line says which attempt it was and why it escalated**, so "she thought about that one" has a reason
+   attached instead of a guess.
+
+### What this does to the earlier decision
+
+The calibrated noul is no longer the lane default. It stays available: a caller can ask for `auto` and get the
+prediction, and the threshold work stands. But the default is the cheaper, more truthful rule - start fast, escalate
+when the first attempt fails. A decision can only guess; an outcome knows.
+
+### The turn that produced this
+
+For the record, the turn that prompted it: companion seat on the gateway, thinking pinned high, turn twelve, 15m23s in
+- a "make a picture" request had already spent a thinking span, hit `gateway 504 upstream-timeout retryable=true`, and
+was grepping for a proposal that came from her own earlier message rather than from anything he asked.
