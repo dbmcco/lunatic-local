@@ -105,6 +105,12 @@ last restart, **19:33 ET**, so S6d opens at 19:35 ET on 20 Dec, not 12:25. Soak 
 rollback binary until then.
 
 - [x] S6c 24 h soak started 19:33, restarted twice for fixes (auto decision 21:57, threshold 22:06). **The gate that counts is 08:29 ET on 21 Dec** - Avery restarted the lane at 08:27 ET on 20 Dec (one word, prod --reasoning-effort none). Checks: 20:07 clean, 22:07 clean, 00:07 clean (78 req, 73 done, 32 gone = caller budget, 0 requeued, 0 errors), **02:07 clean** (40 req, 39 done, 16 gone - 13 at prefill, 3 mid-reply - abandoned at 4.0 s median and 7.4 s max, the caller 3-4 s budget rather than the lane: the 23 that finished ran at 73.2 tok/s median), **04:07 clean** (2 req, 3 done, 1 gone at 3.4 s, 2 finished at 31.2 tok/s median, n too small to say more). No panic line in the file; same process since 22:06 ET (started_ms 1797735980451).: his chat, a companion turn, an image request, a Paia batch call; read runs/lunatic/server.log
+  - **20 Dec 18:34 and 18:50 ET (UTC-05:00): two more restarts, on Braydon's word, for a context-depth measurement.**
+    18:34 prod binary at `--ctx 524288 --slots 4`, 18:50 back to `serve_default.sh prod` (131072 x 8, pid 22222,
+    started_ms 1797810648324). Same binary, same env. During the 524k run 20 `python-httpx` requests were dropped
+    waiting behind the measurement's long batch prefills: the measurement's doing, not the lane's. By this plan's own
+    rule a restart moves the gate, so **the gate is 18:52 ET on 21 Dec unless Braydon says the 08:29 one stands**.
+    Do not start S6d before then.
 - [ ] S6d prune the 13 remaining worktrees, one line each already in the note's ledger
 
 ---
