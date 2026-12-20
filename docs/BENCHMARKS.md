@@ -900,6 +900,25 @@ For a [high-reuse function rename](../recipes/flint-v1.1/flint-v1.1-m4-16gb.md#w
 - **Multi-Chunk Prefill & UMA Oversubscription Optimizations:**
   Skips unread final-layer (`blk.39`) `Q`/FA2/256-expert MoE work on middle prefill chunks, deduplicates repeated per-chunk Layer-1 PLE n-gram rows in L1 with overlapped next-chunk `MADV_WILLNEED` / NVMe prefetch (plus automatic `exFAT` random-read filesystem warning), and slices oversized `.qsc` sidecars into `256 MiB` decayed-hotness `MTLResidencySet` windows on 16–36 GiB Macs.
 
+### Qwen4-35B-A3B on Apple M2 Ultra (60-core GPU, 192 GB UMA) — measured on `0.5.10`
+
+[@gutelius reported](https://github.com/lunaroute/lunatic-local/issues/102) these results on a **prompt-echo task**
+(listing handler names), not free-form prose. Setup: macOS 26.7.4, one model and client at a time,
+greedy decoding, `LUNATIC_SUFFIX=0`, `--ctx 32768 --slots 1`. Cold = unique prompt; warm = exact repeat.
+
+| Qwen4-35B-A3B checkpoint | Prompt tokens | Cold prefill | Cold decode | Warm decode |
+|---|---:|---:|---:|---:|
+| Stock UD-IQ4_XS, inline MTP | 782 | 845 ms | 92.7 tok/s | — |
+| Stock UD-IQ4_XS, inline MTP | 22,142 | 19.1 s | 94.4 tok/s | — |
+| Cyber IQ4_XS, no MTP | 22,142 | 17.8–18.1 s | 74.3 tok/s | 74.8 tok/s |
+| Cyber IQ4_XS, external MTP | 22,142 | 18.7–18.8 s | 90.8 tok/s | **92.5 tok/s** |
+
+On the same Cyber checkpoint, the external MTP head improved warm decode by **24%** but increased cold
+prefill time. The separate `--no-draft` run reached 66.9 tok/s. In the `lunatic-local bench` matvec
+microbenchmark, composed bandwidth was 385.4 GB/s for stock (`IQ4_XS` kernels: 427.5 GB/s) and 425.0 GB/s
+for Cyber. See the [M2 Ultra recipe](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-m2-ultra.md) for checkpoint
+links, Metal head discovery, memory budgets, accuracy and observed greedy output differences.
+
 ## Development & Testing
 
 ```bash
