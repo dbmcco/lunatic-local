@@ -248,6 +248,9 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                 {
                     continue;
                 }
+                if model.arch == "nemochonk" && target_id.starts_with("apple") && opts.slots != 1 {
+                    continue;
+                }
                 for quant in model.quants {
                     if !quant.hardware_ids.contains(&target_id) {
                         continue;
@@ -1336,6 +1339,29 @@ mod tests {
         assert_eq!(nv.status, FitStatus::TooLarge);
         let multi_slot = ProbeOptions { slots: 2, ..opts };
         assert!(!evaluate_fit(&host, &multi_slot).iter().any(|e| e.model.arch == "muse-glimmer"));
+    }
+
+    #[test]
+    fn mac_128gb_fits_nemochonk() {
+        let host = mock_mac(128.0, 107.5);
+        let entries = evaluate_fit(&host, &ProbeOptions { ctx: 32_768, ..Default::default() });
+        let nc = entries
+            .iter()
+            .find(|e| e.model.id == "nemochonk-nano-95b-a7b")
+            .expect("missing NemoChonk on 128 GiB Apple Silicon");
+        assert!(nc.status.runnable());
+        assert!(nc.quant.recommended);
+    }
+
+    #[test]
+    fn mac_64gb_too_small_for_nemochonk() {
+        let host = mock_mac(64.0, 48.0);
+        let entries = evaluate_fit(&host, &ProbeOptions { show_all: true, ctx: 32_768, ..Default::default() });
+        let nc = entries
+            .iter()
+            .find(|e| e.model.id == "nemochonk-nano-95b-a7b")
+            .expect("expected NemoChonk entry when show_all=true");
+        assert!(!nc.status.runnable());
     }
 
     #[test]

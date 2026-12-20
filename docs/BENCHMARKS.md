@@ -118,6 +118,27 @@ Additional M4 Max feature measurements on official `INT4-Q4_K`:
   - *Cold document prefix* (one-time ~1,500-token prefill included): `Q = 8` yes/no questions dropped from `11,508.7 ms` to `9,230.1 ms` (**1.25x**, max prob delta `1e-6`, `0.0` reverse-order delta); `Q = 16` dropped from `13,571.4 ms` to `10,726.1 ms` (**1.27x**, max delta `1.07e-4`, `0.0` reverse-order delta).
   - *Warm cached prefix* (isolating batched question suffix scoring): `Q = 8` dropped from `1,921.5 ms` to `1,381.2 ms` (**1.39x**, max delta `2e-6`, `0.0` reverse-order delta); `Q = 16` dropped from `3,815.3 ms` to `2,745.7 ms` (**1.39x**, max delta `3.5e-5`, `0.0` reverse-order delta).
 
+### NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano) on Apple Silicon
+
+Native Metal 4 / Metal 3 backend reading Mistral's 7 consolidated safetensors files directly (no conversion step), using MXFP4 routed experts, MXFP8 dense projections, `fp8_ds_mla` sparse KV cache, built-in depth-3 MTP speculative decoding, strip-mined prefill (`chunk=512`), and Metal 4 `RecordedCmd` replay. Requires **`>= 96 GiB`** unified memory. See the [Apple Silicon recipe](../recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-apple-silicon.md) for build and serving instructions.
+
+Measured directly on **Apple M4 Max (128 GiB UMA, macOS 27.2)**, `--chunk 512`, `recorded=true`, `kv=fp8_ds_mla`, `w=mxfp4+mxfp8`:
+
+| Benchmark | Result | Notes |
+|---|---:|---|
+| Model load | **19.60–25.29 s** | `36.08 s` on cold 64K NIAH; `weights=51.93 GiB`, `total_alloc=52.89 GiB` @ 32K ctx / `53.51 GiB` @ 128K ctx (`info`: `53.52 GiB`) |
+| `pp512` prefill | **701.9 tok/s** | median of 3 (`729.33 / 730.62 / 729.48 ms`), 3.45× vs `chunk=128` baseline (`203.4 tok/s`) |
+| `pp2048` prefill | **597.9 tok/s** | median of 3 (`3,425.35 / 3,426.32 / 3,425.42 ms`) |
+| `pp4096` prefill | **535.7 tok/s** | median of 3 (`7,578.52 / 7,646.16 / 7,958.87 ms`, peak `540.5 tok/s`) |
+| `tg256` adaptive MTP | **39.9 tok/s** | median of 3 (`39.9 / 39.9 / 40.2`), `1.74 tok/verify` (`108/197`, `146` rounds), `draft=4.99 ms/rnd`, `verify=38.72 ms/rnd` (+10.2% vs plain) |
+| `tg256` plain `M=1` | **36.2 tok/s** | 100% token-exact 256-token SHA-256 parity (`a10b7f683ca09f96...`) across `recorded`, `plain M=1`, `NO_RECORD=1`, `MPP=0`, and `MPP=1` |
+| Agentic warm TTFT (4K → 64K) | **204.3–217.5 ms** | `99.7–100.0%` prefix-cache hit (`38.1×` @ 4K, `165.3×` @ 16K, `342.1×` @ 32K, `753.3×` @ 64K; cold `402.8 tok/s` / `162.6 s` @ 64K) |
+| NIAH `32,768` / `65,536` tokens | **exact pass** | `"73918426"` recalled verbatim (`71.0 s` TTFT @ 32K, `141.3 s` TTFT @ 64K, `--ctx 131072`) |
+
+Hardware note: Metal 4 MPP paths in `OP 10`/`OP 12` follow the `SUB_M=16, SUB_N=16` and `(N, M)` coordinate conventions for Apple10 (M5 NAX), but M5 hardware has not been benchmarked here.
+
+Configuration notes: the Metal loader validates the checkpoint profile before allocating (`head_dim == 256` when FP8 DSA KV cache is enabled, one MoE MTP layer, FP8 indexer and latent RMSNorm enabled) and honors `moe.shortcut_moe_pos1` and `dsa.fp8_kv_cache` when disabled. `--slots` must be `1` for NemoChonk; `info` honors `--chunk` and reports the full workspace budget (`53.52 GiB` at `--ctx 131072 --chunk 512`, matching the measured `53.51 GiB` runtime allocation).
+
 #### Measure single-stream Glimmer on M5 Max
 
 Use the same target and assistant for all trials. Run on an idle, plugged-in Mac with no other model servers. The script starts and stops each loopback server, warms it up, then measures **prose and counting separately**. It compares plain greedy, adaptive DFlash-2, and an experimental configuration with both matrix acceleration and timed drafting. Pass `--baseline /path/to/v0.5.10/lunatic-local` to use an older binary for the plain run.
