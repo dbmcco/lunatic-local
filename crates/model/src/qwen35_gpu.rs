@@ -935,7 +935,7 @@ fn ends_burst(target: u32, proposal: Option<&u32>) -> bool {
 
 #[test]
 fn wave_point_proposals_preserve_target_distribution() {
-    let cfg = SampleCfg { temp: 0.5, top_k: 3, top_p: 1.0, min_p: 0.05, presence_penalty: 0.0 };
+    let cfg = SampleCfg { temp: 0.5, top_k: 3, top_p: 1.0, min_p: 0.05 };
     // After temperature and truncation p=(4/7, 2/7, 1/7, 0).
     for draft in [0, 2, 3] {
         let mut sampler = WaveSampler {

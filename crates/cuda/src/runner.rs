@@ -70,6 +70,8 @@ pub const FP8_FA_KEY_TILE: usize = 64;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CudaOpts {
     pub load_mtp: bool,
+    /// Explicitly allow 4-bit RTN instead of MXFP8 for Qwen4 HF FP8 experts.
+    pub qwen4_nvfp4_moe: bool,
     pub fp8_dense_in: bool,
     pub mxfp8_wo: bool,
     pub fp8_unembed: bool,
@@ -88,6 +90,7 @@ impl CudaOpts {
             .map_or(true, |v| v != "0" && v.to_ascii_lowercase() != "false");
         Self {
             load_mtp,
+            qwen4_nvfp4_moe: env_flag("LUNATIC_QWEN4_NVFP4_MOE"),
             fp8_dense_in: !bf16,
             mxfp8_wo: !wo_bf16,
             fp8_unembed: !bf16,
@@ -101,6 +104,7 @@ impl CudaOpts {
     pub fn bf16(load_mtp: bool) -> Self {
         Self {
             load_mtp,
+            qwen4_nvfp4_moe: env_flag("LUNATIC_QWEN4_NVFP4_MOE"),
             fp8_dense_in: false,
             mxfp8_wo: false,
             fp8_unembed: false,
@@ -1081,6 +1085,7 @@ impl InklingCuda {
             chunk,
             CudaOpts {
                 load_mtp,
+                qwen4_nvfp4_moe: false,
                 fp8_dense_in: false,
                 mxfp8_wo: false,
                 fp8_unembed,
@@ -5843,7 +5848,7 @@ fn xorshift_f64(state: &mut u64) -> f64 {
     ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 11) as f64) / (1u64 << 53) as f64
 }
 
-pub(crate) fn sample_host_logits(logits: &[f32], cfg: &CudaSampleCfg, rng: &mut u64) -> u32 {
+pub fn sample_host_logits(logits: &[f32], cfg: &CudaSampleCfg, rng: &mut u64) -> u32 {
     if cfg.temp <= 0.0 {
         return logits
             .iter()

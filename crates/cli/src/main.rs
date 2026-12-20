@@ -34,8 +34,8 @@ fn usage() -> ! {
   lunatic-local probe [--ctx N] [--slots N] [--type llm|asr] [--all] [--json]
   lunatic-local catalog [--hardware <id>] [--type llm|asr] [--model <name>] [--all-quants] [--json]
   lunatic-local serve <model.gguf | ckpt_dir> [--host <ip>] [--port N] [--ctx N] [--slots N] [--reasoning-effort <level>] ...
-  lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--mode verbatim|clean] [--quant q4_1|...] [--device N]
-  lunatic-local info <model.gguf | nemochonk_dir> [--ctx N] [--slots N] [--tp 1|2]
+  lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--mode verbatim|clean] [--quant q4_1|...] [--device N|cpu]
+  lunatic-local info <model.gguf | nemochonk_dir> [--ctx N] [--slots N] [--tp 1|2|4]
   lunatic-local sidecar build <model.gguf> [--align N]
   lunatic-local bench <model.gguf> [--iters N]
 
@@ -77,6 +77,15 @@ fn main() -> Result<()> {
     let bf16 = args.iter().any(|a| a == "--bf16");
     let kv_bf16 = args.iter().any(|a| a == "--kv-bf16");
     let kv_fp8 = args.iter().any(|a| a == "--kv-fp8");
+    if args.iter().any(|a| a == "--nvfp4-moe") {
+        // Set before creating any worker threads, like the other CUDA overrides.
+        unsafe { std::env::set_var("LUNATIC_QWEN4_NVFP4_MOE", "1") };
+    }
+    let kv_q8 = args.iter().any(|a| a == "--kv-q8");
+    if kv_q8 {
+        // FIXME: Audit that the environment access only happens in single-threaded code.
+        unsafe { std::env::set_var("LUNATIC_GLIMMER_KV_Q8", "1") };
+    }
     if let Some(ple) = flag_str("--ple") {
         // FIXME: Audit that the environment access only happens in single-threaded code.
         unsafe { std::env::set_var("LUNATIC_PLE_PATH", ple) };
@@ -210,7 +219,8 @@ fn main() -> Result<()> {
             if glimmer::matches(&g) {
                 let draft = flag_str("--draft");
                 let path = draft.as_deref().map(Path::new).filter(|_| !no_draft && flag_opt("--n-draft") != Some(0));
-                return glimmer::info(&g, flag("--ctx", 8192), flag("--slots", 1), path);
+                let tp = flag("--tp", 1).max(1) as u32;
+                return glimmer::info(&g, flag("--ctx", 8192), flag("--slots", 1), path, tp);
             }
             let hp = lunatic_local::budget::Hparams::from_model(&g)?;
             let ctx = flag("--ctx", 8192) as u32;
@@ -373,14 +383,14 @@ fn main() -> Result<()> {
                 .with_context(|| format!("invalid --host IP address '{host_str}'"))?;
             let port = flag("--port", 8080);
             let bind_addr = std::net::SocketAddr::new(host_ip, port as u16);
-            #[cfg(any(feature = "cuda", feature = "vulkan"))]
+            #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
             {
                 let quant_opt = flag_str("--quant");
                 if let Some(info) = lunatic_asr::inspect_model(model_path)? {
-                    let device = flag_str("--device").map(|s| s.parse::<usize>()).transpose()?;
+                    let device = flag_str("--device");
                     let mode = flag_str("--mode").unwrap_or_else(|| "verbatim".into());
                     let max_tokens = flag("--max-tokens", 448) as usize;
-                    let engine = lunatic_asr::AsrEngine::load(model_path, quant_opt.as_deref(), device)?;
+                    let engine = lunatic_local::asr::load_engine(model_path, quant_opt.as_deref(), device.as_deref())?;
                     return lunatic_local::asr_http::serve_asr_http(bind_addr, info.name, engine, mode, max_tokens);
                 }
             }
@@ -418,9 +428,9 @@ fn main() -> Result<()> {
                 if !model_path.is_dir() {
                     let g = gguf::Gguf::open(model_path)?;
                     if glimmer::matches(&g) {
-                        anyhow::ensure!(!kv_fp8 && !kv_bf16 && !bf16, "Glimmer supports IQ2_XS and K-quants with FP16 KV");
+                        anyhow::ensure!(!kv_fp8 && !kv_bf16 && !bf16, "Glimmer supports GGUF quants (IQ2..Q8_0) with FP16 or --kv-q8 KV");
                         let path = draft.as_deref().map(Path::new).filter(|_| n_draft != 0);
-                        glimmer::info(&g, ctx, flag("--slots", 1), path)?;
+                        glimmer::info(&g, ctx, flag("--slots", 1), path, tp as u32)?;
                     } else {
                         open_or_build(&g, DEFAULT_SIDECAR_ALIGN)?;
                     }
@@ -449,7 +459,7 @@ fn main() -> Result<()> {
             );
             tokio_main(bind_addr, default_effort, engine)?;
         }
-        #[cfg(any(feature = "cuda", feature = "vulkan"))]
+        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
         Some("transcribe") => {
             use lunatic_local::asr_http::run_stdin_jsonl;
             let model_dir = Path::new(positional.get(1).context("model directory required")?);
@@ -458,8 +468,8 @@ fn main() -> Result<()> {
             let task = lunatic_asr::Task::from_str(&flag_str("--task").unwrap_or_else(|| "transcribe".into()))?;
             let quant_opt = flag_str("--quant");
             let max_tokens = flag("--max-tokens", 448) as usize;
-            let device = flag_str("--device").map(|s| s.parse::<usize>()).transpose()?;
-            let mut engine = lunatic_asr::AsrEngine::load(model_dir, quant_opt.as_deref(), device)?;
+            let device = flag_str("--device");
+            let mut engine = lunatic_local::asr::load_engine(model_dir, quant_opt.as_deref(), device.as_deref())?;
             if args.iter().any(|a| a == "--stdin-jsonl") {
                 run_stdin_jsonl(&mut engine, lang.as_deref(), &mode, max_tokens)?;
             } else {

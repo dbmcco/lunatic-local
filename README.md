@@ -42,7 +42,11 @@
 | **Apple M4 Max (Metal 4)** | Nemotron-3-Nano-4B (`Q8_0` Burst) | **292 tok/s** decode · **1,536 tok/s** prefill | **3.51× `llama.cpp`** (`83 tok/s`) · **1.17–1.24× `mlx-lm`** prefill |
 | **Apple M4 Max (Metal 4)** | `/v1/systemone` multi-question decisions | **194 ms** (`Q=5`) · **93.3%** Decision-8B | **3.5–5.0× faster** than sequential (bit-identical, `BAT = 100.0`) |
 | **Apple M4 (16 GB, Metal 4)** | Qwen3.5-4B (`IQ4_XS`) · Hy-MT3-1.8B (`Q4_K_M`) | **96.2 GB/s** · **278 tok/s** batched translate | **99.8%** of M4's physical DRAM ceiling (`96.4 GB/s`) |
-| **NVIDIA RTX 5090 (CUDA)** | Qwen4-35B-A3B (`DFlash2`) | **1,130 tok/s** `c=1` · **6,511 tok/s** `c=64` | Zero `cuBLAS` / `NCCL` · 64-stream batched speculative decode |
+| **NVIDIA RTX PRO 6000 (CUDA)** | [Muse Glimmer 1.5 30B (`NVFP4` + `DFlash-2`)](recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000.md) | **408–454 / 714–772 / 175–184 tok/s** (`code`/`copy`/`prose`) · **12,968 tok/s** prefill (`14.83 s` `128K` TTFT) · **37–43 ms** warm `32K` TTFT (`475–524 tok/s`) · **1,624 tok/s** `BurstEdit` · **1M ctx** (`274 tok/s`) | Beats Meta **`muse-inference` (`cuda-nvfp4-text` + Helion)** by **+23.5%** `code`, **+37–43%** `copy`, **+6.4%** `prose`, **+8–27%** cold TTFT (`512..128K`, `-1.50 s` @ `128K`), **+32.4%** `128K` decode & **4.28×** warm TTFT |
+| **NVIDIA RTX 5090 (CUDA)** | Qwen4-35B-A3B ([HF NVFP4](recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5090.md#choosing-expert-precision-for-hf-checkpoints) + `DFlash2`) | **1,130 tok/s** `c=1` · **6,511 tok/s** `c=64` | Zero `cuBLAS` / `NCCL` · 64-stream batched speculative decode |
+| **NVIDIA RTX 5090 (CUDA)** | [Muse Glimmer 1.5 30B (`NVFP4` + `DFlash-2` tree)](recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md) | **`522 tok/s`** code decode (`n=512`) · **499 / 260 / 726 tok/s** (`code`/`prose`/`copy` e2e) · **13.2k tok/s** prefill (`6.7k` @ `128K`) · **1M ctx** (`27.94 GiB`) | Beats RTX 3090 Q4_K tree (`394–402` TP=1, `502` TP=2) by up to **+30%**; `24/24` greedy parity |
+| **NVIDIA RTX 3090 (CUDA)** | Muse Glimmer 1.5 30B (`Q4_K` + DFlash-2, `TP=1\|2\|4`) | **394.4 / 502.4 / 530.1 tok/s** DFlash-2 decode (code prompt, `n-gen=512`, median of 3) · **1,604 / 2,572 / 2,826 tok/s** pp512 (median of 5) | PCIe x16, 350 W cards. Separate 420 W RTX 3090: **402.4 tok/s** TP=1. No NVLink, `cuBLAS` or `NCCL`. [RTX 3090 recipe](recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx3090.md) · [Benchmarks](docs/BENCHMARKS.md#glimmer-cuda) |
+| **Intel Arc B390 (Vulkan)** | [Muse Glimmer 1.5 30B INT4](recipes/glimmer-1.5-arc-b390.md) · source-only Xe harness | **14.17 tok/s** DFlash-2 · **6.55 tok/s** plain | Merge sort, 16 input / 64 output; [60-run comparison and limits](docs/BENCHMARKS.md#muse-glimmer-15-30b-int4-on-arc-b390) |
 | **Intel Arc B390 (Vulkan)** | Decode bandwidth · Qwen3.6 / Flint burst | **103.5 GB/s** · **73–108 tok/s** | **1.26× `llama.cpp`** (`82 GB/s`) · **2.2–2.4×** over plain decode |
 | **AMD RDNA 3.5 (Vulkan)** | Inkling-2-Mini (`UD-IQ4_XS`, 890M) | **657 tok/s** prefill · **24.6–127 tok/s** decode | **3.0× `llama.cpp` ROCm/Vulkan** prefill (`218–232 tok/s`) · **1.56–1.77×** cold decode |
 | **AMD RDNA 3.5 (Vulkan)** | Muse Glimmer 1.5 30B (`Q4_K` + DFlash-2, 890M) | **137.9 tok/s** prefill · **18.57 tok/s** DFlash-2 (`5.34` M=1) | **93.17% of raw DRAM ceiling** (`73.70 / 79.10 GB/s`, `94.15%` verify) · **3.50×** over M=1 |
@@ -149,17 +153,18 @@ Have your agent read **[AGENTS.md](AGENTS.md)** (also bundled inside every relea
 
 | Category | Model Families |
 |---|---|
-| **LLMs & Vision (VLMs)** | Mistral 5 Nano (`nemochonk`, NemoChonk-Nano-95B-A7B on RTX PRO 6000), Qwen 4 (`qwen4exp`), Qwen 3.5 / 3.6 / 3.8 Dense & MoE, NVIDIA Nemotron 3 / 3.5 Hybrid (Nano-4B, Lightning-30B-A3B, Super-120B-A12B), RecursiveSI Flint v1.1, Inkling-2-Mini, Muse Glimmer 1.5 30B *(Metal & Vulkan RDNA 3.5 + DFlash-2)* — with native `mmproj` Vision across Metal, CUDA &amp; Vulkan |
+| **LLMs & Vision (VLMs)** | Mistral 5 Nano (`nemochonk`, NemoChonk-Nano-95B-A7B on RTX PRO 6000), Qwen 4 (`qwen4exp`), Qwen 3.5 / 3.6 / 3.8 Dense & MoE, NVIDIA Nemotron 3 / 3.5 Hybrid (Nano-4B, Lightning-30B-A3B, Super-120B-A12B), RecursiveSI Flint v1.1, Inkling-2-Mini, Muse Glimmer 1.5 30B *(CUDA `sm_120a`/`sm_86`, Metal & Vulkan RDNA 3.5 / Intel Xe + DFlash-2)* — with native `mmproj` Vision across Metal, CUDA &amp; Vulkan |
 | **Text Translation** | Tencent **Hy-MT3-1.8B** (`hunyuan-dense`, native Apple Silicon Metal + opt-in `LUNATIC_HY_BATCH=16` concurrent batching) |
 | **Calibrated Decisions** | Dedicated NVIDIA Nemotron-3.5-Decision-8B (`mistral3` bidirectional encoder) **or** reuse any loaded LLM above via `/v1/systemone` &amp; `/v1/decisions` with shared prefix caching (no second model needed) |
-| **Speech-to-Text (ASR)** | Cohere Transcribe 2.0 (w/ cross-attention DTW word timestamps + CJK), NVIDIA Nemotron 3.5 ASR Streaming 0.6B, **NVIDIA Nemotron-3.5-Transcribe-30B-A4B** *(CUDA SpeechLM, transcribe &amp; translate)*, OpenAI Whisper Large v3 / v3-Turbo (transcribe &amp; translate) |
+| **Speech-to-Text (ASR)** | Cohere Transcribe 2.0 (w/ cross-attention DTW word timestamps + CJK; **Nano also on x86_64 CPU** with AVX2/FMA/AVX-512 dispatch), NVIDIA Nemotron 3.5 ASR Streaming 0.6B, **NVIDIA Nemotron-3.5-Transcribe-30B-A4B** *(CUDA SpeechLM, transcribe &amp; translate)*, OpenAI Whisper Large v3 / v3-Turbo (transcribe &amp; translate) |
 
 | Platform | Backend |
 |---|---|
 | **Apple Silicon (M1–M5+)** | Native **Metal 4** (macOS 26+) / **Metal 3** (macOS 15), UMA zero-copy, M5 NAX `matmul2d` |
-| **NVIDIA Blackwell & Ampere** | Native **CUDA** `sm_120a` (RTX PRO 6000 / 5090 / 5060 Ti), `sm_121a` (DGX Spark GB10 UMA), `sm_86` (RTX 3090 / A6000), `TP=1\|2\|8` |
+| **NVIDIA Blackwell & Ampere** | Native **CUDA** `sm_120a` (RTX PRO 6000 / 5090 / 5060 Ti), `sm_121a` (DGX Spark GB10 UMA), `sm_86` (RTX 3090 / A6000), `TP=1\|2\|4\|8` |
 | **AMD RDNA 3 / 3.5 / 4** | **Vulkan 1.3** `RADV` Wave32 WMMA + ACE (Radeon 890M, Strix Halo, discrete GPUs) |
 | **Intel Arc Xe2 / Xe3** | **Vulkan 1.3** `ANV` XMX CoopMat + `Q6KP` (Arc B390 / Panther Lake) |
+| **x86_64 CPU (Zen/Haswell+)** | Pure-Rust CPU ASR for Cohere Transcribe 2.0 Nano: AVX2/FMA + AVX-512 dispatch, scalar fallback (`--no-default-features --features cpu` or `--device cpu`) |
 
 ---
 
@@ -170,6 +175,9 @@ Embedding GPU Speech-to-Text directly inside a Rust desktop or server app (witho
 ```toml
 # macOS Apple Silicon (Metal; no Vulkan linked, MSL compiled at runtime)
 lunatic-asr = { git = "https://github.com/lunaroute/lunatic-local", tag = "v0.5.9", default-features = false, features = ["metal"] }
+
+# Linux x86_64 CPU only (Cohere Transcribe 2.0 Nano, no GPU features):
+# lunatic-asr = { git = "https://github.com/lunaroute/lunatic-local", default-features = false }
 ```
 
 ```rust

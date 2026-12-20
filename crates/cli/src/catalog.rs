@@ -41,6 +41,7 @@ pub enum BackendKind {
     Metal,
     Cuda,
     Vulkan,
+    Cpu,
 }
 
 impl BackendKind {
@@ -49,6 +50,7 @@ impl BackendKind {
             BackendKind::Metal => "metal",
             BackendKind::Cuda => "cuda",
             BackendKind::Vulkan => "vulkan",
+            BackendKind::Cpu => "cpu",
         }
     }
 
@@ -57,6 +59,7 @@ impl BackendKind {
             BackendKind::Metal => "Metal 3/4",
             BackendKind::Cuda => "CUDA",
             BackendKind::Vulkan => "Vulkan 1.3",
+            BackendKind::Cpu => "CPU",
         }
     }
 }
@@ -65,6 +68,7 @@ impl BackendKind {
 pub enum MemoryModel {
     Unified,
     Discrete,
+    SystemRam,
 }
 
 impl MemoryModel {
@@ -72,6 +76,7 @@ impl MemoryModel {
         match self {
             MemoryModel::Unified => "unified",
             MemoryModel::Discrete => "discrete",
+            MemoryModel::SystemRam => "system_ram",
         }
     }
 
@@ -79,6 +84,7 @@ impl MemoryModel {
         match self {
             MemoryModel::Unified => "Unified Memory (UMA)",
             MemoryModel::Discrete => "Discrete VRAM",
+            MemoryModel::SystemRam => "System RAM",
         }
     }
 }
@@ -134,12 +140,15 @@ const ALL_23_QSC: &str = "All 23 canonical .qsc formats: BF16, F16, F32, NVFP4, 
 
 pub const GLIMMER_SCRATCH_GIB: f64 = 1.0;
 
+// The general TP=1 engine remains available for mixed quantizations.
+const GLIMMER_MULTI_QUANT_HW: &[&str] = &["apple-silicon", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-ampere"];
+
 // AtomicChat results.json checkpoint sizes, not nominal bits per weight.
 const fn glimmer_profile(name: &'static str, weights_gib: f64) -> QuantEntry {
     QuantEntry {
         name, weights_gib, recommended: false, min_tp: 1,
-        hardware_ids: &["apple-silicon"],
-        notes: "AtomicChat; synthetic kernel tests only, full checkpoint unverified",
+        hardware_ids: GLIMMER_MULTI_QUANT_HW,
+        notes: "AtomicChat / Unsloth GGUF; single slot",
     }
 }
 
@@ -158,6 +167,19 @@ const ALL_HW: &[&str] = &[
     "amd-rdna-dgpu",
     "intel-arc",
 ];
+
+const ALL_HW_PLUS_CPU: &[&str] = &[
+    "apple-silicon",
+    "nvidia-blackwell",
+    "nvidia-dgx-spark",
+    "nvidia-ampere",
+    "amd-rdna-apu",
+    "amd-rdna-dgpu",
+    "intel-arc",
+    "x86-cpu",
+];
+
+const X86_CPU_HW: &[&str] = &["x86-cpu"];
 
 const CUDA_HW: &[&str] = &[
     "nvidia-blackwell",
@@ -214,8 +236,8 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
         os: "Linux x86_64",
         backend: BackendKind::Cuda,
         memory_model: MemoryModel::Discrete,
-        tp_modes: &[1, 2, 8],
-        summary: "W8A16 + bit-exact NVFP4->BF16 HMMA + IMMA.16832, PCIe/NVLink TP=1|2|8",
+        tp_modes: &[1, 2, 4, 8],
+        summary: "W8A16 + bit-exact NVFP4->BF16 HMMA + IMMA.16832, PCIe/NVLink TP=1|2|8, native Muse Glimmer Q4_K TP=1|2|4 + DFlash-2",
         all_formats_note: ALL_23_QSC,
     },
     HardwareTarget {
@@ -248,12 +270,39 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
         summary: "Vulkan ANV, 8x16x16 XMX CoopMat, explicit SIMD32, Q6KP screened LM head, XMX ViT and ASR (SIMD16 + SIMD32)",
         all_formats_note: ALL_23_QSC,
     },
+    HardwareTarget {
+        id: "x86-cpu",
+        name: "x86_64 CPU (AVX2/FMA, AVX-512 dispatch)",
+        os: "Linux / macOS x86_64",
+        backend: BackendKind::Cpu,
+        memory_model: MemoryModel::SystemRam,
+        tp_modes: &[1],
+        summary: "Pure-Rust CPU ASR for Cohere Transcribe 2.0 Nano: AVX2/FMA (Zen/Haswell+) with AVX-512 dispatch and scalar fallback",
+        all_formats_note: "Cohere Nano CPU presets: q4_0, q4_1, q5_0, q8_0, f16, bf16, hybrid (.asrc cache)",
+    },
 ];
 
 impl ModelSpec {
     pub fn supports_translate(&self) -> bool {
         self.id == "whisper-large-v3" || self.id == "nemotron-3.5-transcribe-30b-a4b"
     }
+}
+
+// Cohere Nano adds x86-cpu to the shared ASR presets plus runtime-only formats.
+const fn cohere_nano_presets([q4, q8, f16, hybrid]: [f64; 4]) -> [QuantEntry; 7] {
+    let base = QuantEntry {
+        name: "q4_1", weights_gib: q4, recommended: true, min_tp: 1,
+        hardware_ids: ALL_HW_PLUS_CPU, notes: "CLI and HTTP default",
+    };
+    [
+        base,
+        QuantEntry { name: "hybrid", weights_gib: hybrid, recommended: false, hardware_ids: ALL_HW_PLUS_CPU, notes: "Rust default: F16 encoder / Q8_0 decoder", ..base },
+        QuantEntry { name: "q8_0", weights_gib: q8, recommended: false, hardware_ids: ALL_HW_PLUS_CPU, notes: "8-bit", ..base },
+        QuantEntry { name: "f16", weights_gib: f16, recommended: false, hardware_ids: ALL_HW_PLUS_CPU, notes: "full FP16 weights", ..base },
+        QuantEntry { name: "q4_0", weights_gib: q4 * 0.95, recommended: false, min_tp: 1, hardware_ids: X86_CPU_HW, notes: "CPU runtime format" },
+        QuantEntry { name: "q5_0", weights_gib: q4 * 1.15, recommended: false, min_tp: 1, hardware_ids: X86_CPU_HW, notes: "CPU runtime format" },
+        QuantEntry { name: "bf16", weights_gib: f16, recommended: false, min_tp: 1, hardware_ids: X86_CPU_HW, notes: "CPU runtime format" },
+    ]
 }
 
 // Encoder-decoder profiles in GiB, before the per-model scratch allowance.
@@ -293,6 +342,15 @@ pub const MODELS: &[ModelSpec] = &[
                 min_tp: 1,
                 hardware_ids: CUDA_HW,
                 notes: "native FP4 MMA on Blackwell; HMMA on Ampere",
+            },
+            QuantEntry {
+                name: "MXFP8",
+                // 40 × 256 × 3 × 2048 × 512 routed weights: +14.06 GiB vs NVFP4.
+                weights_gib: 33.3,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: CUDA_HW,
+                notes: "HF FP8 experts rescaled to MXFP8; TP=1/2, host PLE, excludes optional draft",
             },
             QuantEntry {
                 name: "IQ4_XS",
@@ -603,14 +661,14 @@ pub const MODELS: &[ModelSpec] = &[
         fixed_gib: GLIMMER_SCRATCH_GIB,
         replicated_weight_frac: 0.0,
         supports_vision: false,
-        supports_tp: false,
-        features: "Native Metal & Vulkan RDNA 3.5/XMX, SWA-2048 + Global NoPE, DFlash-2 speculative decoding, text only",
+        supports_tp: true,
+        features: "CUDA Blackwell NVFP4 TP=1, RTX 3090 (sm_86) Q4_K TP=1|2|4, Metal and Vulkan RDNA 3.5/XMX; SWA-2048 + Global NoPE, DFlash-2, single-slot text only",
         quants: &[glimmer_profile("IQ2_XXS", 7.41), QuantEntry {
             name: "IQ2_XS",
             weights_gib: 8.12,
             recommended: false,
             min_tp: 1,
-            hardware_ids: &["apple-silicon"],
+            hardware_ids: GLIMMER_MULTI_QUANT_HW,
             notes: "AtomicChat IQ2_XS/Q2_K/Q4_K/Q5_K; single slot",
         },
         glimmer_profile("IQ2_S", 8.51),
@@ -623,7 +681,7 @@ pub const MODELS: &[ModelSpec] = &[
             weights_gib: 12.74,
             recommended: false,
             min_tp: 1,
-            hardware_ids: &["apple-silicon"],
+            hardware_ids: GLIMMER_MULTI_QUANT_HW,
             notes: "AtomicChat mixed Q3_K/Q4_K/Q5_K/Q6_K; single slot",
         },
         glimmer_profile("IQ4_XS", 14.18),
@@ -632,8 +690,16 @@ pub const MODELS: &[ModelSpec] = &[
             weights_gib: 14.61,
             recommended: true,
             min_tp: 1,
-            hardware_ids: &["apple-silicon", "amd-rdna-apu", "intel-arc-igpu"],
-            notes: "Meta QAD native INT4 GGUF (+1.88 GiB DFlash-2; verified on AMD Strix Point RDNA 3.5 @ 18.6 tok/s)",
+            hardware_ids: ALL_HW,
+            notes: "Meta QAD native INT4 GGUF (verified on AMD Strix Point RDNA 3.5 @ 18.6 tok/s and RTX 3090 CUDA TP=1|2|4)",
+        },
+        QuantEntry {
+            name: "NVFP4",
+            weights_gib: 15.24,
+            recommended: true,
+            min_tp: 1,
+            hardware_ids: CUDA_HW,
+            notes: "Meta QAT NVFP4 GGUF (unsloth/Muse-Glimmer-1.5-30B-GGUF + 1.75 GiB NVFP4 DFlash-2; Blackwell W4A4 FFN + W4A16 Attn)",
         },
         glimmer_profile("Q4_K_M", 15.78),
         glimmer_profile("Q5_K_M", 18.46),
@@ -915,8 +981,8 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "multilingual transcription, verbatim/clean modes",
-        quants: &speech_presets([0.25, 0.45, 0.85, 0.82]),
+        features: "multilingual transcription, verbatim/clean modes; x86_64 CPU",
+        quants: &cohere_nano_presets([0.25, 0.45, 0.85, 0.82]),
     },
     ModelSpec {
         id: "cohere-transcribe-2.0",
@@ -1061,7 +1127,8 @@ pub fn estimate_mem_gib(model: &ModelSpec, quant: &QuantEntry, ctx: u32, slots: 
         rep + sharded / tp
     };
     if model.arch == "muse-glimmer" {
-        return weights_per_gpu + glimmer_kv_gib(ctx, slots) + model.fixed_gib;
+        let kv_scale = if tp <= 1.0 { 1.0 } else { 0.5 }; // TP>=2 shards/replicates to 1 local KV head
+        return weights_per_gpu + glimmer_kv_gib(ctx, slots) * kv_scale + model.fixed_gib;
     }
     let kv_gib = (model.kv_bytes_per_tok * ctx as f64 * slots as f64 / GIB) / tp.min(2.0);
     let state_gib = (model.state_bytes_per_slot * slots as f64 / GIB) / tp.min(2.0);
@@ -1261,6 +1328,41 @@ mod tests {
     }
 
     #[test]
+    fn x86_cpu_catalog_lists_only_cohere_nano_formats() {
+        assert_eq!(MemoryModel::SystemRam.as_str(), "system_ram");
+        let filter = CatalogFilter {
+            hardware: Some("x86-cpu".into()),
+            kind: Some(ModelKind::Asr),
+            json: true,
+            ..Default::default()
+        };
+        let j = render_catalog(&filter).unwrap();
+        let v: Value = serde_json::from_str(&j).unwrap();
+        let hw = &v["hardware"][0];
+        assert_eq!(hw["id"], "x86-cpu");
+        assert_eq!(hw["memory_model"], "system_ram");
+        let rows = hw["models"]["asr"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "only Cohere Nano should be advertised on x86-cpu");
+        assert_eq!(rows[0]["id"], "cohere-transcribe-2.0-nano");
+        let qs = rows[0]["quantizations"].as_array().unwrap();
+        assert_eq!(qs.len(), 7);
+        let names: Vec<&str> = qs.iter().map(|q| q["name"].as_str().unwrap()).collect();
+        for want in ["q4_0", "q4_1", "q5_0", "q8_0", "f16", "bf16", "hybrid"] {
+            assert!(names.contains(&want), "missing {want}: {names:?}");
+        }
+        let text = render_catalog(&CatalogFilter {
+            hardware: Some("x86-cpu".into()),
+            kind: Some(ModelKind::Asr),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(text.contains("x86_64 CPU"));
+        assert!(text.contains("Cohere Transcribe 2.0 Nano"));
+        assert!(!text.contains("Whisper Large v3"));
+        assert!(!text.contains("Nemotron"));
+    }
+
+    #[test]
     fn catalog_json_is_valid_and_filters_work() {
         let j = render_catalog(&CatalogFilter {
             hardware: Some("apple-silicon".into()),
@@ -1285,6 +1387,13 @@ mod tests {
             let rendered: Value = serde_json::from_str(&render_catalog(&filter).unwrap()).unwrap();
             assert!(rendered["hardware"][0]["all_formats_note"].as_str().unwrap().contains(".asrc"));
             let rows = rendered["hardware"][0]["models"]["asr"].as_array().unwrap();
+            if hw.id == "x86-cpu" {
+                assert_eq!(rows.len(), 1, "x86-cpu");
+                assert_eq!(rows[0]["id"], "cohere-transcribe-2.0-nano");
+                assert_eq!(rows[0]["quantizations"].as_array().unwrap().len(), 7);
+                assert_eq!(rows[0]["supports_translate"], false);
+                continue;
+            }
             let expected = if CUDA_HW.contains(&hw.id) { 6 } else { 5 };
             assert_eq!(rows.len(), expected, "{}", hw.id);
             for row in rows {

@@ -4,6 +4,7 @@ pub mod asr_cache;
 pub mod blocks;
 pub mod burst_draft;
 pub mod cohere_asr;
+pub mod cohere_asr_cpu;
 #[cfg(feature = "vulkan")]
 pub mod cohere_asr_gpu;
 pub mod cohere_audio;
@@ -21,6 +22,8 @@ pub mod glimmer;
 pub mod glimmer_vk;
 #[cfg(feature = "vulkan")]
 pub mod flint_gpu;
+#[cfg(all(feature = "vulkan", target_os = "linux"))]
+pub mod glimmer_xe;
 #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
 pub mod glimmer_gpu;
 pub mod forward;

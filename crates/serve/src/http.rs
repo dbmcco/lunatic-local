@@ -683,8 +683,6 @@ pub fn sample_of(v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
     let raw_min_p = v.get("min_p").and_then(|t| t.as_f64()).unwrap_or(0.0) as f32;
     let min_p = if raw_min_p.is_finite() { raw_min_p.clamp(0.0, 1.0) } else { 0.0 };
     // OpenAI range; a presence penalty only means anything while sampling, and the greedy path returns before here.
-    let raw_pp = v.get("presence_penalty").and_then(|t| t.as_f64()).unwrap_or(0.0) as f32;
-    let presence_penalty = if raw_pp.is_finite() { raw_pp.clamp(-2.0, 2.0) } else { 0.0 };
     let seed = v
         .get("seed")
         .and_then(|s| s.as_u64().or_else(|| s.as_i64().map(|i| i as u64)))
@@ -694,7 +692,7 @@ pub fn sample_of(v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(1)
         });
-    Some((model::sample::SampleCfg { temp, top_k, top_p, min_p, presence_penalty }, seed))
+    Some((model::sample::SampleCfg { temp, top_k, top_p, min_p }, seed))
 }
 
 // ---- incremental UTF-8 decoder, stop matcher, and Qwen4 phase tracker ----
@@ -928,6 +926,14 @@ fn parse_prediction_text(v: Option<&Value>) -> Option<String> {
     None
 }
 
+fn automatic_shadow_source(messages: &[(String, String)]) -> Option<&str> {
+    messages
+        .iter()
+        .rev()
+        .find(|(role, content)| role != "assistant" && content.len() >= 96 && content.contains('\n'))
+        .map(|(_, content)| content.as_str())
+}
+
 /// Build lazy JSON-escaped and unified-diff shadow tokenizations for code/tool-edit prompts.
 fn build_shadow_views(
     tok: &tokenizer::Tokenizer,
@@ -946,32 +952,32 @@ fn build_shadow_views(
             }
         }
     }
-    // Check last multi-line user/tool message (capped at 16 KiB so shadow tokenization takes < 0.3 ms)
-    if let Some((_, last_txt)) = messages
-        .iter()
-        .rev()
-        .find(|(r, c)| r != "assistant" && c.len() >= 96 && c.contains('\n'))
-    {
-        let start = if last_txt.len() > 16384 {
-            let mut idx = last_txt.len() - 16384;
-            while idx < last_txt.len() && !last_txt.is_char_boundary(idx) {
-                idx += 1;
+    // Automatic prompt-derived views are lookup drafting and follow
+    // `LUNATIC_SUFFIX=0`. An explicit OpenAI `prediction` remains active.
+    if model::suffix::suffix_enabled() {
+        // Check last multi-line user/tool message (capped at 16 KiB so shadow tokenization takes < 0.3 ms)
+        if let Some(last_txt) = automatic_shadow_source(messages) {
+            let start = if last_txt.len() > 16384 {
+                let mut idx = last_txt.len() - 16384;
+                while idx < last_txt.len() && !last_txt.is_char_boundary(idx) {
+                    idx += 1;
+                }
+                idx
+            } else {
+                0
+            };
+            let slice = &last_txt[start..];
+            let esc = model::burst_draft::json_escape_shadow(slice);
+            if let Ok(t) = tok.encode(&esc) {
+                if !t.is_empty() {
+                    shadows.push(t);
+                }
             }
-            idx
-        } else {
-            0
-        };
-        let slice = &last_txt[start..];
-        let esc = model::burst_draft::json_escape_shadow(slice);
-        if let Ok(t) = tok.encode(&esc) {
-            if !t.is_empty() {
-                shadows.push(t);
-            }
-        }
-        let (plus, _) = model::burst_draft::diff_shadow_views(slice);
-        if let Ok(t) = tok.encode(&plus) {
-            if !t.is_empty() {
-                shadows.push(t);
+            let (plus, _) = model::burst_draft::diff_shadow_views(slice);
+            if let Ok(t) = tok.encode(&plus) {
+                if !t.is_empty() {
+                    shadows.push(t);
+                }
             }
         }
     }
@@ -1236,6 +1242,11 @@ pub fn prepare_prompt(
         effort.map(str::trim),
         Some("none") | Some("off") | Some("0") | Some("0.0")
     );
+    let glimmer_recipient_open = dialect == ModelDialect::Glimmer
+        && matches!(
+            effort.map(str::trim),
+            Some("low" | "medium" | "high" | "xhigh" | "max")
+        );
     let prompt = match dialect {
         ModelDialect::Inkling | ModelDialect::Mistral => unreachable!(),
         ModelDialect::NemotronDecision => {
@@ -1245,7 +1256,9 @@ pub fn prepare_prompt(
             ));
         }
         ModelDialect::Hunyuan => crate::Engine::render_chat_hunyuan(req.system.as_deref(), &req.messages),
-        ModelDialect::Glimmer => crate::Engine::render_chat_glimmer(req.system.as_deref(), &req.messages),
+        ModelDialect::Glimmer => {
+            crate::Engine::render_chat_glimmer_effort(req.system.as_deref(), &req.messages, effort)
+        }
         ModelDialect::Flint => crate::Engine::render_chat_flint_effort(req.system.as_deref(), &req.messages, effort),
         ModelDialect::Qwen => crate::Engine::render_chat_effort(req.system.as_deref(), &req.messages, effort),
     };
@@ -1260,7 +1273,12 @@ pub fn prepare_prompt(
     };
     let mut stops = vec![tok.eos()];
     if matches!(dialect, ModelDialect::Qwen | ModelDialect::Flint | ModelDialect::Glimmer | ModelDialect::Hunyuan) {
-        stops.extend_from_slice(extra_stops);
+        let skip_eom = glimmer_recipient_open.then(|| tok.special_id("<|eom|>")).flatten();
+        for &st in extra_stops {
+            if Some(st) != skip_eom {
+                stops.push(st);
+            }
+        }
     }
     let pred_text = parse_prediction_text(raw_body);
     let (prediction_tokens, shadow_views) = if mm.is_none() {
@@ -1272,7 +1290,7 @@ pub fn prepare_prompt(
         ids,
         mm,
         stops,
-        qwen4_thinking_open: dialect == ModelDialect::Qwen && !effort_off,
+        qwen4_thinking_open: (dialect == ModelDialect::Qwen && !effort_off) || glimmer_recipient_open,
         inkling_thinking_open: false,
         prediction_tokens,
         shadow_views,
@@ -1295,6 +1313,7 @@ struct Job {
     is_inkling: bool,
     inkling_thinking_open: bool,
     is_mistral: bool,
+    is_glimmer_recipient: bool,
 }
 
 /// The prompt the model saw, when the run reported it (an image contributes its own vision tokens), else the
@@ -1323,32 +1342,7 @@ mod seen_prompt_tests {
 }
 
 
-#[cfg(test)]
-mod presence_penalty_tests {
-    use super::sample_of;
 
-    fn cfg(v: serde_json::Value) -> f32 {
-        sample_of(&v).map(|(c, _)| c.presence_penalty).unwrap_or(-99.0)
-    }
-
-    #[test]
-    fn the_route_passes_a_presence_penalty_through() {
-        assert_eq!(cfg(serde_json::json!({"temperature": 0.7, "presence_penalty": 0.5})), 0.5);
-        assert_eq!(cfg(serde_json::json!({"temperature": 0.7, "presence_penalty": -1.25})), -1.25);
-    }
-
-    #[test]
-    fn the_penalty_is_clamped_to_the_openai_range_and_junk_falls_back_to_off() {
-        assert_eq!(cfg(serde_json::json!({"temperature": 0.7, "presence_penalty": 99.0})), 2.0);
-        assert_eq!(cfg(serde_json::json!({"temperature": 0.7, "presence_penalty": -99.0})), -2.0);
-        assert_eq!(cfg(serde_json::json!({"temperature": 0.7})), 0.0);
-    }
-
-    #[test]
-    fn greedy_requests_take_the_fast_path_and_ignore_the_penalty() {
-        assert!(sample_of(&serde_json::json!({"temperature": 0.0, "presence_penalty": 1.0})).is_none());
-    }
-}
 
 
 impl Job {
@@ -1382,6 +1376,7 @@ fn enqueue_prepared(
         is_inkling: ctx.dialect == ModelDialect::Inkling,
         inkling_thinking_open: prepared.inkling_thinking_open,
         is_mistral: ctx.dialect == ModelDialect::Mistral,
+        is_glimmer_recipient: ctx.dialect == ModelDialect::Glimmer && prepared.qwen4_thinking_open,
     });
     if max_new == 0 {
         drop(tx);
@@ -1556,6 +1551,169 @@ pub enum OpenAiDelta {
     },
 }
 
+/// Streaming multi-recipient parser for Muse Glimmer 1.5 (`to=self` -> `Reasoning`,
+/// `to=commentary` / `to=user` -> `Content`, continuing across `<|eom|>` and terminating on `<|eot|>`).
+pub struct GlimmerStreamParser {
+    in_header: bool,
+    is_reasoning: bool,
+    emitted_visible_msg: bool,
+    emitted_in_cur_visible: bool,
+    done: bool,
+    buf: String,
+}
+
+impl Default for GlimmerStreamParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GlimmerStreamParser {
+    pub fn new() -> Self {
+        Self {
+            in_header: true,
+            is_reasoning: false,
+            emitted_visible_msg: false,
+            emitted_in_cur_visible: false,
+            done: false,
+            buf: String::new(),
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+
+    pub fn push_chunk(&mut self, text: &str) -> Vec<OpenAiDelta> {
+        if self.done || text.is_empty() {
+            return Vec::new();
+        }
+        self.buf.push_str(text);
+        let mut out = Vec::new();
+        self.drain(&mut out, false);
+        out
+    }
+
+    pub fn finish(&mut self) -> Vec<OpenAiDelta> {
+        if self.done {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        self.drain(&mut out, true);
+        self.done = true;
+        out
+    }
+
+    fn hold_back_tag_prefix(s: &str) -> usize {
+        const TAGS: &[&str] = &["<|eom|>", "<|eot|>", "<|end_of_text|>"];
+        if let Some(lt) = s.rfind('<') {
+            let tail = &s[lt..];
+            if TAGS.iter().any(|tag| tag.starts_with(tail)) {
+                return lt;
+            }
+        }
+        s.len()
+    }
+
+    fn emit_body(&mut self, seg: &str, out: &mut Vec<OpenAiDelta>) {
+        if seg.is_empty() {
+            return;
+        }
+        if self.is_reasoning {
+            out.push(OpenAiDelta::Reasoning(seg.to_string()));
+        } else {
+            if self.emitted_visible_msg && !self.emitted_in_cur_visible {
+                out.push(OpenAiDelta::Content("\n\n".to_string()));
+            }
+            self.emitted_in_cur_visible = true;
+            out.push(OpenAiDelta::Content(seg.to_string()));
+        }
+    }
+
+    fn drain(&mut self, out: &mut Vec<OpenAiDelta>, flushing: bool) {
+        while !self.done && !self.buf.is_empty() {
+            if self.in_header {
+                let eot_pos = self
+                    .buf
+                    .find("<|eot|>")
+                    .into_iter()
+                    .chain(self.buf.find("<|end_of_text|>"))
+                    .min();
+                let msg_pos = self.buf.find("<|message|>");
+                if let Some(ep) = eot_pos {
+                    if msg_pos.is_none_or(|mp| ep < mp) {
+                        self.buf.clear();
+                        self.done = true;
+                        break;
+                    }
+                }
+                if let Some(mp) = msg_pos {
+                    let hdr = self.buf[..mp].to_string();
+                    self.buf.drain(..mp + "<|message|>".len());
+                    let recip = hdr
+                        .find("to=")
+                        .map(|idx| hdr[idx + 3..].trim())
+                        .unwrap_or("user");
+                    self.is_reasoning = recip == "self";
+                    self.emitted_in_cur_visible = false;
+                    self.in_header = false;
+                    continue;
+                }
+                if flushing {
+                    self.buf.clear();
+                }
+                break;
+            } else {
+                let mut earliest: Option<(usize, &str, bool)> = None;
+                for &(tag, ends_turn) in &[
+                    ("<|eom|>", false),
+                    ("<|eot|>", true),
+                    ("<|end_of_text|>", true),
+                ] {
+                    if let Some(pos) = self.buf.find(tag) {
+                        if earliest.is_none_or(|(ep, _, _)| pos < ep) {
+                            earliest = Some((pos, tag, ends_turn));
+                        }
+                    }
+                }
+                if let Some((pos, tag, ends_turn)) = earliest {
+                    let seg = self.buf[..pos].to_string();
+                    self.buf.drain(..pos + tag.len());
+                    self.emit_body(&seg, out);
+                    if !self.is_reasoning && self.emitted_in_cur_visible {
+                        self.emitted_visible_msg = true;
+                    }
+                    if ends_turn {
+                        self.buf.clear();
+                        self.done = true;
+                        break;
+                    } else {
+                        self.in_header = true;
+                        continue;
+                    }
+                }
+                let safe_end = if flushing {
+                    self.buf.len()
+                } else {
+                    Self::hold_back_tag_prefix(&self.buf)
+                };
+                if safe_end == 0 {
+                    break;
+                }
+                let seg = self.buf[..safe_end].to_string();
+                self.buf.drain(..safe_end);
+                self.emit_body(&seg, out);
+                if flushing && !self.is_reasoning && self.emitted_in_cur_visible {
+                    self.emitted_visible_msg = true;
+                }
+                if !flushing {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// Decode OpenAI chat deltas with content-only stops across Qwen, Flint, and Inkling.
 pub async fn drive_openai_chat_stream(
     tok: &tokenizer::Tokenizer,
@@ -1624,6 +1782,17 @@ async fn drive_openai_chat_stream_inner(
     use crate::inkling_chat::{InklingBlock, InklingPhase, InklingStep};
     use crate::mistral_chat::{MistralBlock, MistralPhase, MistralStep};
     let is_mistral = tok.is_tekken();
+    let is_glimmer_recip = qwen4_thinking_open
+        && !split_reasoning
+        && !is_inkling
+        && !is_mistral
+        && tok.special_id("<|eom|>").is_some()
+        && tok.special_id("<|message|>").is_some();
+    let gl_id_start = is_glimmer_recip.then(|| tok.special_id("<|start|>")).flatten();
+    let gl_id_msg = is_glimmer_recip.then(|| tok.special_id("<|message|>")).flatten();
+    let gl_id_eom = is_glimmer_recip.then(|| tok.special_id("<|eom|>")).flatten();
+    let gl_id_eot = is_glimmer_recip.then(|| tok.special_id("<|eot|>")).flatten();
+    let mut gl_parser = is_glimmer_recip.then(GlimmerStreamParser::new);
     let mut phase = (split_reasoning && !is_mistral).then(|| ChatPhase::new(tok, qwen4_thinking_open));
     let mut ink = is_inkling.then(|| InklingPhase::new(tok, inkling_thinking_open));
     let mut mis = is_mistral.then(|| MistralPhase::new(tok, qwen4_thinking_open));
@@ -1655,6 +1824,62 @@ async fn drive_openai_chat_stream_inner(
         };
         let Some(t) = maybe_t else { break };
         count += 1;
+        if let Some(gp) = gl_parser.as_mut() {
+            let mut chunks: Vec<String> = Vec::new();
+            if Some(t) == gl_id_start {
+                if let Some(rem) = c_dec.flush() { chunks.push(rem); }
+                chunks.push("<|start|>".into());
+            } else if Some(t) == gl_id_msg {
+                if let Some(rem) = c_dec.flush() { chunks.push(rem); }
+                chunks.push("<|message|>".into());
+            } else if Some(t) == gl_id_eom {
+                if let Some(rem) = c_dec.flush() { chunks.push(rem); }
+                chunks.push("<|eom|>".into());
+            } else if Some(t) == gl_id_eot || t == tok.eos() {
+                if let Some(rem) = c_dec.flush() { chunks.push(rem); }
+                chunks.push("<|eot|>".into());
+            } else if let Some(d) = c_dec.push_token(tok, t) {
+                chunks.push(d);
+            }
+            for ch in chunks {
+                for delta in gp.push_chunk(&ch) {
+                    match delta {
+                        OpenAiDelta::Reasoning(r) => {
+                            if !emit(OpenAiDelta::Reasoning(r)) {
+                                closed = true;
+                                break;
+                            }
+                        }
+                        OpenAiDelta::Content(c) => {
+                            let (keep_going, hit) =
+                                apply_stop_step(&mut matcher, &c, &mut |s| emit(OpenAiDelta::Content(s)));
+                            if let Some(s) = hit {
+                                matched = Some(s);
+                                break;
+                            }
+                            if !keep_going {
+                                closed = true;
+                                break;
+                            }
+                        }
+                        OpenAiDelta::ToolCall { .. } => {}
+                    }
+                    if let Some(sx) = sx_opt {
+                        if !sx.flush().await {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                if closed || matched.is_some() || gp.is_done() {
+                    break;
+                }
+            }
+            if closed || matched.is_some() || gp.is_done() {
+                break;
+            }
+            continue;
+        }
         if let Some(mp) = mis.as_mut() {
             match mp.step(t) {
                 MistralStep::Skip => continue,
@@ -2053,7 +2278,32 @@ async fn drive_openai_chat_stream_inner(
         }
     }
     if !closed && matched.is_none() {
-        if phase.as_ref().is_some_and(|p| p.in_tool_call) {
+        if let Some(gp) = gl_parser.as_mut() {
+            if let Some(rem) = c_dec.flush() {
+                for delta in gp.push_chunk(&rem) {
+                    match delta {
+                        OpenAiDelta::Reasoning(r) => { let _ = emit(OpenAiDelta::Reasoning(r)); }
+                        OpenAiDelta::Content(c) => {
+                            let (_, hit) = apply_stop_step(&mut matcher, &c, &mut |s| emit(OpenAiDelta::Content(s)));
+                            if hit.is_some() { matched = hit; break; }
+                        }
+                        OpenAiDelta::ToolCall { .. } => {}
+                    }
+                }
+            }
+            if matched.is_none() {
+                for delta in gp.finish() {
+                    match delta {
+                        OpenAiDelta::Reasoning(r) => { let _ = emit(OpenAiDelta::Reasoning(r)); }
+                        OpenAiDelta::Content(c) => {
+                            let (_, hit) = apply_stop_step(&mut matcher, &c, &mut |s| emit(OpenAiDelta::Content(s)));
+                            if hit.is_some() { matched = hit; break; }
+                        }
+                        OpenAiDelta::ToolCall { .. } => {}
+                    }
+                }
+            }
+        } else if phase.as_ref().is_some_and(|p| p.in_tool_call) {
             if let Some(rem) = tc_dec.flush() {
                 tc_buf.push_str(&rem);
             }
@@ -3371,7 +3621,7 @@ async fn sse_anthropic(
         return;
     }
 
-    if job.split_reasoning || job.is_inkling || job.is_mistral {
+    if job.split_reasoning || job.is_inkling || job.is_mistral || job.is_glimmer_recipient {
         // Track current open Anthropic block: 0 = none, 1 = thinking, 2 = text
         let mut cur_kind: u8 = 0;
         let mut next_idx: usize = 0;
@@ -3622,7 +3872,7 @@ async fn decisions_systemone(
 
 #[cfg(test)]
 mod access_log_tests {
-    use super::{access_line, agent_header_from, caller_name, health_body};
+    use super::{access_line, agent_header_from, automatic_shadow_source, caller_name, health_body};
 
     #[test]
     fn names_the_caller_by_the_configured_header_then_user_agent() {
@@ -3647,9 +3897,111 @@ mod access_log_tests {
     }
 
     #[test]
+    fn automatic_shadow_views_require_multiline_user_text() {
+        let short = vec![("user".into(), "line 1\nline 2".into())];
+        assert!(automatic_shadow_source(&short).is_none());
+        let oneline = vec![("user".into(), "a".repeat(120))];
+        assert!(automatic_shadow_source(&oneline).is_none());
+        let multiline = vec![("user".into(), format!("first line\n{}", "x".repeat(100)))];
+        assert_eq!(automatic_shadow_source(&multiline), Some(multiline[0].1.as_str()));
+        let mut with_reply = multiline;
+        with_reply.push(("assistant".into(), "reply\n".repeat(40)));
+        assert_eq!(automatic_shadow_source(&with_reply), Some(with_reply[0].1.as_str()));
+    }
+
+    #[test]
     fn health_carries_the_start_time_so_a_restart_is_visible() {
         let h = health_body("m", false, 1_797_350_000_123);
         assert_eq!(h["status"], "ok");
         assert_eq!(h["started_ms"], 1_797_350_000_123u64);
+    }
+}
+
+#[cfg(test)]
+mod shadow_view_tests {
+    use super::build_shadow_views;
+    use std::sync::Mutex;
+
+    /// Serializes the `LUNATIC_SUFFIX` env mutations below; other tests in this binary do not read it.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn with_suffix<T>(val: Option<&str>, f: impl FnOnce() -> T) -> T {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::var("LUNATIC_SUFFIX").ok();
+        match val {
+            // SAFETY: guarded by `ENV_LOCK`; `build_shadow_views` reads the variable synchronously.
+            Some(v) => unsafe { std::env::set_var("LUNATIC_SUFFIX", v) },
+            None => unsafe { std::env::remove_var("LUNATIC_SUFFIX") },
+        }
+        let out = f();
+        match prev {
+            Some(v) => unsafe { std::env::set_var("LUNATIC_SUFFIX", v) },
+            None => unsafe { std::env::remove_var("LUNATIC_SUFFIX") },
+        }
+        out
+    }
+
+    /// Real byte-level `Tokenizer` (all 256 bytes + Qwen4 specials) built via `from_hf_dir`.
+    fn byte_tokenizer() -> tokenizer::Tokenizer {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vocab = serde_json::Map::new();
+        let mut extra_idx = 0u32;
+        for b in 0u8..=255u8 {
+            let cpt = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+                b as u32
+            } else {
+                let c = 256 + extra_idx;
+                extra_idx += 1;
+                c
+            };
+            vocab.insert(char::from_u32(cpt).unwrap().to_string(), serde_json::json!(b as u32));
+        }
+        let added: Vec<serde_json::Value> = [
+            (256u32, "<|im_start|>"),
+            (257, "<|im_end|>"),
+            (258, "<|endoftext|>"),
+            (259, "<think>"),
+            (260, "</think>"),
+        ]
+        .iter()
+        .map(|(id, content)| serde_json::json!({"id": id, "content": content, "special": true}))
+        .collect();
+        let tok_json = serde_json::json!({
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+            "added_tokens": added
+        });
+        std::fs::write(dir.path().join("tokenizer.json"), tok_json.to_string()).unwrap();
+        std::fs::write(dir.path().join("config.json"), serde_json::json!({"model_type": "qwen4"}).to_string()).unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            serde_json::json!({"eos_token": "<|im_end|>"}).to_string(),
+        )
+        .unwrap();
+        tokenizer::Tokenizer::from_hf_dir(dir.path()).unwrap()
+    }
+
+    #[test]
+    fn lunatic_suffix_zero_suppresses_automatic_shadow_views_but_keeps_explicit_prediction() {
+        let tok = byte_tokenizer();
+        let prompt = format!(
+            "def f(x):\n    return x + 1\nfor i in range(4):\n    print(f(i))\n{}",
+            "# padding line so the message clears the 96-byte floor\n".repeat(3)
+        );
+        let msgs = vec![("user".to_string(), prompt)];
+        let pred = "def f(x):\n    return x + 2\n";
+
+        // `LUNATIC_SUFFIX=0`: no prompt-derived (lookup) views at all.
+        let (pred_none, off) = with_suffix(Some("0"), || build_shadow_views(&tok, &msgs, None));
+        assert!(pred_none.is_none());
+        assert!(off.is_empty(), "LUNATIC_SUFFIX=0 must not derive shadow views from the prompt, got {}", off.len());
+
+        // Explicit OpenAI `prediction` is opt-in, so its own escaped view survives the gate.
+        let (pred_tokens, off_pred) = with_suffix(Some("0"), || build_shadow_views(&tok, &msgs, Some(pred)));
+        assert!(pred_tokens.is_some_and(|t| !t.is_empty()), "explicit prediction tokens must still be drafted");
+        assert_eq!(off_pred.len(), 1, "only the explicit-prediction escaped view should remain under LUNATIC_SUFFIX=0");
+
+        // Default: the multiline prompt contributes the JSON-escaped + unified-diff pair again.
+        let (_, on) = with_suffix(None, || build_shadow_views(&tok, &msgs, None));
+        assert_eq!(on.len(), 2, "default build derives 2 automatic views from a multiline prompt");
     }
 }

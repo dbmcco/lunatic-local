@@ -4,7 +4,8 @@
 //! DGX Spark UMA, AMD RDNA Vulkan RADV discrete & UMA/TTM, Intel Arc Vulkan ANV discrete & UMA).
 
 use crate::catalog::{
-    estimate_mem_gib, find_hardware, BackendKind, ModelKind, ModelSpec, QuantEntry, MODELS,
+    estimate_mem_gib, find_hardware, BackendKind, MemoryModel, ModelKind, ModelSpec, QuantEntry,
+    MODELS,
 };
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -71,6 +72,38 @@ pub struct HostInfo {
     pub gpus: Vec<DetectedGpu>,
     pub matched_target_id: Option<&'static str>,
     pub notes: Vec<String>,
+    pub cpu_asr: bool,
+    pub cpu_simd: Option<&'static str>,
+    pub cpu_threads: usize,
+}
+
+fn detect_cpu_asr() -> (bool, Option<&'static str>) {
+    if !cfg!(any(feature = "cuda", feature = "vulkan", feature = "cpu")) {
+        return (false, None);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma")
+            && std::is_x86_feature_detected!("f16c")
+        {
+            let simd = if std::is_x86_feature_detected!("avx512f")
+                && std::is_x86_feature_detected!("avx512bw")
+                && std::is_x86_feature_detected!("avx512dq")
+                && std::is_x86_feature_detected!("avx512vl")
+            {
+                "avx512"
+            } else {
+                "avx2"
+            };
+            return (true, Some(simd));
+        }
+    }
+    (false, None)
+}
+
+fn cpu_threads() -> usize {
+    model::cohere_asr_cpu::default_thread_count()
 }
 
 impl HostInfo {
@@ -161,6 +194,10 @@ pub struct FitEntry {
     pub tp: u32,
     pub est_mem_per_gpu_gib: f64,
     pub budget_per_gpu_gib: f64,
+    pub est_mem_gib: f64,
+    pub budget_gib: f64,
+    pub memory_model: MemoryModel,
+    pub target_id: &'static str,
     pub status: FitStatus,
     pub hint: String,
 }
@@ -188,44 +225,105 @@ impl Default for ProbeOptions {
 
 /// Evaluate every catalog `(model, quant)` against a detected `HostInfo`.
 pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
-    let Some(target_id) = host.matched_target_id else {
-        return Vec::new();
-    };
-    let tp_degrees = host.supported_tp_degrees();
-    if tp_degrees.is_empty() {
-        return Vec::new();
-    }
-
-    let supports_asr = host.primary_gpus().first().is_some_and(|gpu| gpu.supports_asr);
     let mut out = Vec::new();
-    for model in MODELS {
-        if model.kind == ModelKind::Asr && !supports_asr {
-            continue;
-        }
-        if let Some(k) = opts.kind {
-            if model.kind != k {
-                continue;
-            }
-        }
-        if model.arch == "muse-glimmer" && opts.slots != 1 { continue; }
-        let candidate_tps: Vec<u32> = if model.supports_tp {
-            tp_degrees.clone()
-        } else {
-            vec![1]
-        };
+    let gpu_asr = host.primary_gpus().first().is_some_and(|gpu| gpu.supports_asr);
 
-        for quant in model.quants {
-            if !quant.hardware_ids.contains(&target_id) {
-                continue;
-            }
-
-            let mut best: Option<FitEntry> = None;
-            for &tp in &candidate_tps {
-                if tp < quant.min_tp {
+    if let Some(target_id) = host.matched_target_id {
+        let tp_degrees = host.supported_tp_degrees();
+        if !tp_degrees.is_empty() {
+            let memory_model = find_hardware(target_id)
+                .map(|t| t.memory_model)
+                .unwrap_or(MemoryModel::Unified);
+            for model in MODELS {
+                if model.kind == ModelKind::Asr && !gpu_asr {
                     continue;
                 }
-                let budget = host.budget_per_gpu_gib(tp);
-                let est = estimate_mem_gib(model, quant, opts.ctx, opts.slots, tp);
+                if let Some(k) = opts.kind {
+                    if model.kind != k {
+                        continue;
+                    }
+                }
+                if model.arch == "muse-glimmer"
+                    && (opts.slots != 1 || !(1..=1_048_576).contains(&opts.ctx))
+                {
+                    continue;
+                }
+                for quant in model.quants {
+                    if !quant.hardware_ids.contains(&target_id) {
+                        continue;
+                    }
+
+                    let mut best: Option<FitEntry> = None;
+                    for &tp in &tp_degrees {
+                        let supported = if model.arch == "qwen4exp" && quant.name == "MXFP8" {
+                            matches!(tp, 1 | 2)
+                        } else if model.arch == "muse-glimmer" {
+                            tp == 1 || (quant.name == "Q4_K" && matches!(tp, 2 | 4))
+                        } else {
+                            tp == 1 || (model.supports_tp && tp != 4)
+                        };
+                        if tp < quant.min_tp || !supported {
+                            continue;
+                        }
+                        let budget = host.budget_per_gpu_gib(tp);
+                        let est = estimate_mem_gib(model, quant, opts.ctx, opts.slots, tp);
+                        let ratio = if budget > 0.0 { est / budget } else { f64::INFINITY };
+                        let status = if ratio <= 0.80 && quant.recommended {
+                            FitStatus::Recommended
+                        } else if ratio <= 0.90 {
+                            FitStatus::Fits
+                        } else if ratio <= 0.98 {
+                            FitStatus::Tight
+                        } else {
+                            FitStatus::TooLarge
+                        };
+                        let hint = build_hint(model, quant, target_id, tp, est, budget, status);
+                        let entry = FitEntry {
+                            model,
+                            quant,
+                            tp,
+                            est_mem_per_gpu_gib: est,
+                            budget_per_gpu_gib: budget,
+                            est_mem_gib: est,
+                            budget_gib: budget,
+                            memory_model,
+                            target_id,
+                            status,
+                            hint,
+                        };
+                        if status.runnable() {
+                            best = Some(entry);
+                            break;
+                        }
+                        best = Some(entry);
+                    }
+
+                    if let Some(entry) = best {
+                        if entry.status.runnable() || opts.show_all {
+                            out.push(entry);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if host.cpu_asr && !gpu_asr && opts.kind != Some(ModelKind::Llm) {
+        let budget = host.ram_available_gib.unwrap_or(host.ram_total_gib);
+        for model in MODELS {
+            if model.kind != ModelKind::Asr {
+                continue;
+            }
+            if let Some(k) = opts.kind {
+                if k != model.kind {
+                    continue;
+                }
+            }
+            for quant in model.quants {
+                if !quant.hardware_ids.contains(&"x86-cpu") {
+                    continue;
+                }
+                let est = estimate_mem_gib(model, quant, opts.ctx, opts.slots, 1);
                 let ratio = if budget > 0.0 { est / budget } else { f64::INFINITY };
                 let status = if ratio <= 0.80 && quant.recommended {
                     FitStatus::Recommended
@@ -236,26 +334,20 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                 } else {
                     FitStatus::TooLarge
                 };
-                let hint = build_hint(model, quant, tp, est, budget, status);
+                let hint = build_hint(model, quant, "x86-cpu", 1, est, budget, status);
                 let entry = FitEntry {
                     model,
                     quant,
-                    tp,
+                    tp: 1,
                     est_mem_per_gpu_gib: est,
                     budget_per_gpu_gib: budget,
+                    est_mem_gib: est,
+                    budget_gib: budget,
+                    memory_model: MemoryModel::SystemRam,
+                    target_id: "x86-cpu",
                     status,
                     hint,
                 };
-                if status.runnable() {
-                    // Pick the smallest TP degree that fits.
-                    best = Some(entry);
-                    break;
-                }
-                // Otherwise keep the largest TP degree so shortfall is accurate.
-                best = Some(entry);
-            }
-
-            if let Some(entry) = best {
                 if entry.status.runnable() || opts.show_all {
                     out.push(entry);
                 }
@@ -268,15 +360,22 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
 fn build_hint(
     model: &ModelSpec,
     quant: &QuantEntry,
+    target_id: &str,
     tp: u32,
     est: f64,
     budget: f64,
     status: FitStatus,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
+    if model.arch == "qwen4exp" && quant.name == "MXFP8" {
+        parts.push("HF FP8; host PLE, excludes draft; --nvfp4-moe trades precision for memory".into());
+    }
     if model.arch == "muse-glimmer" {
-        parts.push("native Metal; single-slot text only; excludes optional DFlash-2 (~1.89 GiB)".into());
-        if !matches!(quant.name, "IQ2_XS" | "Q3_K_M") {
+        parts.push("single-slot text only; excludes optional DFlash-2 (~1.88 GiB)".into());
+        if (target_id == "nvidia-ampere" && quant.name == "Q4_K") || tp > 1 {
+            parts.push("FP16 KV; greedy-only DFlash-2".into());
+        }
+        if !matches!(quant.name, "NVFP4" | "Q4_K" | "IQ2_XS" | "Q3_K_M") {
             parts.push("estimated fit; full checkpoint unverified".into());
         }
     }
@@ -327,6 +426,9 @@ pub fn detect_host() -> HostInfo {
             gpus: Vec::new(),
             matched_target_id: None,
             notes: vec!["Unsupported OS: lunatic-local currently supports Linux and macOS.".into()],
+            cpu_asr: detect_cpu_asr().0,
+            cpu_simd: detect_cpu_asr().1,
+            cpu_threads: cpu_threads(),
         }
     }
 }
@@ -362,6 +464,10 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
                         "tp": e.tp,
                         "est_mem_per_gpu_gib": (e.est_mem_per_gpu_gib * 100.0).round() / 100.0,
                         "budget_per_gpu_gib": (e.budget_per_gpu_gib * 100.0).round() / 100.0,
+                        "est_mem_gib": (e.est_mem_gib * 100.0).round() / 100.0,
+                        "budget_gib": (e.budget_gib * 100.0).round() / 100.0,
+                        "memory_model": e.memory_model.as_str(),
+                        "target_id": e.target_id,
                         "status": e.status.as_str(),
                         "runnable": e.status.runnable(),
                         "hint": e.hint,
@@ -377,6 +483,13 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
                 "cpu": host.cpu_model,
                 "ram_total_gib": (host.ram_total_gib * 100.0).round() / 100.0,
                 "ram_available_gib": host.ram_available_gib.map(|v| (v * 100.0).round() / 100.0),
+                "cpu_asr": {
+                    "supported": host.cpu_asr,
+                    "simd": host.cpu_simd,
+                    "threads": host.cpu_threads,
+                    "target_id": "x86-cpu",
+                    "budget_gib": (host.ram_available_gib.unwrap_or(host.ram_total_gib) * 100.0).round() / 100.0,
+                },
             },
             "gpus": host.gpus.iter().map(|g| json!({
                 "index": g.index,
@@ -432,6 +545,14 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
         out.push_str(&format!("RAM:    {:.1} GiB total\n", host.ram_total_gib));
     }
 
+    if host.cpu_asr {
+        out.push_str(&format!(
+            "CPU ASR: {} (x86_64, {} threads)\n",
+            host.cpu_simd.unwrap_or("scalar"),
+            host.cpu_threads
+        ));
+    }
+
     if host.gpus.is_empty() {
         out.push_str("GPUs:   none detected\n");
     } else {
@@ -474,7 +595,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
         out.push_str(&format!("Note:   {note}\n"));
     }
 
-    if host.matched_target_id.is_none() {
+    if host.matched_target_id.is_none() && !host.cpu_asr {
         out.push_str("\nRun 'lunatic-local catalog' to view all supported hardware targets.\n");
         return Ok(out);
     }
@@ -494,13 +615,24 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
         };
         out.push_str(&header);
 
-        if kind == ModelKind::Asr && !host.primary_gpus().first().is_some_and(|g| g.supports_asr) {
+        let gpu_supports_asr = host.primary_gpus().first().is_some_and(|g| g.supports_asr);
+        if kind == ModelKind::Asr && rows.is_empty() && !gpu_supports_asr {
             out.push_str("  ASR unavailable on the selected GPU. Vulkan requires SIMD32 and compatible XMX or WMMA tiles.\n");
             continue;
         }
         if rows.is_empty() {
             out.push_str("  (no fitting models at this memory budget; pass --all to view shortfalls)\n");
             continue;
+        }
+        if kind == ModelKind::Asr {
+            if !gpu_supports_asr {
+                out.push_str("  Showing x86 CPU ASR rows; use --device cpu (or automatic fallback for Cohere Nano).\n");
+                if let Some(r) = rows.first() {
+                    out.push_str(&format!("  CPU ASR budget: {:.1} GiB system RAM\n", r.budget_gib));
+                }
+            } else if host.cpu_asr {
+                out.push_str("  Note: CPU Cohere engine is also available with --device cpu.\n");
+            }
         }
 
         if show_tp && kind == ModelKind::Llm {
@@ -521,9 +653,11 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
                 ));
             }
         } else {
+            let is_ram = rows.iter().any(|r| r.memory_model == MemoryModel::SystemRam);
+            let mem_label = if is_ram { "Est RAM" } else { "Est Mem" };
             out.push_str(&format!(
                 "  {:<26} {:<12} {:>11}  {:<12} {}\n",
-                "Model", "Quant", "Est Mem", "Status", "Notes"
+                "Model", "Quant", mem_label, "Status", "Notes"
             ));
             out.push_str(&format!("  {}\n", "-".repeat(82)));
             for r in rows {
@@ -531,7 +665,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
                     "  {:<26} {:<12} {:>8.1} GiB  {:<12} {}\n",
                     r.model.name,
                     r.quant.name,
-                    r.est_mem_per_gpu_gib,
+                    r.est_mem_gib,
                     r.status.label(),
                     r.hint
                 ));
@@ -553,6 +687,8 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
 #[cfg(target_os = "macos")]
 fn detect_macos() -> HostInfo {
     let arch = std::env::consts::ARCH.to_string();
+    let (cpu_asr, cpu_simd) = detect_cpu_asr();
+    let cpu_threads = cpu_threads();
     let cpu_model = sysctl_string("machdep.cpu.brand_string");
     let os_version = sysctl_string("kern.osproductversion");
     let mut ram_total_gib = sysctl_u64("hw.memsize").map(|b| b as f64 / GIB).unwrap_or(0.0);
@@ -573,6 +709,9 @@ fn detect_macos() -> HostInfo {
             gpus,
             matched_target_id,
             notes,
+            cpu_asr,
+            cpu_simd,
+            cpu_threads,
         };
     }
 
@@ -626,6 +765,9 @@ fn detect_macos() -> HostInfo {
         gpus,
         matched_target_id,
         notes,
+        cpu_asr,
+        cpu_simd,
+        cpu_threads,
     }
 }
 
@@ -766,6 +908,8 @@ fn macos_available_ram_bytes() -> Option<u64> {
 #[cfg(target_os = "linux")]
 fn detect_linux() -> HostInfo {
     let arch = std::env::consts::ARCH.to_string();
+    let (cpu_asr, cpu_simd) = detect_cpu_asr();
+    let cpu_threads = cpu_threads();
     let os_version = read_linux_os_version();
     let cpu_model = read_linux_cpu_model();
     let (mut ram_total_gib, mut ram_available_gib) = read_linux_meminfo();
@@ -979,6 +1123,9 @@ fn detect_linux() -> HostInfo {
         gpus,
         matched_target_id,
         notes,
+        cpu_asr,
+        cpu_simd,
+        cpu_threads,
     }
 }
 
@@ -1076,6 +1223,9 @@ mod tests {
             }],
             matched_target_id: Some("apple-silicon"),
             notes: Vec::new(),
+            cpu_asr: false,
+            cpu_simd: None,
+            cpu_threads: 1,
         }
     }
 
@@ -1105,6 +1255,9 @@ mod tests {
             gpus,
             matched_target_id: Some(target),
             notes: Vec::new(),
+            cpu_asr: false,
+            cpu_simd: None,
+            cpu_threads: 1,
         }
     }
 
@@ -1150,6 +1303,42 @@ mod tests {
     }
 
     #[test]
+    fn glimmer_blackwell_nvfp4_fit_and_recommendation() {
+        let host = mock_cuda_pair("NVIDIA RTX PRO 6000 Blackwell", 96.0, (12, 0), "nvidia-blackwell", 1);
+        let entries = evaluate_fit(&host, &ProbeOptions { ctx: 131_072, ..Default::default() });
+        let nv = entries
+            .iter()
+            .find(|e| e.model.arch == "muse-glimmer" && e.quant.name == "NVFP4")
+            .expect("missing Muse Glimmer 1.5 NVFP4 on nvidia-blackwell");
+        assert!(nv.status.runnable());
+        assert!(nv.quant.recommended);
+    }
+
+    #[test]
+    fn glimmer_cuda_tp_is_limited_by_quant_and_engine() {
+        let opts = ProbeOptions { show_all: true, ..Default::default() };
+        for (budget, tp, runnable) in [(24.0, 1, true), (10.0, 2, true), (6.0, 4, true), (4.0, 4, false)] {
+            let host = mock_cuda_pair("RTX 3090", budget, (8, 6), "nvidia-ampere", 8);
+            assert_eq!(host.supported_tp_degrees(), [1, 2, 4, 8]);
+            let entries = evaluate_fit(&host, &opts);
+            assert!(entries.iter().all(|e| e.tp != 4 || e.model.arch == "muse-glimmer"));
+            let glimmer = entries.iter().filter(|e| e.model.arch == "muse-glimmer");
+            assert!(glimmer.clone().all(|e| e.tp == 1 || e.quant.name == "Q4_K"));
+            let rows: Vec<_> = glimmer.filter(|e| e.quant.name == "Q4_K").collect();
+            assert_eq!(rows.len(), 1);
+            assert_eq!((rows[0].quant.name, rows[0].tp, rows[0].status.runnable()), ("Q4_K", tp, runnable));
+            assert!(rows[0].hint.contains("greedy-only"));
+        }
+        let host = mock_cuda_pair("RTX 5060 Ti", 16.0, (12, 0), "nvidia-blackwell", 2);
+        let entries = evaluate_fit(&host, &opts);
+        let nv = entries.iter().find(|e| e.model.arch == "muse-glimmer" && e.quant.name == "NVFP4").unwrap();
+        assert_eq!(nv.tp, 1);
+        assert_eq!(nv.status, FitStatus::TooLarge);
+        let multi_slot = ProbeOptions { slots: 2, ..opts };
+        assert!(!evaluate_fit(&host, &multi_slot).iter().any(|e| e.model.arch == "muse-glimmer"));
+    }
+
+    #[test]
     fn mac_16gb_fits_small_models_and_asr_but_not_qwen4_q8() {
         let host = mock_mac(16.0, 11.5);
         let entries = evaluate_fit(&host, &ProbeOptions::default());
@@ -1160,6 +1349,16 @@ mod tests {
         assert!(entries.iter().any(|e| e.model.id == "flint-v1.1" && e.quant.name == "IQ4_XS" && e.status.runnable()));
         assert!(entries.iter().any(|e| e.model.kind == ModelKind::Asr && e.status.runnable()));
         assert!(!entries.iter().any(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "Q8_0"));
+    }
+
+    #[test]
+    fn hf_mxfp8_only_uses_supported_cuda_tp_degrees() {
+        for (vram, count, want_tp) in [(48.0, 1, Some(1)), (24.0, 2, Some(2)), (16.0, 8, None)] {
+            let host = mock_cuda_pair("Ampere", vram, (8, 6), "nvidia-ampere", count);
+            let entries = evaluate_fit(&host, &ProbeOptions::default());
+            let fit = entries.iter().find(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "MXFP8");
+            assert_eq!(fit.map(|e| e.tp), want_tp);
+        }
     }
 
     #[test]
@@ -1208,6 +1407,97 @@ mod tests {
         }
     }
 
+    fn cpu_only_host(ram_gib: f64) -> HostInfo {
+        HostInfo {
+            os: "Linux".into(),
+            os_version: Some("Ubuntu 24.04".into()),
+            arch: "x86_64".into(),
+            cpu_model: Some("AMD Ryzen".into()),
+            ram_total_gib: ram_gib,
+            ram_available_gib: Some(ram_gib - 0.5),
+            gpus: Vec::new(),
+            matched_target_id: None,
+            notes: Vec::new(),
+            cpu_asr: true,
+            cpu_simd: Some("avx2"),
+            cpu_threads: 4,
+        }
+    }
+
+    #[cfg(not(any(feature = "cuda", feature = "vulkan", feature = "cpu")))]
+    #[test]
+    fn probe_hides_cpu_asr_without_asr_feature() {
+        assert!(!detect_cpu_asr().0, "CLI without ASR feature must not advertise CPU ASR");
+    }
+
+    #[test]
+    fn cpu_only_host_probe_lists_nano_rows() {
+        let host = cpu_only_host(4.0);
+        let opts = ProbeOptions { kind: Some(ModelKind::Asr), ..Default::default() };
+        let entries = evaluate_fit(&host, &opts);
+        assert_eq!(entries.len(), 7, "expected 7 Cohere Nano CPU rows, got {}", entries.len());
+        for e in &entries {
+            assert_eq!(e.model.id, "cohere-transcribe-2.0-nano");
+            assert_eq!(e.target_id, "x86-cpu");
+            assert_eq!(e.memory_model, MemoryModel::SystemRam);
+            assert_eq!(e.tp, 1);
+            assert!(e.status.runnable());
+            assert!((e.budget_gib - 3.5).abs() < 1e-6);
+        }
+        let text = render_probe(&host, &opts).unwrap();
+        assert!(text.contains("ASR Models"));
+        assert!(text.contains("Cohere Transcribe 2.0 Nano"));
+        assert!(!text.contains("ASR unavailable"));
+
+        let json_opts = ProbeOptions { kind: Some(ModelKind::Asr), json: true, ..Default::default() };
+        let v: Value = serde_json::from_str(&render_probe(&host, &json_opts).unwrap()).unwrap();
+        assert!(v["matched_target"].is_null());
+        assert_eq!(v["host"]["cpu_asr"]["supported"], true);
+        assert_eq!(v["host"]["cpu_asr"]["simd"], "avx2");
+        assert_eq!(v["host"]["cpu_asr"]["threads"], 4);
+        assert_eq!(v["host"]["cpu_asr"]["target_id"], "x86-cpu");
+        let rows = v["models"]["asr"].as_array().unwrap();
+        assert_eq!(rows.len(), 7);
+        for row in rows {
+            assert_eq!(row["target_id"], "x86-cpu");
+            assert_eq!(row["memory_model"], "system_ram");
+            assert!(row["est_mem_gib"].is_number());
+            assert!(row["budget_gib"].is_number());
+            assert!(row["est_mem_per_gpu_gib"].is_number());
+            assert!(row["budget_per_gpu_gib"].is_number());
+        }
+    }
+
+    #[test]
+    fn gpu_without_asr_keeps_llm_and_adds_cpu_asr() {
+        let mut host = mock_cuda_pair("T400-like", 8.0, (7, 5), "nvidia-ampere", 1);
+        host.arch = "x86_64".into();
+        host.gpus[0].supports_asr = false;
+        host.cpu_asr = true;
+        host.cpu_simd = Some("avx2");
+        host.cpu_threads = 4;
+        let entries = evaluate_fit(&host, &ProbeOptions::default());
+        assert!(entries.iter().any(|e| e.model.kind == ModelKind::Llm));
+        let asr: Vec<_> = entries.iter().filter(|e| e.model.kind == ModelKind::Asr).collect();
+        assert_eq!(asr.len(), 7);
+        assert!(asr.iter().all(|e| e.model.id == "cohere-transcribe-2.0-nano" && e.target_id == "x86-cpu"));
+        let text = render_probe(&host, &ProbeOptions::default()).unwrap();
+        assert!(!text.contains("ASR unavailable"));
+        assert!(text.contains("Cohere Transcribe 2.0 Nano"));
+        assert!(text.contains("--device cpu"));
+        let json_str = render_probe(&host, &ProbeOptions { json: true, ..Default::default() }).unwrap();
+        let v: Value = serde_json::from_str(&json_str).unwrap();
+        assert!(!v["models"]["llm"].as_array().unwrap().is_empty());
+        assert_eq!(v["models"]["asr"].as_array().unwrap().len(), 7);
+
+        host.cpu_asr = false;
+        host.cpu_simd = None;
+        let entries = evaluate_fit(&host, &ProbeOptions::default());
+        assert!(!entries.iter().any(|e| e.model.kind == ModelKind::Asr));
+        let text = render_probe(&host, &ProbeOptions::default()).unwrap();
+        assert!(text.contains("ASR unavailable"));
+    }
+
     #[test]
     fn dgx_spark_gb10_fits_qwen4_and_flash_next() {
         let host = HostInfo {
@@ -1232,6 +1522,9 @@ mod tests {
             }],
             matched_target_id: Some("nvidia-dgx-spark"),
             notes: Vec::new(),
+            cpu_asr: false,
+            cpu_simd: None,
+            cpu_threads: 1,
         };
         let entries = evaluate_fit(&host, &ProbeOptions::default());
         assert!(entries.iter().any(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "NVFP4" && e.status == FitStatus::Recommended));

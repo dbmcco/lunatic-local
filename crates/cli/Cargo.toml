@@ -14,6 +14,7 @@ default = ["vulkan"]
 vulkan = ["dep:vk", "dep:kernels", "model/vulkan", "serve/vulkan", "lunatic-asr/vulkan"]
 metal = ["vulkan", "model/metal", "serve/metal", "lunatic-asr/metal"]
 cuda = ["serve/cuda", "dep:cuda", "cuda/cuda", "lunatic-asr/cuda"]
+cpu = ["lunatic-asr"]
 
 [[bin]]
 name = "m_batch_probe"
@@ -37,9 +38,18 @@ name = "perf_flint"
 path = "src/bin/perf_flint.rs"
 
 [[bin]]
+name = "perf_glimmer_xe"
+path = "src/bin/perf_glimmer_xe.rs"
+required-features = ["vulkan"]
+
+[[bin]]
 name = "perf_glimmer"
 path = "src/bin/perf_glimmer.rs"
-required-features = ["vulkan"]
+
+[[bin]]
+name = "perf_glimmer_cuda"
+path = "src/bin/perf_glimmer_cuda.rs"
+required-features = ["cuda"]
 
 [[bin]]
 name = "perf_nemotron"
