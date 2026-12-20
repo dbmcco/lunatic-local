@@ -633,3 +633,15 @@ only when it buys something.
 
 **Caveats that stand:** one rater, companion chat only (no agent tool loops, which the review flagged as the weakest
 case), and the probabilities came from the same model family that serves the lane.
+
+### 10:07 ET check (Sunday)
+
+Since the 08:27 ET restart: 172 requests, 142 done, 48 `gone=1`, 0 re-queued, 0 panics, health ok. All 48 abandons are
+`python-httpx` with a 5.2 s median and none past 200 generated tokens, so the caller's budget is still the story - but
+34% is up on the 20-28% overnight, and it is worth watching rather than dismissing: a caller whose budget is shorter
+than a 9k-token prefill will keep abandoning, and that is a prefill-cost problem on their side or an expectation
+problem on ours.
+
+**The gate moved and both the plan and the wake script now say so.** Avery restarted the lane at 08:27 ET with one word
+changed (`prod --reasoning-effort none`), so the 24 h line that counts runs to **08:29 ET on 21 Dec**. The wake prompt
+carried the old 12:25 text and would have pruned worktrees at noon today; it is corrected, and nothing was pruned.
