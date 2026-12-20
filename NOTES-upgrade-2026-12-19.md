@@ -554,3 +554,28 @@ seat-3 mechanism, triggered by something that is not a simple allocation.
 
 **Still to do:** add the per-request counters seat 1 asked for (burst rounds, MTP rounds, accepted drafts) and the page-in
 delta, so every request in the log carries why it was slow. That turns this from a story into a record.
+
+## 14. GLM 5.4 review (20:55 ET) - what it caught, what I fixed, what is open
+
+Verdict it opened with: the port is real and the parity stopgap is defensible, but `reasoning_effort: auto` as shipped
+was unsafe as the lane default. Three of its findings were confirmed in the code and are fixed in this commit:
+
+1. **The decision ran on the engine mutex outside the queue** (`http.rs:2444` before `enqueue_prepared` at `:2487`;
+   `decisions.rs:1594` locks). A turn waiting for the lock is not in the queue, so `queued_interactive` never saw it and a
+   running batch prefill could not park: the exact guarantee `c2ba818` was built for, bypassed on every auto turn.
+   **Fixed:** `auto_needs_reasoning` now `try_lock`s and returns `None` when the lane is busy, so a busy lane makes the turn
+   fast instead of making it queue behind the mutex, and the skip is logged.
+2. **`auto` meant "always think" on `/v1/messages` and `/v1/responses`** - `prepare_prompt` passed the literal through and
+   `normalize_qwen4_effort` drops unknown levels into `"high"`. **Fixed:** any route that does not run the decision maps
+   `auto` to `none` and says so on the log line.
+3. **User text reached a control-token-parsed prompt.** `format_shared_prefix` interpolates the state into a string that
+   `tok.encode` parses with special tokens enabled (`decisions.rs:1719`), so a quoted `<|im_end|>` inside a message could
+   close the turn and steer the decision. **Fixed:** `neutralise_control_tokens` spaces out `<|` and `|>` in the state,
+   with a test on a hostile string.
+
+**Open, and it is right about all of them:** the threshold is untested against real traffic (five hand-picked turns, all
+saturated at 0.019/0.998 - 0.5 is any number, not a tuned one); on tool-result turns the four-message window contains no
+user turn, so the decision is close to arbitrary; `presence_penalty` with temperature 0 makes sampling non-greedy and drops
+the greedy fast path, which is a cost we took without measuring; and the note's S1b mechanism for the gemv_kq parity break
+does not match the shader, so the commit message for 9a3f7d3 overstates what was proven. S1e (the two-row strategy left
+enabled under exact verify) is still open.

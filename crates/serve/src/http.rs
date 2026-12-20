@@ -1026,6 +1026,15 @@ pub fn prepare_prompt(
         .as_deref()
         .or(anth_budget_eff)
         .or(default_effort);
+    // A route that does not run the auto decision must never pass "auto" on as a level: the Qwen4
+    // renderer's default arm would open a thinking span on every turn, silently.
+    let eff = match eff {
+        Some(e) if e.trim().eq_ignore_ascii_case("auto") => {
+            eprintln!("lunatic: reasoning_effort=auto is implemented on /v1/chat/completions only; this route runs fast");
+            Some("none")
+        }
+        other => other,
+    };
     let enable_thinking = raw_body
         .and_then(|v| v.get("enable_thinking").or_else(|| v.get("chat_template_kwargs")?.get("enable_thinking")))
         .and_then(|b| b.as_bool())
@@ -2444,7 +2453,8 @@ async fn chat_completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Resp
             let p = tokio::task::spawn_blocking(move || crate::decisions::auto_needs_reasoning(&eng, &state))
                 .await
                 .ok()
-                .and_then(|r| r.ok());
+                .and_then(|r| r.ok())
+                .flatten();
             if let Some(p) = p {
                 eprintln!(
                     "lunatic: auto reasoning p={p:.3} -> {}",
