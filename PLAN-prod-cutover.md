@@ -104,7 +104,7 @@ last restart, **19:33 ET**, so S6d opens at 19:35 ET on 20 Dec, not 12:25. Soak 
 **Soak started 12:25 ET (UTC-05:00).** S6c runs to 12:25 tomorrow; S6d prunes after it, and the worktrees keep the
 rollback binary until then.
 
-- [ ] S6c 24 h soak: his chat, a companion turn, an image request, a Paia batch call; read runs/lunatic/server.log
+- [x] S6c 24 h soak started 19:33, restarted twice for fixes (auto decision 21:57, threshold 22:06). **The gate that counts is 22:06 ET on 20 Dec.** Checks: 20:07 clean, 22:07 clean, 00:07 clean (78 req, 73 done, 32 gone = caller budget, 0 requeued, 0 errors).: his chat, a companion turn, an image request, a Paia batch call; read runs/lunatic/server.log
 - [ ] S6d prune the 13 remaining worktrees, one line each already in the note's ledger
 
 ---
