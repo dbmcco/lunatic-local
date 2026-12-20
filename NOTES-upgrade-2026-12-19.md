@@ -579,3 +579,30 @@ user turn, so the decision is close to arbitrary; `presence_penalty` with temper
 the greedy fast path, which is a cost we took without measuring; and the note's S1b mechanism for the gemv_kq parity break
 does not match the shader, so the commit message for 9a3f7d3 overstates what was proven. S1e (the two-row strategy left
 enabled under exact verify) is still open.
+
+## 15. Scoring the decision against real turns (22:00 ET)
+
+Sixty user turns pulled from the companion session transcripts, replayed through the live lane with `auto` and labelled
+by hand against one rubric: needs step-by-step reasoning, arithmetic or multi-step inference, or does not. No turn text
+left the machine and none is quoted here.
+
+The first rater I tried was the local 4B on a second port; it answered "no" to all sixty, so it was not rating and is
+discarded. The labels are mine - one rater.
+
+| threshold | turns that thought | missed (needed it, ran fast) | over-called | agreement |
+|---|---|---|---|---|
+| 0.15 | 26 | 2 | 10 | 80% |
+| **0.20** | **22** | **3** | **7** | **83%** |
+| 0.25 | 22 | 3 | 7 | 83% |
+| 0.30 | 17 | 7 | 6 | 78% |
+| 0.50 (as shipped) | 13 | **9** | 4 | 78% |
+
+Separation is real but overlapping: median probability 0.56 on the turns that need thinking against 0.08 on the ones that
+do not, with nine turns inside 0.3-0.7.
+
+**Changed:** `AUTO_REASONING_P` 0.5 -> 0.2, because at 0.5 the decision missed half the turns that actually needed
+reasoning. A miss costs a wrong or thin answer; an over-call costs four to ten seconds.
+
+**Caveats that stand:** one rater; companion chat only, with no agent tool loops - the case the review called weakest;
+and the probabilities came from the same model family that serves the lane. The lane restarted at 22:06 ET to pick this
+up, so the soak clock (S6c) starts there.

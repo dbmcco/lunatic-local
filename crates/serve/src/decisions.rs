@@ -2171,9 +2171,10 @@ mod nemotron_decision_tests {
     }
 }
 
-/// Threshold on the calibrated probability of "this needs step-by-step reasoning".
-/// One number, named, so the policy is visible rather than buried in a comparison.
-pub const AUTO_REASONING_P: f64 = 0.5;
+/// Threshold, set from sixty real companion turns on 19 Dec: at 0.5 it missed 9 of the 18 turns "this needs step-by-step reasoning".
+/// that needed thinking; at 0.2 it misses 3 and over-calls 7 (agreement 83%). A miss costs an answer,
+/// an over-call costs seconds.
+pub const AUTO_REASONING_P: f64 = 0.2;
 
 /// `reasoning_effort: "auto"`: one Boolean decision over the user's last turn decides whether this
 /// request opens a thinking span. Nothing else - no keywords, no length rule, no per-caller list.
@@ -2223,8 +2224,8 @@ mod auto_reasoning_tests {
     #[test]
     fn the_threshold_decides_between_thinking_and_a_fast_turn() {
         assert_eq!(auto_effort(0.0), "none");
-        assert_eq!(auto_effort(0.49), "none");
-        assert_eq!(auto_effort(0.5), "high");
+        assert_eq!(auto_effort(0.19), "none");
+        assert_eq!(auto_effort(0.2), "high");
         assert_eq!(auto_effort(0.97), "high");
     }
 }
