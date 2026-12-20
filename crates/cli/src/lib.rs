@@ -76,7 +76,7 @@ pub fn render_help(topic: HelpTopic) -> String {
         HelpTopic::Overview => format!(
             "{ver} — High-throughput local LLM/VLM inference & calibrated decision server
 Backends: Apple Silicon Metal 4 (macOS), Vulkan XMX/WMMA (Linux), NVIDIA CUDA sm_120a/sm_86/sm_121a (Linux)
-Architectures: nemochonk (Mistral 5 Nano), hunyuan-dense (Hy-MT3-1.8B, Apple Silicon), muse-glimmer (Muse Glimmer 1.5, Metal & Vulkan), qwen35, qwen35moe (Qwen 3.5/3.6/3.8), qwen4/qwen4exp, nemotron_h/nemotron_h_moe (Nemotron 3/3.5), mistral3 (Nemotron-3.5-Decision), inkling2_loop, flint, mmproj ViT
+Architectures: nemochonk (Mistral 5 Nano), hunyuan-dense (Hy-MT3-1.8B, Apple Silicon), muse-glimmer (Muse Glimmer 1.5, CUDA, Metal & Vulkan), qwen35, qwen35moe (Qwen 3.5/3.6/3.8), qwen4/qwen4exp, nemotron_h/nemotron_h_moe (Nemotron 3/3.5), mistral3 (Nemotron-3.5-Decision), inkling2_loop, flint, mmproj ViT
 
 USAGE:
   lunatic-local <COMMAND> [OPTIONS]
@@ -110,7 +110,7 @@ KEY `serve` OPTIONS:
   --mmproj <MMPROJ.gguf>          Explicit multimodal ViT projector GGUF (auto-discovered if sibling exists)
   --no-mmproj                     Disable automatic sibling mmproj vision loading
   --kv-bf16 | --kv-fp8            Use BF16 or FP8 KV cache compression (CUDA / supported engines)
-  --kv-q8                         Use Q8_0 KV cache compression (Muse Glimmer Metal, ~47% less KV RAM)
+  --kv-q8                         Use Q8_0 KV cache compression (Muse Glimmer Metal & CUDA, ~47% less Global KV RAM)
   --bf16                          Force BF16 compute path where supported
   --chunk <TOKENS>                Prefill chunk size override
   --tp <1|2>                      Tensor-parallel GPU count (CUDA TP=1 or PCIe TP=2) [default: 1]
@@ -223,15 +223,15 @@ OPTIONS:
   --draft <PATH>                  Draft GGUF (including Wave32 Qwen3.x DFlash), or native Inkling Inco
                                   DFlash2 directory (CUDA, TP=1, one slot)
   --no-draft                      Disable speculative decoding / built-in MTP
-  Muse Glimmer 1.5                Native Metal IQ2–4, K-quants, Q4/5/8, F16/BF16/F32; one text slot, FP16 or --kv-q8 KV
-                                  Opt-in --draft <DFlash-2 GGUF>, greedy & T>0 sampled; adaptive by default
-                                  --n-draft 1..15 fixes the proposal limit and disables suffix bursts
+  Muse Glimmer 1.5                CUDA (NVFP4 & all 23 .qsc quants up to 1M ctx, auto-discovered block-16 DFlash-2),
+                                  native Metal (IQ2–4, K-quants, Q4/5/8, F16/BF16/F32) & Vulkan; FP16 or --kv-q8 KV
+                                  Greedy & T>0 sampled DFlash-2; --n-draft 1..15 fixes proposal limit
   --n-draft <N>                   Draft tokens proposed per verification step
   --spec-margin <F>               Logit margin threshold for near-lossless speculative acceptance
   --chunk <TOKENS>                Prefill chunk size override
   --bf16                          Prefer BF16 execution path
   --kv-bf16 | --kv-fp8            KV cache precision override
-  --kv-q8                         Q8_0 KV cache compression (Muse Glimmer Metal)
+  --kv-q8                         Q8_0 KV cache compression (Muse Glimmer Metal & CUDA)
   --tp <1|2>                      CUDA tensor parallelism degree (1 or 2 GPUs) [default: 1]
   --pp <1..8>                     CUDA pipeline-parallel stages (1..8, e.g. --pp 4 --tp 2 for 8x RTX 3090) [default: 1]
   --devices <d0[,d1]>             Explicit CUDA GPU indices (e.g. `0` or `0,1`)

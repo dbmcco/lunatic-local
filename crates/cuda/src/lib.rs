@@ -18,6 +18,10 @@ pub mod engine;
 #[cfg(feature = "cuda")]
 pub mod flint;
 #[cfg(feature = "cuda")]
+pub mod glimmer;
+#[cfg(feature = "cuda")]
+pub mod glimmer_dflash2;
+#[cfg(feature = "cuda")]
 pub mod mtp;
 #[cfg(feature = "cuda")]
 pub mod nemochonk_runner;
@@ -66,6 +70,8 @@ pub use dflash::{discover_dflash_gguf, DFlashCuda, DFlashGgufConfig, DFlashPropo
 pub use engine::CudaEngine;
 #[cfg(feature = "cuda")]
 pub use flint::{FlintCuda, FlintCudaConfig};
+#[cfg(feature = "cuda")]
+pub use glimmer::GlimmerCuda;
 #[cfg(feature = "cuda")]
 pub use nemochonk_runner::NemoChonkCuda;
 #[cfg(feature = "cuda")]

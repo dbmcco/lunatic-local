@@ -179,6 +179,37 @@ This measures warmed, single-request end-to-end tokens/s including prefill and H
 
 ---
 
+## Benchmarks (NVIDIA RTX PRO 6000 — 96 GB GDDR7, `sm_120a` CUDA: Meta Muse Glimmer 1.5 30B `NVFP4` + `DFlash-2`)
+
+Measured on both `1× NVIDIA RTX PRO 6000 Blackwell Server Edition` (`97,887 MiB` GDDR7, CC `12.0` / `sm_120a`, `188` SMs, `600 W`, driver `580.178.04`) and `1× NVIDIA RTX PRO 6000 Blackwell Workstation Edition` (`450 W`, driver `595.99.02`, `0` `cuBLAS`/`NCCL`/`libcudart` dependencies, `GLIBC <= 2.34` on Ubuntu 22.04, `STACK:0, LOCAL:0`, `0` `compute-sanitizer` `memcheck`/`racecheck` errors) running `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf`, `16.36 GB` + `dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`, `1.88 GB`, `24/24` identical greedy replies vs `--no-draft` on `scripts/glimmer_quality.py`) head-to-head on the **exact same physical GPU** against Meta's [`muse-inference`](https://github.com/meta-models/muse-inference) `0.1.0rc7` (`cuda-nvfp4-text` ExecuTorch AOTI + Helion `sm_120` kernels + `DFlash-2` `w = 16`, `--concurrency 1`). Full tables & methodology in [`docs/superpowers/specs/2026-12-19-glimmer-rtxpro6000-benchmarks.md`](./superpowers/specs/2026-12-19-glimmer-rtxpro6000-benchmarks.md), saved per-trial JSON in [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000-2026-12-19.json`](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000-2026-12-19.json), and step-by-step guide in [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000.md`](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtxpro6000.md):
+
+### 1. Paired 5-Trial `AB` / `BA` End-to-End & Cold/Warm HTTP Sweep (`RTX PRO 6000 Server Edition` `600 W`, `512..128K` + `1M` Context)
+
+| Workload / Metric (`600 W` `RTX PRO 6000 Server Edition`) | **`lunatic-local` CUDA (`NVFP4` + `DFlash-2`)** | Meta `muse-inference` (`cuda-nvfp4-text` + Helion + `DFlash-2`) | Result |
+|---|---:|---:|---|
+| **`compare_glimmer.py` — `code` (`512` tok)** | **`402.26` / `408.36 tok/s`** *(`1.254 s`, best `1.173 s` / `436.5`)* | `327.28` / `330.63 tok/s` *(`1.564` / `1.549 s`)* | **`+22.9%..+23.5%` faster (`-295 ms`)** |
+| **`compare_glimmer.py` — `prose` (`512` tok)** | **`173.06` / `175.45 tok/s`** *(`2.918 s`, best `2.743 s` / `186.7`)* | `163.39` / `164.89 tok/s` *(`3.134` / `3.105 s`)* | **`+5.9%..+6.4%` faster (`-187 ms`)** |
+| **`compare_glimmer.py` — `copy` (`512` tok)** | **`707.20` / `713.55 tok/s`** *(`0.718 s`, best `0.666 s` / `768.8`)* | `517.51` / `520.51 tok/s` *(`0.989` / `0.984 s`)* | **`+36.7%..+37.1%` faster (`-266 ms`)** |
+| **Cold `~512` HTTP TTFT & Decode (`548` pt)** | **`75.9 ms`** *(`7,220 tok/s`)* · **`206.2 tok/s` dec** *(best `238.4`)* | `96.5 ms` *(`5,681 tok/s`)* · `185.1 tok/s` dec | **`+27.1%` prefill · `+11.4%` decode** |
+| **Cold `~2K` HTTP TTFT & Decode (`2,052` pt)** | **`187.7 ms`** *(`10,933 tok/s`, raw `12,968`)* · `177.9` *(mean **`190.8`**)* | `206.3 ms` *(`9,945 tok/s`)* · `181.6` *(mean `185.1`)* | **`+9.9%` prefill · `+3.1%` mean dec** |
+| **Cold `~8K` HTTP TTFT & Decode (`8,350` pt)** | **`681.2 ms`** *(`12,258 tok/s`, best `12,285`)* · **`206.9 tok/s` dec** | `737.1 ms` *(`11,328 tok/s`)* · `176.3 tok/s` dec | **`+8.2%` prefill · `+17.4%` decode** |
+| **Cold `~32K` HTTP TTFT & Decode (`33,803` pt)** | **`2,849.8 ms`** *(`11,861 tok/s`)* · **`183.1 tok/s` dec** *(best `193.9`)* | `3,198.0 ms` *(`10,570 tok/s`)* · `183.2 tok/s` dec | **`-348 ms` TTFT (`+12.2%` prefill)** |
+| **Cold `~128K` HTTP TTFT & Decode (`127,045` pt)** | **`14,831.4 ms`** *(`8,566 tok/s`)* · **`162.9 tok/s` dec** *(best `194.5`)* | `16,327.1 ms` *(`7,781 tok/s`)* · `123.0 tok/s` dec | **`-1.50 s` TTFT (`+10.1%` pf) · `+32.4%` decode** |
+| **Warm `32K` Multi-Turn Prefix-Cache (`33,448` cached)** | **`43.0 ms` TTFT** · **`475.2 tok/s` dec** *(best `554.1`)* | `184.1 ms` TTFT · `382.4 tok/s` dec | **`4.28×` lower TTFT · `+24.3%` decode** |
+| **`BurstEdit` Code Refactor (`1,600` tok, `"prediction"`)** | **`1,571.8–1,624.3 tok/s`** *(`0.862–1.018 s` wall)* | *Unsupported* | Dual-view `SuffixDrafter` cursor |
+| **Full `1M` (`1,048,576`) Active Context (`Q8_0` / `FP16` KV)** | **`29.54–38.14 GiB`** (**`274.1 tok/s`** `DFlash-2` decode) | Hard-capped at `876,544` | **Full `1M` context in `< 30–39 GiB`** |
+
+*(On a higher-IPC desktop-clocked `450 W` `RTX PRO 6000 Workstation Edition`, `lunatic-local` reaches **`453.79 tok/s` `code`, `771.92 tok/s` `copy`, `183.97 tok/s` `prose`, `65.9 ms` `512` TTFT, `37.0 ms` warm `32K` TTFT, and `524.2 tok/s` warm `32K` decode**, also beating `muse-inference` across every paired category; see [`2026-12-19-glimmer-rtxpro6000-benchmarks.md`](./superpowers/specs/2026-12-19-glimmer-rtxpro6000-benchmarks.md).)*
+
+### 2. Key RTX PRO 6000 `sm_120a` Kernel & Runtime Highlights
+
+- **Fused `SwiGLU + NVFP4` & `PostNorm + Residual + PreNorm + NVFP4` + `BK = 128` `W4A4` (`OMMA.SF.16864`) FFN:** `gl_swiglu_quant_nvfp4_sm120` and `gl_postnorm_res_prenorm_nvfp4_sm120` write `NVFP4` + `UE4M3` scales directly into `d_splitk` (eliminating `112` CUDA Graph launches per speculative round and `136+ GiB` / `544+ GiB` of `BF16` DRAM traffic on `PP32768` / `PP131072`), while 4-slot `BK = 128` `qsc_gemm_imma32_nvfp4_w4a4_rep_128x128_sm120` halves prefill CTA barriers (`12,968 tok/s` raw `PP2048`, `12,258 tok/s` HTTP `8K`, `11,861 tok/s` HTTP `32K`, `14.83 s` HTTP `128K` TTFT).
+- **Software-Pipelined Double-Buffered `W4A16` (`HMMA.16816.F16`) & L2-Unpacked `MXFP8` (`QMMA.SF.16832`) Attention / `lm_head`:** `qsc_gemm_nvfp4_w4a16_rep_smallm_sm120` double-buffers `s_x_f16[2][32][36]` and prefetches `q_nxt`/`sfa_nxt` across `X` global-to-shared + `HMMA` (`M <= 32`), paired with 1-shot L2-resident `W_mxfp8` unpack (`gm >= 8`) and 1-sync `enqueue_propose_block -> copy_dtod -> enqueue_verify_greedy` pipelining.
+- **`512`-Thread `gx = 1` Target `M = 16` Split-K Global Attention + Tensor-Core Split-K `DFlash-2` Attention + Exact FlashAttention Rescale/`FP16`-Zero Skips:** `gl_attn_gqa16_tc_part_m16` (`Split-K = 94` across `188` SMs) and `gl_df2_attn_tc_part` (`Split-K = 20`) halve long-context Global KV and DFlash-2 ring DRAM reads, while pre-scaled `Q * (kq_scale * LOG2E)`, exact `m_tile > M` `o *= 1.0f` skip, and `FP16`-zero `P @ V` skip (with exact FP32 `p_sum` denominator preservation) cut `32K..128K` Global NoPE latency by `~25%`.
+- **Zero-Stall 7-Slot Ring Prefill + Post-TTFT Deferred `DFlash-2` Priming + Pure-ASCII `PRE_GPT4O` DFA:** Flushes SSE token 1 immediately after prefill before `df2.commit_taps` / `PrefixSlots` checkpointing / `SuffixDrafter`, skips redundant `auto_views` re-tokenization when `DFlash-2` is active, and runs an O(N) pure-ASCII `PRE_GPT4O` scanner (`10,011/10,011` exact regex parity) + 32-thread parallel BPE.
+
+---
+
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA)
 
 Measured on NVIDIA GeForce RTX 5090 (32 GB GDDR7 @ 1,792 GB/s, CC `12.0` / `sm_120a`, 575W power limit,

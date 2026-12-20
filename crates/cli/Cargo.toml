@@ -44,7 +44,6 @@ required-features = ["vulkan"]
 [[bin]]
 name = "perf_glimmer"
 path = "src/bin/perf_glimmer.rs"
-required-features = ["vulkan"]
 
 [[bin]]
 name = "perf_nemotron"
