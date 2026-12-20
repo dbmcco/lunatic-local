@@ -518,3 +518,39 @@ The 14:07 wake measured 117 chat calls through the lane and **zero** decisions: 
 `reasoning_effort` on every request (near-certainly `none`), and an explicit level beats the lane default, as it must.
 So the switch is built, on, and reachable, but the agents cannot escalate until their client sends `auto` - one field in
 a repo that is not this one.
+
+## 13. The speed swings: three seats, four tests, and what is still standing (21:45 ET)
+
+Three read-only seats on the code, then four measurements on the live lane.
+
+**Seat 1 (kernel path).** Speculation is never switched off for long; the swings are inside the generation. Fast requests ride
+BurstEdit (copying a continuation it already knows) and accepted MTP drafts; slow ones keep proposing and have the drafts
+rejected, so each round costs a full verify to advance one token. Discriminator: count burst rounds, MTP rounds and accepted
+drafts per request.
+
+**Seat 2 (state between requests).** Speculation is chosen fresh per request, so an abandoned call cannot switch it off. It did
+find a real defect: `prefill_fast_ex` bails on cancel before publishing the prompt-end checkpoint (`qwen4_gpu.rs:3835`), the
+error propagates past every `save_prefix_ckpt*` call, and the worker clears its probes without resetting live state
+(`lib.rs:3024-3091`). A later request with a matching prefix can bind the stale banked `PendingLive` anchor. Cost is a wasted
+read, not wrong tokens; the numerical risk is unproven. **Worth fixing regardless of the speed question.**
+
+**Seat 3 (OS and residency).** The strongest fit: on macOS 15+ the IOGPU wired-memory collector unwires idle GPU memory, and
+under swap pressure the kernel reclaims the file-backed weight pages; every decode step then pays re-fault and re-wire cost
+scaling with the model. Self-heals when the working set is faulted back. The MTLResidencySet protects only what fits under
+`recommendedMaxWorkingSetSize - 64 MiB - pinned`, and the OS can still unwire what is in the set.
+
+**Tests run after the seats reported:**
+
+| test | result |
+|---|---|
+| sampling shape (greedy, presence_penalty, temperature 0.7, top_p) | 36-48 tok/s every way: not the caller's options |
+| 5 s gaps vs 75 s idle, same prompt | **5.2, 5.7, 15.4 tok/s** during a busy stretch, then **71.0, 72.4** after 75 s quiet |
+| page-ins per request | 405, 230, 63 MiB on the slow ones; 19 MiB on the fast ones |
+| 8 GiB of deliberate memory pressure | 69-71 tok/s, unchanged |
+
+So idleness is not the trigger (the idle test was *faster*), sampling is not the trigger, and plain memory pressure does not
+reproduce it. What does stand: the slow requests each page in hundreds of MiB of the model, and the fast ones do not - the
+seat-3 mechanism, triggered by something that is not a simple allocation.
+
+**Still to do:** add the per-request counters seat 1 asked for (burst rounds, MTP rounds, accepted drafts) and the page-in
+delta, so every request in the log carries why it was slow. That turns this from a story into a record.
