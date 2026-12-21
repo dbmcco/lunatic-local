@@ -11,6 +11,7 @@ cuda = ["dep:cudarc"]
 
 [dependencies]
 anyhow.workspace = true
+cancel = { path = "../cancel" }
 bytemuck.workspace = true
 half.workspace = true
 libc.workspace = true
@@ -18,6 +19,7 @@ memmap2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 gguf = { path = "../gguf" }
+prefix-cache = { path = "../prefix-cache" }
 model = { path = "../model", default-features = false }
 quant = { path = "../quant" }
 sidecar = { path = "../sidecar" }

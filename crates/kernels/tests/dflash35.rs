@@ -43,7 +43,7 @@ fn wave32_dflash_matches_cpu() -> Result<()> {
     let pipe = gpu.new_pipe_sg(
         DFLASH35_SPV,
         &[&qb, &qb, &kb, &vb, &out, &qb],
-        28,
+        std::mem::size_of::<AttnPush>() as u32,
         256,
         &[],
         32,
@@ -51,12 +51,13 @@ fn wave32_dflash_matches_cpu() -> Result<()> {
     for window in [0usize, 5, 17] {
         let pc = AttnPush {
             op: 4,
-            pos: (pos | nt << 16) as u32,
+            pos: pos as u32,
             ctx: window as u32,
             n_heads: HEADS as u32,
             n_kv: KV as u32,
             hd: D as u32,
             scale: 1. / (D as f32).sqrt(),
+            meta: nt as u32,
         };
         gpu.run_items(
             &[Item::Dispatch2(
@@ -111,7 +112,7 @@ fn wave32_dflash_matches_cpu() -> Result<()> {
     let a = gpu.new_pipe_sg(
         DFLASH35_SPV,
         &[&x, &vals, &x, &x, &ids, &x],
-        28,
+        std::mem::size_of::<AttnPush>() as u32,
         256,
         &[],
         32,
@@ -119,12 +120,16 @@ fn wave32_dflash_matches_cpu() -> Result<()> {
     let b = gpu.new_pipe_sg(
         DFLASH35_SPV,
         &[&vals, &ids, &x, &x, &out, &x],
-        28,
+        std::mem::size_of::<AttnPush>() as u32,
         256,
         &[],
         32,
     )?;
-    let push = |stage| elementwise::push(elementwise::PF_BATCH_ARGMAX, 9000, 0., 0., stage, 0, 2);
+    let push = |stage| {
+        let mut p = elementwise::push(elementwise::PF_BATCH_ARGMAX, 9000, 0., 0., stage, 0, 2);
+        p.extend_from_slice(&0u32.to_ne_bytes());
+        p
+    };
     gpu.run_items(
         &[
             Item::Dispatch2(&a, &push(0), 64, 1, false),
@@ -135,7 +140,7 @@ fn wave32_dflash_matches_cpu() -> Result<()> {
     let mut got = [0u32; 2];
     gpu.read_buf(&out, bytemuck::cast_slice_mut(&mut got))?;
     assert_eq!(got, [8197, 1]);
-    let ranks = gpu.new_pipe_sg(DFLASH35_SPV, &[&x, &vals, &x, &x, &out, &x], 28, 256, &[], 32)?;
+    let ranks = gpu.new_pipe_sg(DFLASH35_SPV, &[&x, &vals, &x, &x, &out, &x], std::mem::size_of::<AttnPush>() as u32, 256, &[], 32)?;
     gpu.run_items(&[Item::Dispatch2(&ranks, &push(2), 2, 1, false)], 1)?;
     let mut ranked = [0u32; 8];
     gpu.read_buf(&out, bytemuck::cast_slice_mut(&mut ranked))?;

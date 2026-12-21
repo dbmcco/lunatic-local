@@ -24,12 +24,13 @@ constexpr constant uint KV_STRIDE = (FA_HD == 128u) ? 64u : 128u;
 
 struct Pc {
     uint  op;
-    uint  pos;     // for ATTEND_PREFILL: `pos0 | (n_tok << 16)`
+    uint  pos;     // full-width `pos0` (`0xFFFFFFFF` = read `pos_buf[0]`, `0xFFFFFFFE` = segmented prefill, bit 29 = plain-prefill frame slot)
     uint  ctx;
     uint  n_heads;
     uint  n_kv;
     uint  hd;
     float scale;
+    uint  meta;    // ATTEND_PREFILL/ATTEND_PLAIN_PREFILL/ATTEND_DFLASH: `n_tok | (l_main << 16) | (parent_b << 24)`
 };
 
 kernel void main0(
@@ -79,18 +80,17 @@ kernel void main0(
 
         bool is_seg   = (pc.pos == 0xFFFFFFFEu);
         device const uint* fr = reinterpret_cast<device const uint*>(scr);
-        uint pos0     = is_seg ? fr[0] : (gated ? (pc.pos & 0xFFFFu) : pc.pos);
+        uint pos0     = is_seg ? fr[0] : pc.pos;
         uint slot = 0u;
         if (!gated && !is_seg && (pos0 & 0x20000000u)) {
             slot = fr[8];
             pos0 &= 0x1FFFFFFFu;
         }
-        uint l_main   = (is_seg || !gated) ? 0u : ((pc.pos >> 24u) & 0xFu);
-        uint parent_b = is_seg ? 0u : (pc.pos >> 28u);
-        // When `l_main == 0` (standard prefill chunk, e.g. `n_tok == 512 = 0x0200`), bits `16..31` hold full 16-bit `n_tok`!
+        uint n_tok    = pc.meta & 0xFFFFu;
+        uint l_main   = (is_seg || !gated) ? 0u : ((pc.meta >> 16u) & 0xFFu);
+        uint parent_b = is_seg ? 0u : (pc.meta >> 24u);
         uint seg_off  = 0u;
         uint kv_off   = 0u;
-        uint n_tok;
         if (is_seg) {
             uint n_segs = fr[5];
             if (wg_id.z >= n_segs) return;
@@ -98,10 +98,6 @@ kernel void main0(
             seg_off = fr[stab];
             n_tok   = fr[stab + 1u];
             kv_off  = gated ? seg_off : fr[stab + 2u];
-        } else if (!gated) {
-            n_tok = pc.ctx;
-        } else {
-            n_tok = (l_main > 0u) ? ((pc.pos >> 16u) & 0xFFu) : (pc.pos >> 16u);
         }
         uint q_tile   = wg_id.x / pc.n_heads;
         uint h      = wg_id.x - q_tile * pc.n_heads;
@@ -296,8 +292,8 @@ kernel void main0(
     uint tok = (is_pf || is_df) ? (wg_id.x / pc.n_heads) : 0u;
     uint h   = (is_pf || is_df) ? (wg_id.x - tok * pc.n_heads) : wg_id.x;
     uint seg_off = 0u;
-    uint pos0_df = plain ? pc.pos : (pc.pos & 0xFFFFu);
-    uint ntok_df = pc.pos >> 16u;
+    uint pos0_df = pc.pos;
+    uint ntok_df = pc.meta & 0xFFFFu;
     if (is_seg_pf) {
         device const uint* fr = reinterpret_cast<device const uint*>(scr);
         uint n_segs = fr[5];

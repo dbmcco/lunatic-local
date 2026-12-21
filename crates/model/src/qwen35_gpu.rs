@@ -1168,6 +1168,8 @@ pub struct Qwen35Gpu {
     pub kv_q8: bool,
     pub last_prefix_hit: usize,
     costs: [WaveCosts; 2],
+    prompt_hints: prefix_cache::PromptHints,
+    last_prefix_report: prefix_cache::PrefixReport,
     governor: SpecGovernor,
     think_tok_id: Option<u32>,
     keep: Vec<Buf>,
@@ -2451,6 +2453,8 @@ impl Qwen35Gpu {
             kv_q8,
             last_prefix_hit: 0,
             costs: Default::default(),
+            prompt_hints: prefix_cache::PromptHints::default(),
+            last_prefix_report: prefix_cache::PrefixReport::default(),
             governor: SpecGovernor::new(),
             think_tok_id,
             keep,
@@ -2651,12 +2655,23 @@ impl Qwen35Gpu {
                     .map(|rel| tail_lo + rel)
                     .filter(|&sp| sp > hit && sp < ids.len())
             });
+            let mut targets = self
+                .prompt_hints
+                .plan_prefill_anchors(ids.len(), hit, 1, Q35_BANK_GROW_STRIDE, 0);
+            if let Some(sp) = self.prompt_hints.pre_gen_end.or(think_split) {
+                if sp > hit && sp < ids.len() && !targets.iter().any(|&(p, _)| p == sp) {
+                    targets.push((sp, prefix_cache::AnchorKind::PromptEnd));
+                    targets.sort_unstable_by_key(|&(p, _)| p);
+                }
+            }
+            let mut next_target_idx = 0usize;
             let mut cur = hit;
             while cur < ids.len() {
+                cancel::check()?;
                 let mut chunk_end = (cur + cap).min(ids.len());
-                if let Some(sp) = think_split {
-                    if cur < sp && chunk_end > sp {
-                        chunk_end = sp;
+                if let Some(&(tp, _)) = targets.get(next_target_idx) {
+                    if cur < tp && chunk_end > tp {
+                        chunk_end = tp;
                     }
                 }
                 let chunk = &ids[cur..chunk_end];
@@ -2671,10 +2686,21 @@ impl Qwen35Gpu {
                 self.record_kv_written(pos as usize, chunk, false);
                 pos += chunk.len() as u32;
                 cur = chunk_end;
+                let mut hit_target = false;
+                while let Some(&(tp, _)) = targets.get(next_target_idx) {
+                    if cur >= tp {
+                        if cur < ids.len() && cur == tp {
+                            hit_target = true;
+                        }
+                        next_target_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
                 let remaining = ids.len() - cur;
                 if remaining == 0 {
                     self.save_prefix_ckpt_ex(gpu, false, true)?;
-                } else if Some(cur) == think_split || cur % Q35_BANK_GROW_STRIDE == 0 || (use_qsa_wave32(gpu) && (64..64 + cap).contains(&remaining)) {
+                } else if hit_target || Some(cur) == think_split || cur % Q35_BANK_GROW_STRIDE == 0 || (use_qsa_wave32(gpu) && (64..64 + cap).contains(&remaining)) {
                     self.save_prefix_ckpt_ex(gpu, false, false)?;
                 }
             }
@@ -3277,6 +3303,27 @@ impl Qwen35Gpu {
         }
     }
 
+    pub fn set_prompt_hints(&mut self, hints: prefix_cache::PromptHints) {
+        self.prompt_hints = hints;
+    }
+
+    pub fn last_prefix_report(&self) -> &prefix_cache::PrefixReport {
+        &self.last_prefix_report
+    }
+
+    pub fn reusable_prefix_len(&self, prompt: &[u32], with_mtp: bool) -> usize {
+        self.history_cache
+            .find_best(
+                prompt,
+                prompt.len(),
+                with_mtp && self.has_mtp,
+                self.has_dflash(),
+                false,
+                true,
+            )
+            .map_or(0, |(_, _, l)| l)
+    }
+
     pub fn restore_prefix_or_reset(&mut self, gpu: &Gpu, prompt: &[u32], with_mtp: bool) -> Result<usize> {
         self.restore_prefix_or_reset_inner(gpu, prompt, with_mtp, prompt.len(), false, false, false)
     }
@@ -3310,14 +3357,23 @@ impl Qwen35Gpu {
         need_df: bool,
     ) -> Result<usize> {
         let need_mtp = with_mtp && self.has_mtp;
-        let Some((bi, ai, l)) = self.history_cache.find_best(
+        let best = self.history_cache.find_best(
             prompt,
             limit,
             need_mtp,
             need_df,
             allow_exact_state_only,
             allow_exact_h_end,
-        ) else {
+        );
+        self.last_prefix_report = prefix_cache::build_simple_report(
+            prompt,
+            best.map_or(0, |(_, _, l)| l),
+            self.history_cache.banks.iter().map(|b| b.tokens.as_slice()),
+            false,
+            false,
+            false,
+        );
+        let Some((bi, ai, l)) = best else {
             self.clear_live_state(gpu)?;
             self.gpu_kv_tokens.clear();
             self.gpu_mtp_kv_tokens.clear();
@@ -3520,14 +3576,32 @@ impl Qwen35Gpu {
                 .map(|rel| tail_lo + rel)
                 .filter(|&sp| sp > 0 && sp < tokens.len())
         });
+        let pos0 = pos;
+        let total_len = pos0 + tokens.len();
+        let mut targets = self
+            .prompt_hints
+            .plan_prefill_anchors(total_len, pos0, 1, Q35_BANK_GROW_STRIDE, 0);
+        if let Some(sp_abs) = self
+            .prompt_hints
+            .pre_gen_end
+            .or_else(|| think_split.map(|sp| pos0 + sp))
+        {
+            if sp_abs > pos0 && sp_abs < total_len && !targets.iter().any(|&(p, _)| p == sp_abs) {
+                targets.push((sp_abs, prefix_cache::AnchorKind::PromptEnd));
+                targets.sort_unstable_by_key(|&(p, _)| p);
+            }
+        }
+        let mut next_target_idx = 0usize;
         let chunk_cap = self.prefill.as_ref().unwrap().chunk_cap();
         let mut off = 0usize;
         let mut total_secs = 0.0;
         while off < tokens.len() {
+            cancel::check()?;
             let mut chunk_end = (off + chunk_cap).min(tokens.len());
-            if let Some(sp) = think_split {
-                if off < sp && chunk_end > sp {
-                    chunk_end = sp;
+            if let Some(&(tp_abs, _)) = targets.get(next_target_idx) {
+                let sp_rel = tp_abs.saturating_sub(pos0);
+                if off < sp_rel && chunk_end > sp_rel {
+                    chunk_end = sp_rel;
                 }
             }
             let chunk_n = chunk_end - off;
@@ -3550,9 +3624,21 @@ impl Qwen35Gpu {
             self.record_kv_written(pos, slice, with_mtp && self.has_mtp);
             pos += chunk_n;
             off = chunk_end;
+            let mut hit_target = false;
+            while let Some(&(tp_abs, _)) = targets.get(next_target_idx) {
+                if pos >= tp_abs {
+                    if pos < total_len && pos == tp_abs {
+                        hit_target = true;
+                    }
+                    next_target_idx += 1;
+                } else {
+                    break;
+                }
+            }
             let rem_tail = tokens.len() - off;
             if rem_tail > 0
-                && (Some(off) == think_split
+                && (hit_target
+                    || Some(off) == think_split
                     || pos % Q35_BANK_GROW_STRIDE == 0
                     || (use_qsa_wave32(gpu) && (64..64 + chunk_cap).contains(&rem_tail)))
             {

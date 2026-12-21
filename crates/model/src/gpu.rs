@@ -488,7 +488,7 @@ impl GpuDecode {
                         let specs = [(0, cfg.head_dim), (1, 6), (2, 8)];
                         let p_af = gpu.new_pipe(kernels::ATTN_SPV, &[
                             b!(i_qg), b!(i_attn), b!(ikv), b!(ivv), b!(q8_attn), b!(sa_attn), b!(i_pos_buf),
-                        ], 28, 256, if cfg.hunyuan { &specs } else { &[] })?;
+                        ], std::mem::size_of::<kernels::AttnPush>() as u32, 256, if cfg.hunyuan { &specs } else { &[] })?;
                         attend_fused_idx.insert(il, push_pipe(&mut pipes, p_af));
                     }
                 }
@@ -813,6 +813,7 @@ impl GpuDecode {
                                 n_kv: cfg.head_count_kv,
                                 hd: cfg.head_dim,
                                 scale,
+                                meta: 0,
                             })
                             .to_vec(),
                             nh as u32,
@@ -977,12 +978,12 @@ impl GpuDecode {
                         Dyn::Append => bytemuck::bytes_of(&AttnPush {
                             op: 0, pos: 0xFFFF_FFFF, ctx,
                             n_heads: cfg.head_count, n_kv: cfg.head_count_kv,
-                            hd: cfg.head_dim, scale,
+                            hd: cfg.head_dim, scale, meta: 0,
                         }).to_vec(),
                         Dyn::Attend => bytemuck::bytes_of(&AttnPush {
                             op: 1, pos: 0xFFFF_FFFF, ctx,
                             n_heads: cfg.head_count, n_kv: cfg.head_count_kv,
-                            hd: cfg.head_dim, scale,
+                            hd: cfg.head_dim, scale, meta: 0,
                         }).to_vec(),
                     });
                 }
@@ -1107,12 +1108,12 @@ impl GpuDecode {
                     Dyn::Append => bytemuck::bytes_of(&AttnPush {
                         op: 0, pos, ctx: self.ctx,
                         n_heads: self.cfg.head_count, n_kv: self.cfg.head_count_kv,
-                        hd: self.cfg.head_dim, scale: self.scale,
+                        hd: self.cfg.head_dim, scale: self.scale, meta: 0,
                     }).to_vec(),
                     Dyn::Attend => bytemuck::bytes_of(&AttnPush {
                         op: 1, pos, ctx: self.ctx,
                         n_heads: self.cfg.head_count, n_kv: self.cfg.head_count_kv,
-                        hd: self.cfg.head_dim, scale: self.scale,
+                        hd: self.cfg.head_dim, scale: self.scale, meta: 0,
                     }).to_vec(),
                 });
             }
@@ -2806,12 +2807,12 @@ impl GpuDecode {
                     Dyn::Append => bytemuck::bytes_of(&AttnPush {
                         op: 0, pos, ctx: self.ctx,
                         n_heads: self.cfg.head_count, n_kv: self.cfg.head_count_kv,
-                        hd: self.cfg.head_dim, scale: self.scale,
+                        hd: self.cfg.head_dim, scale: self.scale, meta: 0,
                     }).to_vec(),
                     Dyn::Attend => bytemuck::bytes_of(&AttnPush {
                         op: 1, pos, ctx: self.ctx,
                         n_heads: self.cfg.head_count, n_kv: self.cfg.head_count_kv,
-                        hd: self.cfg.head_dim, scale: self.scale,
+                        hd: self.cfg.head_dim, scale: self.scale, meta: 0,
                     }).to_vec(),
                 });
             }
@@ -2992,12 +2993,12 @@ impl GpuDecode {
                     Dyn::Append => bytemuck::bytes_of(&AttnPush {
                         op: 0, pos, ctx: self.ctx,
                         n_heads: self.cfg.head_count, n_kv: self.cfg.head_count_kv,
-                        hd: self.cfg.head_dim, scale: self.scale,
+                        hd: self.cfg.head_dim, scale: self.scale, meta: 0,
                     }).to_vec(),
                     Dyn::Attend => bytemuck::bytes_of(&AttnPush {
                         op: 1, pos, ctx: self.ctx,
                         n_heads: self.cfg.head_count, n_kv: self.cfg.head_count_kv,
-                        hd: self.cfg.head_dim, scale: self.scale,
+                        hd: self.cfg.head_dim, scale: self.scale, meta: 0,
                     }).to_vec(),
                 });
             }
@@ -3160,6 +3161,7 @@ impl GpuDecode {
         // lane lives in the prefill (M=4) graph rather than the M=3 verify
         let mut h_src: u8 = 0;
         for ch in prompt.chunks(3) {
+            cancel::check()?;
             let l = ch.len();
             let trio = [
                 ch[0],
@@ -3281,6 +3283,7 @@ impl GpuDecode {
         let mut ppos = 0usize;
         let mut last_lane = 0usize;
         for ch in ids.chunks(3) {
+            cancel::check()?;
             let l = ch.len();
             let trio = [
                 ch[0],
@@ -3330,12 +3333,12 @@ impl GpuDecode {
                     Dyn::Append => bytemuck::bytes_of(&AttnPush {
                         op: 0, pos: kv_pos, ctx: self.ctx,
                         n_heads: self.cfg.head_count, n_kv: self.cfg.head_count_kv,
-                        hd: self.cfg.head_dim, scale: self.scale,
+                        hd: self.cfg.head_dim, scale: self.scale, meta: 0,
                     }).to_vec(),
                     Dyn::Attend => bytemuck::bytes_of(&AttnPush {
                         op: 1, pos: kv_pos, ctx: self.ctx,
                         n_heads: self.cfg.head_count, n_kv: self.cfg.head_count_kv,
-                        hd: self.cfg.head_dim, scale: self.scale,
+                        hd: self.cfg.head_dim, scale: self.scale, meta: 0,
                     }).to_vec(),
                 });
             }

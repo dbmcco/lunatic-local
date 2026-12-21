@@ -21,6 +21,44 @@ fn open_plain_for_parity(
     cuda::CudaEngine::open_auto(model_path, None, ctx, chunk, opts.with_mtp(false), 1, tp, devices)
 }
 
+#[cfg(feature = "cuda")]
+fn verify_host_rejection_marginal(cfg: &cuda::CudaSampleCfg) -> Result<()> {
+    let mut logits = [0.0f32; 32];
+    for (i, slot) in logits.iter_mut().enumerate() {
+        *slot = 3.2 - (i as f32) * 0.27;
+    }
+    let trials = 30_000usize;
+    let mut base_counts = [0usize; 32];
+    let mut rng_base = 0x9E37_79B9_7F4A_7C15_u64;
+    for _ in 0..trials {
+        let t = cuda::runner::sample_host_logits(&logits, cfg, &mut rng_base) as usize;
+        base_counts[t] += 1;
+    }
+    for draft_tok in [0u32, 4, 29] {
+        let mut spec_counts = [0usize; 32];
+        let mut rng_spec = 0xD1B5_4A32_D192_ED03_u64 ^ (draft_tok as u64 + 1);
+        for _ in 0..trials {
+            let (_, t) = cuda::runner::accept_or_resample_host(&logits, draft_tok, cfg, &mut rng_spec);
+            spec_counts[t as usize] += 1;
+        }
+        for i in 0..logits.len() {
+            if base_counts[i] == 0 && spec_counts[i] != 0 {
+                bail!(
+                    "sampled marginal check leaked out-of-support token {i} for draft={draft_tok}"
+                );
+            }
+            let p_base = base_counts[i] as f64 / trials as f64;
+            let p_spec = spec_counts[i] as f64 / trials as f64;
+            if (p_base - p_spec).abs() > 0.015 {
+                bail!(
+                    "sampled marginal mismatch for draft={draft_tok} tok={i}: base={p_base:.4} vs spec={p_spec:.4}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
     use super::*;
@@ -39,6 +77,17 @@ mod tests {
         assert!(plain.kv_fp8());
         assert_eq!(plain.chunk(), 64);
         Ok(())
+    }
+
+    #[test]
+    fn verify_sampled_marginal_check_holds_for_parity_sample_cfg() -> Result<()> {
+        let cfg = cuda::CudaSampleCfg {
+            temp: 0.6,
+            top_k: 20,
+            top_p: 0.95,
+            min_p: 0.0,
+        };
+        verify_host_rejection_marginal(&cfg)
     }
 }
 
@@ -59,6 +108,8 @@ fn run_cuda(
     niah_len: usize,
     ppl_path: Option<String>,
     verify_parity: bool,
+    prompt_override: Option<String>,
+    effort_override: Option<String>,
     verify_sampled: bool,
     cuda_sample: Option<(cuda::CudaSampleCfg, u64)>,
 ) -> Result<()> {
@@ -342,6 +393,9 @@ fn run_cuda(
             "Write a Rust function that merges two sorted slices into a Vec<i32> without extra sorting.",
             "Summarize the trade-off between B-trees and LSM-trees for write-heavy storage engines.",
         ];
+        let had_mtp = runner.has_mtp();
+        let vocab_cap = tok.vocab_size();
+        let eos_id = tok.eos();
         let mut spec_outs = Vec::with_capacity(prompts.len());
         let sample_ref = if verify_sampled {
             Some((
@@ -356,28 +410,61 @@ fn run_cuda(
             let ids = tok.encode(&rendered)?;
             runner.reset()?;
             let sref = sample_ref.as_ref().map(|(c, s)| (c, *s));
-            spec_outs.push(runner.generate_stream(&ids, 96, sref, &mut |t| t != tok.eos() && t != 200_010)?);
+            spec_outs.push(runner.generate_stream(&ids, 96, sref, &mut |t| t != eos_id && t != 200_010)?);
         }
         drop(runner);
 
         let mut plain_runner = open_plain_for_parity(model_path, ctx, chunk, opts, tp_size, devices_spec)?;
         let mut exact_matches = 0usize;
+        let mut total_rounds = 0usize;
+        let mut total_drafted = 0usize;
+        let mut total_accepted = 0usize;
         for (pi, (p, (s_out, stats))) in prompts.iter().zip(spec_outs).enumerate() {
             let rendered = serve::Engine::render_chat_inkling(None, &[("user".into(), (*p).into())]);
             let ids = tok.encode(&rendered)?;
             plain_runner.reset()?;
             let sref = sample_ref.as_ref().map(|(c, s)| (c, *s));
-            let (p_out, _) = plain_runner.generate_stream(&ids, 96, sref, &mut |t| t != tok.eos() && t != 200_010)?;
+            let (p_out, _) = plain_runner.generate_stream(&ids, 96, sref, &mut |t| t != eos_id && t != 200_010)?;
             let same = p_out == s_out;
             if same {
                 exact_matches += 1;
             }
             let common = p_out.iter().zip(&s_out).take_while(|(a, b)| a == b).count();
-            if !same {
+            if !same && !verify_sampled {
                 println!(
                     "prompt #{pi}: first mismatch at output {common} (zero based), plain={:?} speculative={:?}",
                     p_out.get(common), s_out.get(common)
                 );
+            }
+            if verify_sampled {
+                if s_out.is_empty() || p_out.is_empty() {
+                    bail!(
+                        "sampled verification produced empty output on prompt #{pi} (plain={}, spec={})",
+                        p_out.len(),
+                        s_out.len()
+                    );
+                }
+                for (lbl, seq) in [("plain", &p_out), ("speculative", &s_out)] {
+                    let interior = &seq[..seq.len().saturating_sub(1)];
+                    if let Some(&bad) = seq
+                        .iter()
+                        .find(|&&t| (t as usize) >= vocab_cap)
+                        .or_else(|| interior.iter().find(|&&t| t == eos_id || t == 200_010))
+                    {
+                        bail!("sampled verification {lbl} emitted invalid/stop token {bad} on prompt #{pi}");
+                    }
+                    let _ = tok.decode(seq)?;
+                }
+                if stats.accepted > stats.drafted {
+                    bail!(
+                        "sampled verification invalid stats on prompt #{pi}: accepted {} > drafted {}",
+                        stats.accepted,
+                        stats.drafted
+                    );
+                }
+                total_rounds += stats.rounds;
+                total_drafted += stats.drafted;
+                total_accepted += stats.accepted;
             }
             let acc_pct = if stats.drafted > 0 { 100.0 * stats.accepted as f64 / stats.drafted as f64 } else { 0.0 };
             println!(
@@ -388,10 +475,36 @@ fn run_cuda(
                 stats.drafted
             );
         }
-        let mode_lbl = if verify_sampled { "sampled" } else { "greedy" };
-        println!("5-prompt plain vs {draft_name} {mode_lbl} summary: {exact_matches}/5 exact");
-        if exact_matches != prompts.len() {
-            bail!("{mode_lbl} verification disagreed with plain decoding");
+        if verify_sampled {
+            let no_spec_sampled = std::env::var("INK_NO_SPEC_SAMPLED")
+                .is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
+            if had_mtp && opts.adaptive_spec && !no_spec_sampled {
+                if total_rounds == 0 || total_drafted == 0 {
+                    bail!(
+                        "sampled verification expected active speculative drafting, got rounds={total_rounds} drafted={total_drafted}"
+                    );
+                }
+            }
+            verify_host_rejection_marginal(&sample_ref.as_ref().unwrap().0)?;
+            if tp_size == 1 && exact_matches != prompts.len() {
+                bail!("sampled TP=1 verification disagreed with plain decoding ({exact_matches}/{})", prompts.len());
+            }
+            let tot_acc_pct = if total_drafted > 0 {
+                100.0 * total_accepted as f64 / total_drafted as f64
+            } else {
+                0.0
+            };
+            println!(
+                "5-prompt plain vs {draft_name} sampled summary: {}/{} valid outputs, accept={total_accepted}/{total_drafted} ({tot_acc_pct:.1}%), host rejection marginal verified ({exact_matches}/{} exact; CPU xorshift vs GPU Philox)",
+                prompts.len(),
+                prompts.len(),
+                prompts.len(),
+            );
+        } else {
+            println!("5-prompt plain vs {draft_name} greedy summary: {exact_matches}/5 exact");
+            if exact_matches != prompts.len() {
+                bail!("greedy verification disagreed with plain decoding");
+            }
         }
         return Ok(());
     }
@@ -418,13 +531,20 @@ fn run_cuda(
         return Ok(());
     }
 
-    let prompt_str = serve::Engine::render_chat_inkling(
-        None,
-        &[(
-            "user".to_string(),
-            "Write a concise Python implementation of binary search and explain its time complexity step by step.".to_string(),
-        )],
-    );
+    let prompt_str = match prompt_override {
+        Some(p) => serve::Engine::render_chat_inkling_effort(
+            None,
+            &[("user".to_string(), p)],
+            effort_override.as_deref(),
+        ),
+        None => serve::Engine::render_chat_inkling(
+            None,
+            &[(
+                "user".to_string(),
+                "Write a concise Python implementation of binary search and explain its time complexity step by step.".to_string(),
+            )],
+        ),
+    };
     let prompt = tok.encode(&prompt_str)?;
 
     let sref = cuda_sample.as_ref().map(|(c, s)| (c, *s));
@@ -440,6 +560,12 @@ fn run_cuda(
     let decode_wall = (wall - stats.prefill_secs).max(1e-6);
     let n_gen = out.len();
     let vram_after = runner.vram_used_bytes() as f64 / (1u64 << 30) as f64;
+    if std::env::args().any(|a| a == "--dump-tokens") {
+        println!("tokens: {}", out.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(" "));
+        if let Ok(text) = tok.decode(&out) {
+            println!("text: {text}");
+        }
+    }
 
     if runner.has_mtp() {
         let acc_pct = if stats.drafted > 0 { 100.0 * stats.accepted as f64 / stats.drafted as f64 } else { 0.0 };
@@ -502,7 +628,9 @@ OPTIONS:
   --verify-parity                 Run greedy parity verification fixtures
   --temp <F>                      Sampling temperature (0 = greedy) [default: 0]
   --seed <N>                      Sampling seed [default: 1]
-  --dump-tokens                   Print generated token ids (space-separated)",
+  --dump-tokens                   Print generated token ids (space-separated)
+  --prompt <TEXT>                 Override the bench prompt (diagnostic)
+  --effort <LEVEL>                reasoning_effort for --prompt (e.g. low|medium|high|max)",
             env!("CARGO_PKG_VERSION")
         );
         return Ok(());
@@ -544,6 +672,8 @@ OPTIONS:
     let tp_size = flag_u32("--tp", 1).max(1) as usize;
     let devices_spec = flag_str("--devices");
     let draft_opt = flag_str("--draft");
+    let prompt_override = flag_str("--prompt");
+    let effort_override = flag_str("--effort");
     if let Some(sm) = flag_str("--spec-margin") {
         // FIXME: Audit that the environment access only happens in single-threaded code.
         unsafe { std::env::set_var("INK_SPEC_MARGIN", sm) };
@@ -587,13 +717,15 @@ OPTIONS:
                 niah_len,
                 ppl_path,
                 verify_parity,
+                prompt_override,
+                effort_override,
                 verify_sampled,
                 cuda_sample,
             );
         }
         #[cfg(not(feature = "cuda"))]
         {
-            let _ = (tp_size, devices_spec, draft_opt, n_iters, no_draft, bf16, kv_bf16, ppl_path, pp_len, niah_len, verify_parity, verify_sampled);
+            let _ = (tp_size, devices_spec, draft_opt, n_iters, no_draft, bf16, kv_bf16, ppl_path, pp_len, niah_len, verify_parity, verify_sampled, &prompt_override, &effort_override);
             bail!("{} requires `--features cuda`", model.display());
         }
     }

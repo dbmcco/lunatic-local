@@ -53,24 +53,47 @@ impl VisionConfig {
             .or_else(|| g.meta.get_str("clip.vision.projector_type"))
             .context("mmproj missing clip.projector_type")?;
         let arch = match ptype {
-            "qwen3vl_merger" | "qwen2.5vl_merger" => VisionArch::Qwen3Vl,
+            // Qwen2.5-VL ("qwen2.5vl_merger") is NOT accepted: its projector has no
+            // v.position_embd.weight, weight-only ln1/ln2/post_ln, split attn q/k/v and a SwiGLU
+            // FFN, none of which VisionEncoder::open reads; aliasing it to Qwen3Vl fails mid-load.
+            "qwen3vl_merger" => VisionArch::Qwen3Vl,
             "inkling2v" => VisionArch::Inkling2v,
             other => bail!("unsupported mmproj projector_type: {other}"),
         };
         let n_layer = g.meta.get_u32("clip.vision.block_count").context("missing block_count")? as usize;
         let n_embd = g.meta.get_u32("clip.vision.embedding_length").context("missing embedding_length")? as usize;
         let n_head = g.meta.get_u32("clip.vision.attention.head_count").context("missing head_count")? as usize;
-        anyhow::ensure!(n_head > 0 && n_embd % n_head == 0, "invalid vision head geometry");
+        // Upstream's head-geometry check subsumes the zero-head rejection: `d_head = n_embd / n_head`
+        // would truncate to a wrong head dim (or divide by zero) for a non-dividing `n_head`.
+        anyhow::ensure!(
+            n_head > 0 && n_embd % n_head == 0,
+            "invalid vision head geometry: head_count {n_head} for embedding_length {n_embd}"
+        );
         let d_head = n_embd / n_head;
         let n_ff = g.meta.get_u32("clip.vision.feed_forward_length").context("missing feed_forward_length")? as usize;
         let n_ff_pad = n_ff.next_multiple_of(32);
         let proj_dim = g.meta.get_u32("clip.vision.projection_dim").context("missing projection_dim")? as usize;
         let patch_size = g.meta.get_u32("clip.vision.patch_size").context("missing patch_size")? as usize;
+        if patch_size == 0 {
+            bail!("clip.vision.patch_size is 0");
+        }
         let image_size = g.meta.get_u32("clip.vision.image_size").unwrap_or(768) as usize;
         let n_merge = g.meta.get_u32("clip.vision.spatial_merge_size").unwrap_or(2) as usize;
+        if n_merge == 0 {
+            bail!("clip.vision.spatial_merge_size is 0");
+        }
         let eps = g.meta.get_f32("clip.vision.attention.layer_norm_epsilon").unwrap_or(1e-6);
         let mean_v = g.meta.get_f32_array("clip.vision.image_mean").unwrap_or_else(|| vec![0.5, 0.5, 0.5]);
         let std_v = g.meta.get_f32_array("clip.vision.image_std").unwrap_or_else(|| vec![0.5, 0.5, 0.5]);
+        if mean_v.len() < 3 {
+            bail!("clip.vision.image_mean needs 3 f32 channels, got {}", mean_v.len());
+        }
+        if std_v.len() < 3 {
+            bail!("clip.vision.image_std needs 3 f32 channels, got {}", std_v.len());
+        }
+        if std_v[..3].iter().any(|&s| s == 0.0) {
+            bail!("clip.vision.image_std has a zero channel: {std_v:?}");
+        }
         let image_mean = [mean_v[0], mean_v[1], mean_v[2]];
         let image_std = [std_v[0], std_v[1], std_v[2]];
         let use_erf = arch == VisionArch::Inkling2v;
@@ -104,6 +127,159 @@ impl VisionConfig {
             min_pixels,
         })
     }
+
+    /// Validate that `g` satisfies every tensor-presence and shape contract `VisionEncoder::open`
+    /// relies on, using GGUF metadata only (no weight reads, no GPU work). Lazy registration calls
+    /// this before advertising `vision: true` so an unopenable projector is rejected up front
+    /// while keeping the intentional 0 MB UMA residency until the first image request.
+    pub fn validate_contract(&self, g: &Gguf) -> Result<()> {
+        if self.n_layer == 0 {
+            bail!("clip.vision.block_count is 0");
+        }
+        let e = self.n_embd;
+        if e == 0 {
+            bail!("clip.vision.embedding_length is 0");
+        }
+        if self.d_head == 0 {
+            bail!(
+                "clip.vision.attention head_count {} leaves zero head dim for embedding_length {e}",
+                self.n_head
+            );
+        }
+        if self.d_head > 80 || self.d_head % 4 != 0 {
+            bail!(
+                "unsupported vision head_dim {} (expected 4..=80 and multiple of 4)",
+                self.d_head
+            );
+        }
+        if self.n_ff == 0 {
+            bail!("clip.vision.feed_forward_length is 0");
+        }
+        if self.proj_dim == 0 {
+            bail!("clip.vision.projection_dim is 0");
+        }
+        let k_patch = 3 * self.patch_size * self.patch_size;
+        let m_dim = e * self.n_merge * self.n_merge;
+        let ff = self.n_ff;
+
+        // Patch conv (`patch_embd.weight`, with optional temporal `.1` summed in) and biases.
+        require_numel(g, "v.patch_embd.weight", e * k_patch)?;
+        require_optional_numel(g, "v.patch_embd.weight.1", e * k_patch)?;
+        require_optional_numel(g, "v.patch_embd.bias", e)?;
+
+        // Learned position grid: `open` splits it by `n_embd` and requires a square token count.
+        let pos = tensor_by_name(g, "v.position_embd.weight")?;
+        check_tensor_type("v.position_embd.weight", pos)?;
+        let pos_n = tensor_numel(pos);
+        if pos_n % e != 0 {
+            bail!("v.position_embd.weight length {pos_n} is not a multiple of n_embd {e}");
+        }
+        let pos_tokens = pos_n / e;
+        let pos_side = (pos_tokens as f64).sqrt().round() as usize;
+        if pos_tokens == 0 || pos_side == 0 || pos_side * pos_side != pos_tokens {
+            bail!("non-square v.position_embd.weight: {pos_tokens} tokens");
+        }
+        require_optional_numel(g, "v.class_embd", e)?;
+        require_optional_numel(g, "v.class_position_embd.weight", e)?;
+
+        if has_tensor(g, "v.pre_ln.weight") {
+            require_numel(g, "v.pre_ln.weight", e)?;
+            require_numel(g, "v.pre_ln.bias", e)?;
+        }
+
+        for il in 0..self.n_layer {
+            let pfx = |s: &str| format!("v.blk.{il}.{s}");
+            require_numel(g, &pfx("ln1.weight"), e)?;
+            require_numel(g, &pfx("ln1.bias"), e)?;
+            require_numel(g, &pfx("ln2.weight"), e)?;
+            require_numel(g, &pfx("ln2.bias"), e)?;
+            if self.arch == VisionArch::Qwen3Vl || has_tensor(g, &pfx("attn_qkv.weight")) {
+                require_matrix(g, &pfx("attn_qkv.weight"), e, 3 * e)?;
+                require_numel(g, &pfx("attn_qkv.bias"), 3 * e)?;
+            } else {
+                for w in ["attn_q.weight", "attn_k.weight", "attn_v.weight"] {
+                    require_matrix(g, &pfx(w), e, e)?;
+                }
+                for b in ["attn_q.bias", "attn_k.bias", "attn_v.bias"] {
+                    require_numel(g, &pfx(b), e)?;
+                }
+            }
+            require_matrix(g, &pfx("attn_out.weight"), e, e)?;
+            require_numel(g, &pfx("attn_out.bias"), e)?;
+            require_optional_numel(g, &pfx("ls1.weight"), e)?;
+            require_matrix(g, &pfx("ffn_up.weight"), e, ff)?;
+            require_numel(g, &pfx("ffn_up.bias"), ff)?;
+            require_matrix(g, &pfx("ffn_down.weight"), ff, e)?;
+            require_numel(g, &pfx("ffn_down.bias"), e)?;
+            require_optional_numel(g, &pfx("ls2.weight"), e)?;
+        }
+
+        if self.arch == VisionArch::Qwen3Vl || has_tensor(g, "v.post_ln.weight") {
+            require_numel(g, "v.post_ln.weight", e)?;
+            require_numel(g, "v.post_ln.bias", e)?;
+        }
+
+        match self.arch {
+            VisionArch::Qwen3Vl => {
+                require_matrix(g, "mm.0.weight", m_dim, m_dim)?;
+                require_numel(g, "mm.0.bias", m_dim)?;
+                require_matrix(g, "mm.2.weight", m_dim, self.proj_dim)?;
+                require_optional_numel(g, "mm.2.bias", self.proj_dim)?;
+            }
+            VisionArch::Inkling2v => {
+                require_matrix(g, "mm.1.weight", m_dim, m_dim)?;
+                require_matrix(g, "mm.2.weight", m_dim, self.proj_dim)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn tensor_by_name<'a>(g: &'a Gguf, name: &str) -> Result<&'a gguf::TensorInfo> {
+    g.tensors
+        .iter()
+        .find(|t| t.name == name)
+        .with_context(|| format!("mmproj missing {name}"))
+}
+
+fn tensor_numel(t: &gguf::TensorInfo) -> usize {
+    t.dims.iter().product::<u64>() as usize
+}
+
+fn check_tensor_type(name: &str, t: &gguf::TensorInfo) -> Result<()> {
+    let ty = t.ty.with_context(|| format!("mmproj {name} unknown ggml type {}", t.ty_raw))?;
+    if Canonical::from_ggml(ty).is_none() {
+        bail!("mmproj {name} has unmapped ggml type {}", t.ty_raw);
+    }
+    Ok(())
+}
+
+fn require_numel(g: &Gguf, name: &str, expected: usize) -> Result<()> {
+    let t = tensor_by_name(g, name)?;
+    check_tensor_type(name, t)?;
+    let got = tensor_numel(t);
+    if got != expected {
+        bail!("mmproj {name} has {got} element(s), expected {expected}");
+    }
+    Ok(())
+}
+
+fn require_optional_numel(g: &Gguf, name: &str, expected: usize) -> Result<()> {
+    if has_tensor(g, name) {
+        require_numel(g, name, expected)?;
+    }
+    Ok(())
+}
+
+fn require_matrix(g: &Gguf, name: &str, k: usize, rows: usize) -> Result<()> {
+    let t = tensor_by_name(g, name)?;
+    check_tensor_type(name, t)?;
+    let got_k = t.dims.first().copied().unwrap_or(0) as usize;
+    let got_rows = t.dims.get(1).copied().unwrap_or(1) as usize;
+    if got_k != k || got_rows != rows || tensor_numel(t) != k * rows {
+        bail!("mmproj {name} dims {:?} do not match expected [{k}, {rows}]", t.dims);
+    }
+    Ok(())
 }
 
 /// Output of `VisionEncoder::encode_image_bytes`: projected LLM-ready vision embeddings.
@@ -573,8 +749,17 @@ impl VisionEncoder {
             None
         };
         let pos_embd = read_f32_tensor(&g, "v.position_embd.weight")?;
+        if e == 0 {
+            bail!("clip.vision.embedding_length is 0");
+        }
+        if pos_embd.len() % e != 0 {
+            bail!("v.position_embd.weight length {} is not a multiple of n_embd {e}", pos_embd.len());
+        }
         let pos_tokens = pos_embd.len() / e;
         let pos_side = (pos_tokens as f64).sqrt().round() as usize;
+        if pos_tokens == 0 || pos_side == 0 {
+            bail!("v.position_embd.weight has no position tokens: len {} < n_embd {e}", pos_embd.len());
+        }
         if pos_side * pos_side != pos_tokens {
             bail!("non-square v.position_embd.weight: {pos_tokens} tokens");
         }
@@ -1053,6 +1238,12 @@ impl VisionEncoder {
     fn interp_pos_embd(&self, nx_p: usize, ny_p: usize, align_corners: bool) -> Vec<f32> {
         let e = self.cfg.n_embd;
         let side = self.pos_side;
+        // `open` rejects a zero-side position table, so a constructed encoder never gets here with
+        // side == 0; returning zeros keeps the `side - 1` arithmetic and the `pos_embd` slices
+        // below from panicking if that invariant is ever broken.
+        if side == 0 {
+            return vec![0.0f32; nx_p * ny_p * e];
+        }
         if nx_p == side && ny_p == side {
             return self.pos_embd.clone();
         }
@@ -1165,5 +1356,243 @@ impl VisionEncoder {
                 (patches_f16, pos_init, pos_wh)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use std::io::Write;
+
+    enum Kv {
+        Str(String),
+        U32(u32),
+    }
+
+    fn put_u32(b: &mut Vec<u8>, v: u32) {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn put_u64(b: &mut Vec<u8>, v: u64) {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn put_str(b: &mut Vec<u8>, s: &str) {
+        put_u64(b, s.len() as u64);
+        b.extend_from_slice(s.as_bytes());
+    }
+
+    fn write_gguf(kvs: &[(&str, Kv)], tensors: &[(&str, Vec<u64>, u32)]) -> tempfile::NamedTempFile {
+        let mut b = Vec::new();
+        put_u32(&mut b, 0x4655_4747);
+        put_u32(&mut b, 3);
+        put_u64(&mut b, tensors.len() as u64);
+        put_u64(&mut b, kvs.len() as u64);
+        for (k, v) in kvs {
+            put_str(&mut b, k);
+            match v {
+                Kv::Str(s) => {
+                    put_u32(&mut b, 8);
+                    put_str(&mut b, s);
+                }
+                Kv::U32(x) => {
+                    put_u32(&mut b, 4);
+                    put_u32(&mut b, *x);
+                }
+            }
+        }
+        for (name, dims, ty) in tensors {
+            put_str(&mut b, name);
+            put_u32(&mut b, dims.len() as u32);
+            for &d in dims {
+                put_u64(&mut b, d);
+            }
+            put_u32(&mut b, *ty);
+            put_u64(&mut b, 0);
+        }
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(&b).unwrap();
+        f.flush().unwrap();
+        f
+    }
+
+    fn base_kvs() -> Vec<(&'static str, Kv)> {
+        vec![
+            ("clip.projector_type", Kv::Str("qwen3vl_merger".into())),
+            ("clip.vision.block_count", Kv::U32(1)),
+            ("clip.vision.embedding_length", Kv::U32(32)),
+            ("clip.vision.attention.head_count", Kv::U32(2)),
+            ("clip.vision.feed_forward_length", Kv::U32(16)),
+            ("clip.vision.projection_dim", Kv::U32(8)),
+            ("clip.vision.patch_size", Kv::U32(2)),
+            ("clip.vision.spatial_merge_size", Kv::U32(2)),
+        ]
+    }
+
+    fn qwen3vl_tensors_for(e: u64) -> Vec<(&'static str, Vec<u64>, u32)> {
+        // n_ff=16, n_merge=2 (m_dim=4*e), patch_size=2 (k_patch=12).
+        let m_dim = 4 * e;
+        vec![
+            ("v.patch_embd.weight", vec![12, e], 0),
+            ("v.position_embd.weight", vec![16, e], 0),
+            ("v.blk.0.ln1.weight", vec![e], 0),
+            ("v.blk.0.ln1.bias", vec![e], 0),
+            ("v.blk.0.ln2.weight", vec![e], 0),
+            ("v.blk.0.ln2.bias", vec![e], 0),
+            ("v.blk.0.attn_qkv.weight", vec![e, 3 * e], 0),
+            ("v.blk.0.attn_qkv.bias", vec![3 * e], 0),
+            ("v.blk.0.attn_out.weight", vec![e, e], 0),
+            ("v.blk.0.attn_out.bias", vec![e], 0),
+            ("v.blk.0.ffn_up.weight", vec![e, 16], 0),
+            ("v.blk.0.ffn_up.bias", vec![16], 0),
+            ("v.blk.0.ffn_down.weight", vec![16, e], 0),
+            ("v.blk.0.ffn_down.bias", vec![e], 0),
+            ("v.post_ln.weight", vec![e], 0),
+            ("v.post_ln.bias", vec![e], 0),
+            ("mm.0.weight", vec![m_dim, m_dim], 0),
+            ("mm.0.bias", vec![m_dim], 0),
+            ("mm.2.weight", vec![m_dim, 8], 0),
+            ("mm.2.bias", vec![8], 0),
+        ]
+    }
+
+    fn qwen3vl_tensors() -> Vec<(&'static str, Vec<u64>, u32)> {
+        qwen3vl_tensors_for(32)
+    }
+
+    fn validate(kvs: &[(&str, Kv)], tensors: &[(&str, Vec<u64>, u32)]) -> Result<()> {
+        let f = write_gguf(kvs, tensors);
+        let g = Gguf::open(f.path())?;
+        let cfg = VisionConfig::from_gguf(&g)?;
+        cfg.validate_contract(&g)
+    }
+
+    #[test]
+    fn header_only_projector_is_rejected() {
+        let err = validate(&base_kvs(), &[]).unwrap_err().to_string();
+        assert!(err.contains("mmproj missing v.patch_embd.weight"), "{err}");
+    }
+
+    #[test]
+    fn minimal_qwen3vl_projector_passes_contract() {
+        validate(&base_kvs(), &qwen3vl_tensors()).unwrap();
+    }
+
+    #[test]
+    fn missing_required_tensor_is_rejected() {
+        let mut tensors = qwen3vl_tensors();
+        tensors.retain(|(n, _, _)| *n != "v.blk.0.ffn_down.bias");
+        let err = validate(&base_kvs(), &tensors).unwrap_err().to_string();
+        assert!(err.contains("mmproj missing v.blk.0.ffn_down.bias"), "{err}");
+    }
+
+    #[test]
+    fn non_square_position_grid_is_rejected() {
+        let mut tensors = qwen3vl_tensors();
+        for (n, dims, _) in &mut tensors {
+            if *n == "v.position_embd.weight" {
+                *dims = vec![15, 32];
+            }
+        }
+        let err = validate(&base_kvs(), &tensors).unwrap_err().to_string();
+        assert!(err.contains("non-square v.position_embd.weight"), "{err}");
+    }
+
+    #[test]
+    fn wrong_matrix_shape_is_rejected() {
+        let mut tensors = qwen3vl_tensors();
+        for (n, dims, _) in &mut tensors {
+            if *n == "v.blk.0.ffn_up.weight" {
+                *dims = vec![32, 15];
+            }
+        }
+        let err = validate(&base_kvs(), &tensors).unwrap_err().to_string();
+        assert!(err.contains("do not match expected [32, 16]"), "{err}");
+    }
+
+    #[test]
+    fn unmapped_tensor_type_is_rejected() {
+        let mut tensors = qwen3vl_tensors();
+        for (n, _, ty) in &mut tensors {
+            if *n == "v.patch_embd.weight" {
+                *ty = 999;
+            }
+        }
+        let err = validate(&base_kvs(), &tensors).unwrap_err().to_string();
+        assert!(err.contains("unknown ggml type 999"), "{err}");
+    }
+
+    #[test]
+    fn zero_block_count_is_rejected() {
+        let mut kvs = base_kvs();
+        for (k, v) in &mut kvs {
+            if *k == "clip.vision.block_count" {
+                *v = Kv::U32(0);
+            }
+        }
+        let mut tensors = qwen3vl_tensors();
+        tensors.retain(|(n, _, _)| !n.starts_with("v.blk.0."));
+        assert!(validate(&kvs, &tensors).is_err());
+    }
+
+    #[test]
+    fn invalid_d_head_bounds_or_alignment_is_rejected() {
+        // d_head = 96 > 80 (vit_fa_xmx D_PAD = 80)
+        let mut kvs_wide = base_kvs();
+        for (k, v) in &mut kvs_wide {
+            if *k == "clip.vision.embedding_length" {
+                *v = Kv::U32(96);
+            } else if *k == "clip.vision.attention.head_count" {
+                *v = Kv::U32(1);
+            }
+        }
+        assert!(validate(&kvs_wide, &qwen3vl_tensors_for(96)).is_err());
+
+        // d_head = 18 (not divisible by 4 for 2D RoPE 4-tuples)
+        let mut kvs_unaligned = base_kvs();
+        for (k, v) in &mut kvs_unaligned {
+            if *k == "clip.vision.embedding_length" {
+                *v = Kv::U32(36);
+            } else if *k == "clip.vision.attention.head_count" {
+                *v = Kv::U32(2);
+            }
+        }
+        assert!(validate(&kvs_unaligned, &qwen3vl_tensors_for(36)).is_err());
+    }
+
+    #[test]
+    fn qwen3vl_requires_fused_qkv_post_ln_and_mm0_bias() {
+        // Split attn_q/k/v must be rejected on Qwen3Vl (i_v_in is bound to i_dummy).
+        let mut split_tensors = qwen3vl_tensors();
+        split_tensors.retain(|(n, _, _)| !n.starts_with("v.blk.0.attn_qkv."));
+        for name in ["v.blk.0.attn_q", "v.blk.0.attn_k", "v.blk.0.attn_v"] {
+            split_tensors.push((Box::leak(format!("{name}.weight").into_boxed_str()), vec![32, 32], 0));
+            split_tensors.push((Box::leak(format!("{name}.bias").into_boxed_str()), vec![32], 0));
+        }
+        assert!(validate(&base_kvs(), &split_tensors).is_err());
+
+        // Missing v.post_ln.weight or v.post_ln.bias must be rejected on Qwen3Vl.
+        for missing in ["v.post_ln.weight", "v.post_ln.bias", "mm.0.bias"] {
+            let mut tensors = qwen3vl_tensors();
+            tensors.retain(|(n, _, _)| *n != missing);
+            assert!(
+                validate(&base_kvs(), &tensors).is_err(),
+                "expected missing {missing} on Qwen3Vl to fail contract validation"
+            );
+        }
+
+        // Inkling2v still accepts split attn_q/k/v without v.post_ln or mm.0.bias.
+        let mut ink_kvs = base_kvs();
+        for (k, v) in &mut ink_kvs {
+            if *k == "clip.projector_type" {
+                *v = Kv::Str("inkling2v".into());
+            }
+        }
+        let mut ink_tensors = split_tensors;
+        ink_tensors.retain(|(n, _, _)| {
+            !matches!(*n, "v.post_ln.weight" | "v.post_ln.bias" | "mm.0.weight" | "mm.0.bias" | "mm.2.bias")
+        });
+        ink_tensors.push(("mm.1.weight", vec![128, 128], 0));
+        validate(&ink_kvs, &ink_tensors).unwrap();
     }
 }

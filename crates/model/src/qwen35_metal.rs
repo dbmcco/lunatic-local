@@ -190,6 +190,8 @@ pub struct Qwen35MetalEngine {
     live_logits: Option<Vec<f32>>,
     // Dense causal attention can reuse any prefix still resident in the live KV buffers.
     live_prompt: Option<(Vec<u32>, Vec<f32>)>,
+    prompt_hints: prefix_cache::PromptHints,
+    last_prefix_report: prefix_cache::PrefixReport,
     governor: SpecGovernor,
     think_tok_id: Option<u32>,
     pub p_min: f32,
@@ -290,6 +292,8 @@ impl Qwen35MetalEngine {
             live_tokens: Vec::new(),
             live_logits: None,
             live_prompt: None,
+            prompt_hints: prefix_cache::PromptHints::default(),
+            last_prefix_report: prefix_cache::PrefixReport::default(),
             governor: SpecGovernor::new(),
             think_tok_id,
             p_min: 0.26,
@@ -317,6 +321,30 @@ impl Qwen35MetalEngine {
 
     pub fn has_dflash(&self) -> bool {
         self.dflash.is_some()
+    }
+
+    pub fn set_prompt_hints(&mut self, hints: prefix_cache::PromptHints) {
+        self.prompt_hints = hints;
+    }
+
+    pub fn last_prefix_report(&self) -> &prefix_cache::PrefixReport {
+        &self.last_prefix_report
+    }
+
+    pub fn reusable_prefix_len(&self, ids: &[u32]) -> usize {
+        if self.cfg.hunyuan {
+            return self
+                .live_prompt
+                .as_ref()
+                .map_or(0, |(t, _)| common_prefix_len(t, ids));
+        }
+        let common_live = common_prefix_len(&self.live_tokens, ids);
+        let live_ok = !self.live_tokens.is_empty()
+            && self.live_tokens.len() == common_live
+            && (self.live_tokens.len() < ids.len() || self.live_logits.is_some());
+        let live_len = if live_ok { self.live_tokens.len() } else { 0 };
+        let bank_len = self.cache.find_best(ids, false).map_or(0, |(_, _, l)| l);
+        live_len.max(bank_len)
     }
 
     pub fn mode_summary(&self) -> &'static str {
@@ -609,6 +637,14 @@ impl Qwen35MetalEngine {
             if let Some(bi) = self.active_bank {
                 self.cache.touch_bank_anchor(bi, None);
             }
+            self.last_prefix_report = prefix_cache::build_simple_report(
+                ids,
+                live_cand_len,
+                self.cache.banks.iter().map(|b| b.tokens.as_slice()),
+                false,
+                false,
+                false,
+            );
             return Ok((live_cand_len, logits));
         }
 
@@ -667,10 +703,26 @@ impl Qwen35MetalEngine {
             self.live_tokens.clear();
             self.live_tokens.extend_from_slice(&ids[..a_len]);
             self.live_logits = saved_logits.clone();
+            self.last_prefix_report = prefix_cache::build_simple_report(
+                ids,
+                a_len,
+                self.cache.banks.iter().map(|b| b.tokens.as_slice()),
+                false,
+                false,
+                false,
+            );
             return Ok((a_len, saved_logits));
         }
 
         // 3. Cold miss -> reset GPU recurrent state and bind an empty/LRU bank.
+        self.last_prefix_report = prefix_cache::build_simple_report(
+            ids,
+            0,
+            self.cache.banks.iter().map(|b| b.tokens.as_slice()),
+            false,
+            false,
+            false,
+        );
         self.invalidate_live();
         self.dec.reset_state(gpu)?;
         let _ = self.select_or_create_cold_bank();
@@ -702,12 +754,24 @@ impl Qwen35MetalEngine {
                 .filter(|&sp| sp > 0 && sp < ids.len())
         });
 
+        let mut targets = self
+            .prompt_hints
+            .plan_prefill_anchors(ids.len(), start_pos, 1, ANCHOR_STRIDE, 0);
+        if let Some(sp) = self.prompt_hints.pre_gen_end.or(think_split) {
+            if sp > start_pos && sp < ids.len() && !targets.iter().any(|&(p, _)| p == sp) {
+                targets.push((sp, prefix_cache::AnchorKind::PromptEnd));
+                targets.sort_unstable_by_key(|&(p, _)| p);
+            }
+        }
+        let mut next_target_idx = 0usize;
+
         let mut cur = start_pos;
         while cur < ids.len() {
+            cancel::check()?;
             let mut chunk_end = (cur + PF_CHUNK).min(ids.len());
-            if let Some(sp) = think_split {
-                if cur < sp && chunk_end > sp {
-                    chunk_end = sp;
+            if let Some(&(tp, _)) = targets.get(next_target_idx) {
+                if cur < tp && chunk_end > tp {
+                    chunk_end = tp;
                 }
             }
             let is_final = chunk_end == ids.len();
@@ -735,7 +799,18 @@ impl Qwen35MetalEngine {
             }
 
             cur = chunk_end;
-            if cur < ids.len() && (cur % ANCHOR_STRIDE == 0 || Some(cur) == think_split) {
+            let mut hit_target = false;
+            while let Some(&(tp, _)) = targets.get(next_target_idx) {
+                if cur >= tp {
+                    if cur < ids.len() && cur == tp {
+                        hit_target = true;
+                    }
+                    next_target_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if cur < ids.len() && (hit_target || cur % ANCHOR_STRIDE == 0 || Some(cur) == think_split) {
                 let _ = self.sync_bank_anchor(gpu, &ids[..cur], None);
             }
         }

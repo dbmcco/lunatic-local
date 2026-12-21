@@ -508,8 +508,8 @@ pub fn parse_openai_decision_gated(
                     .get("choices")
                     .and_then(|c| c.as_array())
                     .ok_or_else(|| DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}].choices is required")))?;
-                if carr.len() < 2 || carr.len() > 255 {
-                    return Err(DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}].choices must have 2..=255 items")));
+                if carr.len() < 2 || carr.len() > MAX_CODED_LABELS {
+                    return Err(DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}].choices must have 2..={MAX_CODED_LABELS} items")));
                 }
                 let mut seen = HashSet::new();
                 let mut options = Vec::with_capacity(carr.len());
@@ -543,8 +543,8 @@ pub fn parse_openai_decision_gated(
                     .get("levels")
                     .and_then(|l| l.as_array())
                     .ok_or_else(|| DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}].levels is required")))?;
-                if larr.len() < 2 || larr.len() > 64 {
-                    return Err(DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}].levels must have 2..=64 items")));
+                if larr.len() < 2 || larr.len() > MAX_CODED_LABELS {
+                    return Err(DecisionErr::openai(StatusCode::BAD_REQUEST, format!("questions[{qi}].levels must have 2..={MAX_CODED_LABELS} items")));
                 }
                 let mut levels = Vec::with_capacity(larr.len());
                 for (li, lv) in larr.iter().enumerate() {
@@ -601,29 +601,39 @@ fn extract_image_url(p: &Value) -> Option<&str> {
 
 fn render_openai_input(input: &Value, images: &mut Vec<ImageAsset>) -> Result<String, DecisionErr> {
     match input {
-        Value::String(s) => Ok(s.clone()),
+        Value::String(s) => Ok(crate::escape_literal_sentinels(s)),
         Value::Array(items) => {
             let mut out = String::new();
             for item in items {
                 let itype = item.get("type").and_then(|t| t.as_str()).unwrap_or("message");
                 match itype {
                     "function_call" | "custom_tool_call" => {
-                        let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("tool");
-                        let args = item.get("arguments").or_else(|| item.get("input")).map(stringify_val).unwrap_or_default();
+                        let name = crate::escape_literal_sentinels(
+                            item.get("name").and_then(|x| x.as_str()).unwrap_or("tool"),
+                        );
+                        let args = crate::escape_literal_sentinels(
+                            &item.get("arguments").or_else(|| item.get("input")).map(stringify_val).unwrap_or_default(),
+                        );
                         if !out.is_empty() { out.push('\n'); }
                         out.push_str(&format!("[tool_call {name}]: {args}"));
                     }
                     "function_call_output" | "custom_tool_call_output" => {
-                        let cid = item.get("call_id").and_then(|x| x.as_str()).unwrap_or("");
-                        let body = item.get("output").map(stringify_val).unwrap_or_default();
+                        let cid = crate::escape_literal_sentinels(
+                            item.get("call_id").and_then(|x| x.as_str()).unwrap_or(""),
+                        );
+                        let body = crate::escape_literal_sentinels(
+                            &item.get("output").map(stringify_val).unwrap_or_default(),
+                        );
                         if !out.is_empty() { out.push('\n'); }
                         out.push_str(&format!("[tool_output {cid}]: {body}"));
                     }
                     _ => {
-                        let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+                        let role = crate::escape_literal_sentinels(
+                            item.get("role").and_then(|r| r.as_str()).unwrap_or("user"),
+                        );
                         let mut text = String::new();
                         match item.get("content") {
-                            Some(Value::String(s)) => text.push_str(s),
+                            Some(Value::String(s)) => text.push_str(&crate::escape_literal_sentinels(s)),
                             Some(Value::Array(parts)) => {
                                 for p in parts {
                                     let pt = p.get("type").and_then(|t| t.as_str()).unwrap_or("input_text");
@@ -631,19 +641,21 @@ fn render_openai_input(input: &Value, images: &mut Vec<ImageAsset>) -> Result<St
                                         "input_text" | "output_text" | "text" => {
                                             if let Some(t) = p.get("text").and_then(|x| x.as_str()) {
                                                 if !text.is_empty() { text.push('\n'); }
-                                                text.push_str(t);
+                                                text.push_str(&crate::escape_literal_sentinels(t));
                                             }
                                         }
                                         "refusal" => {
                                             if let Some(r) = p.get("refusal").and_then(|x| x.as_str()) {
                                                 if !text.is_empty() { text.push('\n'); }
-                                                text.push_str(r);
+                                                text.push_str(&crate::escape_literal_sentinels(r));
                                             }
                                         }
                                         "input_json" => {
                                             if let Some(d) = p.get("data") {
                                                 if !text.is_empty() { text.push('\n'); }
-                                                text.push_str(&serde_json::to_string(d).unwrap_or_default());
+                                                text.push_str(&crate::escape_literal_sentinels(
+                                                    &serde_json::to_string(d).unwrap_or_default(),
+                                                ));
                                             }
                                         }
                                         "input_image" | "image_url" => {
@@ -677,7 +689,9 @@ fn render_openai_input(input: &Value, images: &mut Vec<ImageAsset>) -> Result<St
             }
             Ok(out)
         }
-        other => Ok(serde_json::to_string(other).unwrap_or_default()),
+        other => Ok(crate::escape_literal_sentinels(
+            &serde_json::to_string(other).unwrap_or_default(),
+        )),
     }
 }
 
@@ -729,6 +743,20 @@ pub fn format_openai_response(
                     "probabilities": plist,
                 })
             }
+            (
+                QuestionKind::Box { .. },
+                DecisionAnswer::Box { top, bottom, left, right, confidence },
+            ) => json!({
+                "type": "box",
+                "name": name_v,
+                "box": {
+                    "top": round6(*top),
+                    "bottom": round6(*bottom),
+                    "left": round6(*left),
+                    "right": round6(*right),
+                },
+                "confidence": confidence.map(round6),
+            }),
             _ => json!({"type": "refusal", "name": name_v}),
         };
         ans_arr.push(obj);
@@ -908,10 +936,10 @@ pub fn parse_systemone_request(
                 let cobj = qv.get("criteria").and_then(|c| c.as_object()).ok_or_else(|| {
                     DecisionErr::systemone_val(&["body", "questions", qname, "criteria"], "Field required", "missing")
                 })?;
-                if cobj.is_empty() || cobj.len() > 255 {
+                if cobj.is_empty() || cobj.len() > MAX_CODED_LABELS {
                     return Err(DecisionErr::systemone_bad(
                         StatusCode::BAD_REQUEST,
-                        format!("choice question '{qname}' criteria must have 1..=255 options"),
+                        format!("choice question '{qname}' criteria must have 1..={MAX_CODED_LABELS} options"),
                     ));
                 }
                 let mut options = Vec::with_capacity(cobj.len());
@@ -934,10 +962,10 @@ pub fn parse_systemone_request(
                 let carr = qv.get("criteria").and_then(|c| c.as_array()).ok_or_else(|| {
                     DecisionErr::systemone_val(&["body", "questions", qname, "criteria"], "Field required", "missing")
                 })?;
-                if carr.is_empty() || carr.len() > 64 {
+                if carr.is_empty() || carr.len() > MAX_CODED_LABELS {
                     return Err(DecisionErr::systemone_bad(
                         StatusCode::BAD_REQUEST,
-                        format!("score question '{qname}' criteria must have 1..=64 levels"),
+                        format!("score question '{qname}' criteria must have 1..={MAX_CODED_LABELS} levels"),
                     ));
                 }
                 let levels = carr
@@ -982,7 +1010,7 @@ pub fn parse_systemone_request(
 
 fn render_systemone_state(state: &Value, images: &mut Vec<ImageAsset>) -> Result<String, DecisionErr> {
     match state {
-        Value::String(s) => Ok(s.clone()),
+        Value::String(s) => Ok(crate::escape_literal_sentinels(s)),
         Value::Object(m) if m.len() == 1 && m.get("messages").is_some_and(|x| x.is_array()) => {
             render_openai_input(m.get("messages").unwrap(), images)
                 .map_err(|e| DecisionErr::systemone_bad(e.status, e.body["error"]["message"].as_str().unwrap_or("invalid state")))
@@ -991,7 +1019,9 @@ fn render_systemone_state(state: &Value, images: &mut Vec<ImageAsset>) -> Result
             render_openai_input(state, images)
                 .map_err(|e| DecisionErr::systemone_bad(e.status, e.body["error"]["message"].as_str().unwrap_or("invalid state")))
         }
-        other => Ok(serde_json::to_string_pretty(other).unwrap_or_default()),
+        other => Ok(crate::escape_literal_sentinels(
+            &serde_json::to_string_pretty(other).unwrap_or_default(),
+        )),
     }
 }
 
@@ -1069,7 +1099,7 @@ pub fn format_systemone_response(
 
 const SYSTEM_PROMPT: &str = "You are a precise classification and scoring engine. Read the provided content and answer the evaluation question by outputting ONLY the exact single answer token requested, with no explanation.";
 
-fn format_shared_prefix(dialect: ModelDialect, rendered_state: &str) -> String {
+fn format_shared_prefix(dialect: ModelDialect, is_qwen4: bool, rendered_state: &str) -> String {
     match dialect {
         ModelDialect::Inkling => format!(
             "<|message_system|><|content_text|>{SYSTEM_PROMPT}<|end_message|>\
@@ -1080,6 +1110,15 @@ fn format_shared_prefix(dialect: ModelDialect, rendered_state: &str) -> String {
         ModelDialect::Glimmer => format!("<|begin_of_text|><|start|>system<|message|>{SYSTEM_PROMPT}<|eot|><|start|>user<|message|>Content to evaluate:\n{rendered_state}\n\n"),
         ModelDialect::Flint => format!(
             "<|system|>{SYSTEM_PROMPT}<|user|>Content to evaluate:\n{rendered_state}\n\n"
+        ),
+        // Qwen4's encoder opens every chat with a `Reasoning effort is set to {effort}.` system
+        // block, and its effort-off generation prompt is `<|im_start|>assistant\n<think></think>`.
+        // Decisions never opens a thinking turn (the Qwen3.5 scaffold is the non-thinking
+        // `<think>\n\n</think>\n\n`), so Qwen4 renders at effort `off` here too.
+        ModelDialect::Qwen if is_qwen4 => format!(
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
+             <|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n\
+             <|im_start|>user\nContent to evaluate:\n{rendered_state}\n\n"
         ),
         ModelDialect::Qwen | ModelDialect::NemotronDecision => format!(
             "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n\
@@ -1093,7 +1132,7 @@ fn format_shared_prefix(dialect: ModelDialect, rendered_state: &str) -> String {
     }
 }
 
-fn format_assistant_anchor(dialect: ModelDialect) -> &'static str {
+fn format_assistant_anchor(dialect: ModelDialect, is_qwen4: bool) -> &'static str {
     match dialect {
         ModelDialect::Inkling => {
             "<|end_message|><|message_model|><|content_thinking|>Respond directly.<|end_message|>\
@@ -1102,6 +1141,7 @@ fn format_assistant_anchor(dialect: ModelDialect) -> &'static str {
         ModelDialect::Hunyuan => "<｜hy_Assistant｜>",
         ModelDialect::Glimmer => "<|eot|><|start|>assistant to=user<|message|>",
         ModelDialect::Flint => "<|assistant|><think></think>",
+        ModelDialect::Qwen if is_qwen4 => "<|im_end|>\n<|im_start|>assistant\n<think></think>",
         ModelDialect::Qwen | ModelDialect::NemotronDecision => {
             "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         }
@@ -1111,6 +1151,12 @@ fn format_assistant_anchor(dialect: ModelDialect) -> &'static str {
 
 const CODE_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
+/// Option/level counts above this would need multi-character codes (`"63"`..`"255"`), which a
+/// Qwen-family pre-tokenizer splits into one token per digit. `score_label_groups` reads exactly
+/// one token of the final position's logits, so such a label has no reading of its own: any
+/// substitute is another label's logit published under this label's name.
+const MAX_CODED_LABELS: usize = CODE_ALPHABET.len();
+
 fn choice_code(idx: usize) -> String {
     if idx < CODE_ALPHABET.len() {
         (CODE_ALPHABET[idx] as char).to_string()
@@ -1119,7 +1165,7 @@ fn choice_code(idx: usize) -> String {
     }
 }
 
-fn format_question_suffix(dialect: ModelDialect, q: &DecisionQuestion) -> (String, Vec<Vec<String>>) {
+fn format_question_suffix(dialect: ModelDialect, is_qwen4: bool, q: &DecisionQuestion) -> (String, Vec<Vec<String>>) {
     let mut s = String::new();
     let mut label_variants: Vec<Vec<String>> = Vec::new();
     match &q.kind {
@@ -1209,7 +1255,8 @@ fn format_question_suffix(dialect: ModelDialect, q: &DecisionQuestion) -> (Strin
             }
         }
     }
-    s.push_str(format_assistant_anchor(dialect));
+    let mut s = crate::escape_literal_sentinels(&s);
+    s.push_str(format_assistant_anchor(dialect, is_qwen4));
     (s, label_variants)
 }
 
@@ -1314,6 +1361,16 @@ pub fn decode_chat_image_raw_base64(b64: &str) -> Result<Vec<u8>, DecisionErr> {
     Ok(raw)
 }
 
+/// The single token a label can be read out of at the scored position, if it has exactly one.
+fn single_token_id(tok: &Tokenizer, text: &str, n_logits: usize) -> Option<usize> {
+    let ids = tok.encode(text).ok()?;
+    if ids.len() != 1 {
+        return None;
+    }
+    let tid = ids[0] as usize;
+    (tid < n_logits).then_some(tid)
+}
+
 /// Score each candidate label group from `logits` by `logsumexp` over unique single-token encodings.
 pub fn score_label_groups(tok: &Tokenizer, logits: &[f32], groups: &[Vec<String>]) -> Vec<f64> {
     let mut scores = Vec::with_capacity(groups.len());
@@ -1321,25 +1378,19 @@ pub fn score_label_groups(tok: &Tokenizer, logits: &[f32], groups: &[Vec<String>
     for variants in groups {
         let mut class_logits = Vec::new();
         for text in variants {
-            if let Ok(ids) = tok.encode(text) {
-                if ids.len() == 1 {
-                    let tid = ids[0] as usize;
-                    if tid < logits.len() && claimed.insert(tid) {
-                        class_logits.push(logits[tid] as f64);
-                    }
+            if let Some(tid) = single_token_id(tok, text, logits.len()) {
+                if claimed.insert(tid) {
+                    class_logits.push(logits[tid] as f64);
                 }
             }
         }
-        // Fallback: if all single-token variants collided, take first token of first variant
+        // Fallback: every single-token variant collided with an earlier group's token (a
+        // tokenizer that merges two variants into one token). Reuse that shared token so the
+        // group is scored at all. A label that is not a single token has no reading here and is
+        // left unscored (`-inf`) instead of borrowing an unrelated label's first token.
         if class_logits.is_empty() {
-            if let Some(first) = variants.first() {
-                if let Ok(ids) = tok.encode(first) {
-                    if let Some(&tid) = ids.first() {
-                        if (tid as usize) < logits.len() {
-                            class_logits.push(logits[tid as usize] as f64);
-                        }
-                    }
-                }
+            if let Some(tid) = variants.iter().find_map(|text| single_token_id(tok, text, logits.len())) {
+                class_logits.push(logits[tid] as f64);
             }
         }
         scores.push(logsumexp(&class_logits));
@@ -1600,6 +1651,9 @@ pub fn evaluate_decisions(
             ))
         }
     };
+    // Decisions renders its own prefix; clear any chat request's structural hints so they do not
+    // leak into `prime_prefix`/`eval_logits` and poison anchors.
+    eng.set_prompt_hints(prefix_cache::PromptHints::default());
     if (!input.images.is_empty() || has_box) && !eng.supports_vision() {
         return Err(mk_err(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1693,6 +1747,7 @@ pub fn evaluate_decisions(
         });
     }
     let dialect = eng.model_dialect();
+    let is_qwen4 = eng.is_qwen4();
     let has_images = !input.images.is_empty();
     let encoded_images = if has_images {
         let mut enc = Vec::with_capacity(input.images.len());
@@ -1709,7 +1764,7 @@ pub fn evaluate_decisions(
     let image_tok_count: usize = encoded_images.iter().map(|i| i.n_tokens).sum();
 
     let rendered_state_eff = render_state_with_image_sentinels(input);
-    let shared_prefix_str = format_shared_prefix(dialect, &rendered_state_eff);
+    let shared_prefix_str = format_shared_prefix(dialect, is_qwen4, &rendered_state_eff);
 
     let mut total_input_tokens = 0usize;
     let mut total_cached_tokens = 0usize;
@@ -1733,7 +1788,7 @@ pub fn evaluate_decisions(
                     "box question requires at least one image asset".into(),
                 ));
             }
-            let (q_suffix, label_groups) = format_question_suffix(dialect, q);
+            let (q_suffix, label_groups) = format_question_suffix(dialect, is_qwen4, q);
             let suffix_ids = eng
                 .tok
                 .encode(&q_suffix)
@@ -1742,7 +1797,7 @@ pub fn evaluate_decisions(
         }
 
         if eval_items.len() >= 2 && shared_prefix_ids.len() >= 16 {
-            let _ = eng.prime_prefix(&shared_prefix_ids);
+            let _ = eng.prime_prefix_ephemeral(&shared_prefix_ids);
         }
 
         let multi_q = eval_items.len() >= 2;
@@ -1785,7 +1840,7 @@ pub fn evaluate_decisions(
                     .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits: {e}")))?;
                 total_cached_tokens += shared_prefix_ids.len();
                 if multi_q {
-                    let _ = eng.prime_prefix(&shared_prefix_ids);
+                    let _ = eng.prime_prefix_ephemeral(&shared_prefix_ids);
                 }
                 let probs = score_label_groups(&eng.tok, &logits, &label_groups);
                 answers[orig_idx] = Some(build_decision_answer(&questions[orig_idx], probs));
@@ -1838,7 +1893,7 @@ pub fn evaluate_decisions(
             continue;
         }
 
-        let (q_suffix, label_groups) = format_question_suffix(dialect, q);
+        let (q_suffix, label_groups) = format_question_suffix(dialect, is_qwen4, q);
 
         // Box questions generate normalized `[top, bottom, left, right]` coordinates via VLM decode
         if matches!(&q.kind, QuestionKind::Box { .. }) {
@@ -1869,7 +1924,20 @@ pub fn evaluate_decisions(
             })
             .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("box generate: {e}")))?;
             let gen_text = tok_arc.decode(&gen_ids).unwrap_or_default();
-            let (top, bottom, left, right) = parse_box_coords(&gen_text).unwrap_or((0.0, 1.0, 0.0, 1.0));
+            // A truncated or prose decode is not a whole-image box: the wire carries
+            // `confidence: null` for a parsed box and a fallback alike, so a fabricated
+            // full-frame box is byte-identical to a real answer. Same status as the engine
+            // failure above — the server produced no coordinates.
+            let (top, bottom, left, right) = parse_box_coords(&gen_text).ok_or_else(|| {
+                mk_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!(
+                        "box decode produced no parseable coordinates in {} tokens: {:?}",
+                        gen_ids.len(),
+                        gen_text.chars().take(160).collect::<String>(),
+                    ),
+                )
+            })?;
             mm_answers.push(DecisionAnswer::Box {
                 top,
                 bottom,
@@ -2043,7 +2111,7 @@ mod nemotron_decision_tests {
         });
         assert_eq!(
             py_json_dumps(&val),
-            "{\"alpha\": [1, 2, \"café\"], \"beta\": {\"empty\": null, \"nested\": true}}"
+            "{\"alpha\": [1, 2, \"café\"], \"beta\": {\"nested\": true, \"empty\": null}}"
         );
     }
 
@@ -2160,5 +2228,89 @@ mod nemotron_decision_tests {
         assert!(matches!(final_ans[0], DecisionAnswer::Choice { winner_idx: 0, .. }));
         assert!(matches!(final_ans[1], DecisionAnswer::Boolean { prob_true } if (prob_true - 0.87).abs() < 1e-12));
         assert!(matches!(final_ans[2], DecisionAnswer::Score { expected, .. } if expected.abs() < 1e-12));
+    }
+
+    #[test]
+    fn literal_sentinels_in_decision_inputs_and_questions_are_escaped() {
+        let sent = crate::IMAGE_SENTINEL;
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABA";
+        let mut imgs = Vec::new();
+
+        // 1. `render_openai_input`: string, array (message, refusal, input_json, tool call/output + 1 real image), and object.
+        let s_str = render_openai_input(&json!(format!("plain {sent} text")), &mut imgs).unwrap();
+        assert_eq!(s_str.matches(sent).count(), 0);
+        assert!(s_str.contains(crate::IMAGE_SENTINEL_TEXT));
+
+        let s_obj = render_openai_input(&json!({"k": format!("v {sent}")}), &mut imgs).unwrap();
+        assert_eq!(s_obj.matches(sent).count(), 0);
+
+        let arr = json!([
+            {"type": "function_call", "name": format!("fn_{sent}"), "arguments": {"a": sent}},
+            {"type": "function_call_output", "call_id": format!("id_{sent}"), "output": format!("out_{sent}")},
+            {"role": format!("user_{sent}"), "content": [
+                {"type": "input_text", "text": format!("hi {sent}")},
+                {"type": "refusal", "refusal": format!("no {sent}")},
+                {"type": "input_json", "data": {"x": sent}},
+                {"type": "input_image", "image_url": format!("data:image/png;base64,{png_b64}")}
+            ]},
+            {"role": "user", "content": format!("str {sent}")}
+        ]);
+        let s_arr = render_openai_input(&arr, &mut imgs).unwrap();
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(
+            s_arr.matches(sent).count(),
+            1,
+            "only the real input_image may emit IMAGE_SENTINEL, got: {s_arr:?}"
+        );
+
+        // 2. `render_systemone_state`: string and arbitrary JSON object.
+        let mut sys_imgs = Vec::new();
+        let st_str = render_systemone_state(&json!(format!("state {sent}")), &mut sys_imgs).unwrap();
+        assert_eq!(st_str.matches(sent).count(), 0);
+        let st_obj = render_systemone_state(&json!({"msg": format!("ticket {sent}")}), &mut sys_imgs).unwrap();
+        assert_eq!(st_obj.matches(sent).count(), 0);
+
+        // 3. `format_question_suffix`: Boolean, Choice, Score, and Box.
+        let qs = [
+            DecisionQuestion {
+                id: Some("b".into()),
+                kind: QuestionKind::Boolean {
+                    instructions: Some(format!("is {sent}?")),
+                    true_crit: Some(format!("yes {sent}")),
+                    false_crit: Some(format!("no {sent}")),
+                },
+            },
+            DecisionQuestion {
+                id: Some("c".into()),
+                kind: QuestionKind::Choice {
+                    instructions: Some(format!("pick {sent}")),
+                    options: vec![
+                        ChoiceOption { value: json!("a"), key: format!("k_{sent}"), description: Some(format!("d_{sent}")) },
+                        ChoiceOption { value: json!("b"), key: format!("k2_{sent}"), description: None },
+                    ],
+                    show_key_always: true,
+                },
+            },
+            DecisionQuestion {
+                id: Some("s".into()),
+                kind: QuestionKind::Score {
+                    instructions: Some(format!("rate {sent}")),
+                    levels: vec![
+                        ScoreLevel { label: format!("l0_{sent}"), description: Some(format!("sd_{sent}")), raw_criterion: json!("0") },
+                        ScoreLevel { label: format!("l1_{sent}"), description: None, raw_criterion: json!("1") },
+                    ],
+                },
+            },
+            DecisionQuestion {
+                id: Some("bx".into()),
+                kind: QuestionKind::Box {
+                    instructions: Some(format!("find {sent}")),
+                },
+            },
+        ];
+        for q in &qs {
+            let (suf, _) = format_question_suffix(ModelDialect::Qwen, false, q);
+            assert_eq!(suf.matches(sent).count(), 0, "question suffix leaked raw sentinel: {suf:?}");
+        }
     }
 }

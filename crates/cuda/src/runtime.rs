@@ -669,6 +669,106 @@ pub fn default_prefix_slots(total_vram_bytes: usize, ctx_len: usize) -> usize {
     }
 }
 
+/// Per-rank pinned host RAM budget for Tier-2 prefix-cache recurrent anchors and
+/// delta-synced KV bank mirrors (0 disables host-side prefix tiering).
+/// Deterministic across TP/PP ranks: reads `LUNATIC_HOST_CACHE_MB` (total process MiB)
+/// or defaults to `clamp(envelope / 6, 512 MiB, 8 GiB)` divided by `tp_size`, where the
+/// envelope is the smallest of `MemTotal`, `MemAvailable`, and the cgroup memory headroom.
+pub fn host_prefix_cache_budget_bytes(tp_size: usize) -> usize {
+    host_prefix_cache_budget_bytes_net(tp_size, 0)
+}
+
+/// Same as [`host_prefix_cache_budget_bytes`], minus `unique_pinned_bytes` already mlocked once
+/// at process level (e.g. a shared host-mapped `token_embd` table) BEFORE dividing across `world_size`
+/// ranks. Call once in `open` / `open_tp2` / `open_pp_tp` and pass the identical per-rank budget to
+/// every rank so live `MemAvailable` / cgroup changes cannot desynchronize `CacheConfig` across ranks.
+pub fn host_prefix_cache_budget_bytes_net(world_size: usize, unique_pinned_bytes: usize) -> usize {
+    let explicit_mb = std::env::var("LUNATIC_HOST_CACHE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    let envelope = [
+        read_linux_mem_total_bytes(),
+        read_linux_mem_available_bytes(),
+        read_cgroup_mem_headroom_bytes(),
+    ]
+    .into_iter()
+    .filter(|&b| b > 0)
+    .min();
+    compute_host_prefix_cache_budget_from_envelope(envelope, explicit_mb, world_size, unique_pinned_bytes)
+}
+
+pub(crate) fn compute_host_prefix_cache_budget_from_envelope(
+    envelope: Option<usize>,
+    explicit_mb: Option<usize>,
+    world_size: usize,
+    unique_pinned_bytes: usize,
+) -> usize {
+    let div = world_size.max(1);
+    if let Some(mb) = explicit_mb {
+        return (mb << 20) / div;
+    }
+    let proc_budget = match envelope {
+        Some(e) if e > 0 => (e / 6).clamp(512 << 20, 8192 << 20).min(e / 2),
+        _ => 1024 << 20,
+    };
+    proc_budget.saturating_sub(unique_pinned_bytes) / div
+}
+
+fn read_linux_mem_total_bytes() -> usize {
+    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
+        return 0;
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()) {
+                return kb.saturating_mul(1024);
+            }
+        }
+    }
+    0
+}
+
+fn read_linux_mem_available_bytes() -> usize {
+    let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
+        return 0;
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<usize>().ok()) {
+                return kb.saturating_mul(1024);
+            }
+        }
+    }
+    0
+}
+
+/// Headroom under the process's cgroup memory limit (`memory.max` on v2, `memory.limit_in_bytes`
+/// on v1) net of current charge; `0` when the cgroup sets no limit (v2 `max`, v1 unlimited) or
+/// neither file exists. The mount-namespaced root is the container's own cgroup.
+fn read_cgroup_mem_headroom_bytes() -> usize {
+    const V2_MAX: &str = "/sys/fs/cgroup/memory.max";
+    const V2_CURRENT: &str = "/sys/fs/cgroup/memory.current";
+    const V1_LIMIT: &str = "/sys/fs/cgroup/memory/memory.limit_in_bytes";
+    const V1_USAGE: &str = "/sys/fs/cgroup/memory/memory.usage_in_bytes";
+    fn read_num(path: &str) -> Option<usize> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let t = text.trim();
+        if t.is_empty() || t == "max" {
+            return None;
+        }
+        t.parse::<usize>().ok()
+    }
+    let Some(limit) = read_num(V2_MAX).or_else(|| read_num(V1_LIMIT)) else {
+        return 0;
+    };
+    // cgroup v1 spells "unlimited" as a page-rounded `long` max (~2^63).
+    if limit >= (1usize << 62) {
+        return 0;
+    }
+    let usage = read_num(V2_CURRENT).or_else(|| read_num(V1_USAGE)).unwrap_or(0);
+    limit.saturating_sub(usage)
+}
+
 /// Query minimum total VRAM across the target `TP` device(s) using `cuDeviceTotalMem_v2`
 /// (zero CUDA context creation on excluded GPUs; honors `--devices` / `LUNATIC_DEVICES`).
 pub fn min_device_total_vram_bytes_pp_tp(pp_size: usize, tp_size: usize, explicit_devices: Option<&str>) -> usize {
@@ -866,6 +966,10 @@ impl Module {
             || name == "gl_attn_prefill_q8_tc"
             || name == "gl_attn_gqa16_tc_part_m16"
             || name == "ink2_w8a16_hmma_bf16_128x128"
+            || name.starts_with("ink2_rows_gemm_nt")
+            || name == "ink2_gqa_verify_tc_splitk"
+            || name == "ink2_gqa_prefill_tc"
+            || name == "ink2_gqa_prefill_fp8_tc"
             || name == "ink2_nvfp4_w13_swiglu"
             || name == "ink2_nvfp4_w2"
             || name == "ink2_mxfp8_w13_swiglu"
@@ -1270,3 +1374,28 @@ impl Drop for GraphExec {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_budget_subtracts_unique_pinned_once_before_world_division_and_bounds_tight_envelope() {
+        // 4 GiB envelope -> proc_budget = 682 MiB. With 400 MiB shared pinned embed across TP=2,
+        // process net is 282 MiB -> 141 MiB/rank (not 341 - 400 = 0 MiB double-charged!).
+        assert_eq!(
+            compute_host_prefix_cache_budget_from_envelope(Some(4096 << 20), None, 2, 400 << 20),
+            (((4096usize << 20) / 6).saturating_sub(400 << 20)) / 2
+        );
+        // Tight 256 MiB cgroup envelope must not clamp UP to 512 MiB!
+        assert!(
+            compute_host_prefix_cache_budget_from_envelope(Some(256 << 20), None, 1, 0) <= (128 << 20)
+        );
+        // Explicit LUNATIC_HOST_CACHE_MB overrides envelope cleanly and divides evenly across ranks.
+        assert_eq!(
+            compute_host_prefix_cache_budget_from_envelope(Some(256 << 20), Some(1024), 4, 500 << 20),
+            (1024 << 20) / 4
+        );
+    }
+}
+

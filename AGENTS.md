@@ -199,8 +199,8 @@ curl -fsS http://127.0.0.1:8080/v1/chat/completions \
   }'
 ```
 
-- **Streaming SSE:** Set `"stream": true` (and optional `"stream_options": {"include_usage": true}`).
-- **Prefix cache telemetry:** Responses include `"usage": { ..., "prompt_tokens_details": {"cached_tokens": N} }`. Keep conversation history append-only across agent turns to maximize `cached_tokens` hits (including prior assistant replies).
+- **Streaming SSE & cooperative cancellation:** Set `"stream": true` (and optional `"stream_options": {"include_usage": true}`). Dropping the client TCP connection cancels both queued requests and in-flight chunked prefills/decodes cleanly.
+- **Two-tier prefix cache & miss attribution:** Responses include `"usage": { ..., "prompt_tokens_details": {"cached_tokens": N} }` plus `X-Lunatic-Prefix-Status` (`hit` / `partial` / `miss`), `X-Lunatic-Prefix-Cached-Tokens`, and `X-Lunatic-Prefix-Miss-Reason` headers. Keep conversation history append-only across turns (optionally supplying `"prompt_cache_key"` and Anthropic-style `"cache_control"` block breakpoints) to pin the leading system/tools base and reuse multi-session GPU + pinned-host KV banks (tunable on CUDA via `LUNATIC_HOST_CACHE_MB`, `0` to disable host spill). Ephemeral `/v1/decisions` and `/v1/systemone` primes never evict warm chat conversation banks.
 - **Predicted Outputs (`BurstEdit` for code/file edits):** Pass `"prediction": {"type": "content", "content": "<original file text>"}` when asking the model to edit an existing file; `lunatic-local` indexes both raw and JSON-escaped/diff shadow views with a warm forward cursor for `105–115+ tok/s` lossless speculative bursts (even with `--no-draft`).
 - **Sampling controls (`T >= 0` speculative):** `"temperature"`, `"top_p"`, `"top_k"` (exact Leviathan/Chen speculative rejection sampling keeps `DFlash` and `ShadowBurst` active at `temperature > 0`), `"min_p"`, `"seed"`, `"stop"`.
 - **Multimodal images (when `"vision": true`):** Pass OpenAI content blocks with inline base64 data URLs (`{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}`). On macOS UMA, sibling `mmproj` encoders register lazily (`0 MB` wired memory until the first image request arrives).
@@ -256,6 +256,8 @@ curl -fsS http://127.0.0.1:8080/v1/messages \
     ]
   }'
 ```
+
+- **Anthropic prompt-cache accounting:** Both buffered responses and SSE (`message_start` and `message_delta`) report `usage.input_tokens` as uncached prompt tokens (`prompt_tokens - cached_tokens`) alongside `usage.cache_read_input_tokens: cached_tokens` so SDK clients never double-count cached prefixes. Non-forced `tools` arrays are accepted across all dialects; forced `tool_choice` (`"required"` / `"any"` / `"tool"`) requires a native tool-calling model (`Qwen4`, `Inkling`, or `Mistral`).
 
 ---
 

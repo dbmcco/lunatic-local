@@ -1,6 +1,8 @@
 #version 460
 #extension GL_KHR_shader_subgroup_arithmetic : require
 // Qwen3.5 DFlash. Shares the Metal runner's elementwise::Push and AttnPush ABI.
+// `meta` is AttnPush's appended trailing word (`n_tok | (l_main << 16) | (parent_b << 24)`);
+// `n` (`pos`) carries the full-width `pos0`.
 layout(local_size_x=256) in;
 layout(binding=0) buffer A { uint a[]; };
 layout(binding=1) buffer B { uint b[]; };
@@ -8,7 +10,7 @@ layout(binding=2) buffer W { uint w[]; };
 layout(binding=3) buffer V { uint v[]; };
 layout(binding=4) buffer O { uint o[]; };
 layout(binding=5) buffer Y { uint y[]; };
-layout(push_constant) uniform Push { uint op,n,p0,p1,a0,a1,a2; } pc;
+layout(push_constant) uniform Push { uint op,n,p0,p1,a0,a1,a2,meta; } pc;
 shared float sums[8], maxima[8];
 shared uint ids[8];
 shared vec4 partial[256];
@@ -25,7 +27,7 @@ float scaleNorm(float s) {
 }
 // Eight interleaved online-softmax partitions per query, four channels/lane.
 void attend(uint group) {
-    uint pos = pc.n & 65535u, nt = pc.n >> 16, window = pc.p0;
+    uint pos = pc.n, nt = pc.meta & 0xFFFFu, window = pc.p0;
     uint nh = pc.p1, nk = pc.a0, h = group % nh, tok = group / nh;
     uint end = window == 0 ? pos + nt : pos + tok + 1;
     uint start = window == 0 ? 0 : end - min(window,end);

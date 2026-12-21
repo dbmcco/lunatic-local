@@ -58,7 +58,29 @@ pub fn responses_input_to_chat(v: &Value) -> Result<(Value, Value), String> {
                 Some(other) => {
                     return Err(format!("unsupported tool type: {other} (only function tools are served)"));
                 }
-                None => {}
+                // A typeless tool object is out of schema but the sibling surfaces type it
+                // `function` (`qwen4_chat::normalize_tools`), so dropping it here silently
+                // removed a tool the other endpoints render; mirror that coercion instead.
+                None => {
+                    if !t.is_object() {
+                        continue;
+                    }
+                    let f = if let Some(f) = t.get("function") {
+                        f.clone()
+                    } else if let Some(inp_schema) = t.get("input_schema") {
+                        let mut f = Map::new();
+                        for k in ["name", "description"] {
+                            if let Some(val) = t.get(k) {
+                                f.insert(k.to_string(), val.clone());
+                            }
+                        }
+                        f.insert("parameters".to_string(), inp_schema.clone());
+                        Value::Object(f)
+                    } else {
+                        t.clone()
+                    };
+                    tools.push(json!({"type": "function", "function": f}));
+                }
             }
         }
     }
@@ -86,9 +108,11 @@ pub fn responses_input_to_chat(v: &Value) -> Result<(Value, Value), String> {
                         let role = if raw_role == "developer" { "system" } else { raw_role };
                         let content = convert_content(item.get("content"));
                         if role == "assistant" && !pending_reasoning.is_empty() {
-                            messages.push(json!({"role": "assistant", "content": content, "reasoning_content": pending_reasoning}));
-                            pending_reasoning.clear();
+                            messages.push(json!({"role": "assistant", "content": content, "reasoning_content": std::mem::take(&mut pending_reasoning)}));
                         } else {
+                            if role != "assistant" {
+                                pending_reasoning.clear();
+                            }
                             messages.push(json!({"role": role, "content": content}));
                         }
                     }
@@ -118,7 +142,16 @@ pub fn responses_input_to_chat(v: &Value) -> Result<(Value, Value), String> {
                             Some("assistant")
                         );
                         if !last_is_assistant {
-                            messages.push(json!({"role": "assistant", "content": "", "tool_calls": []}));
+                            let mut asst = json!({"role": "assistant", "content": "", "tool_calls": []});
+                            if !pending_reasoning.is_empty() {
+                                asst["reasoning_content"] = json!(std::mem::take(&mut pending_reasoning));
+                            }
+                            messages.push(asst);
+                        } else if !pending_reasoning.is_empty() {
+                            let m = messages.last_mut().unwrap();
+                            let prev = m.get("reasoning_content").and_then(|r| r.as_str()).unwrap_or("");
+                            let extra = std::mem::take(&mut pending_reasoning);
+                            m["reasoning_content"] = json!(format!("{prev}{extra}"));
                         }
                         let m = messages.last_mut().unwrap();
                         if m.get("tool_calls").is_none() {
@@ -130,6 +163,7 @@ pub fn responses_input_to_chat(v: &Value) -> Result<(Value, Value), String> {
                             .push(json!({"id": call_id, "type": "function", "function": {"name": name, "arguments": args}}));
                     }
                     "function_call_output" => {
+                        pending_reasoning.clear();
                         let call_id = item.get("call_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
                         let output = match item.get("output") {
                             Some(Value::String(s)) => s.clone(),
@@ -213,6 +247,12 @@ fn parts_text(raw: Option<&Value>, want: &str) -> String {
 /// Empty pieces are omitted: a reasoning-only (truncated) turn carries no
 /// message item, and a tool-call turn carries no empty message item.
 pub fn build_output_items(reasoning: Option<&str>, content: Option<&str>, tool_calls: &[(usize, String, Value)]) -> Vec<Value> {
+    // Unique per response (matching the streaming emitter's `call_<hex>_<idx>` shape) so a
+    // deterministic `call_0` cannot collide across turns in the client's echoed history.
+    let call_nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
     let mut out = Vec::new();
     if let Some(rc) = reasoning {
         if !rc.is_empty() {
@@ -239,7 +279,7 @@ pub fn build_output_items(reasoning: Option<&str>, content: Option<&str>, tool_c
         out.push(json!({
             "type": "function_call",
             "id": "fc_x",
-            "call_id": format!("call_{idx}"),
+            "call_id": format!("call_{call_nonce:x}_{idx}"),
             "name": name,
             "arguments": args.to_string(),
             "status": "completed",

@@ -106,6 +106,34 @@ fn responses_flat_tools_normalized_to_chat_shape() {
 }
 
 #[test]
+fn responses_typeless_tool_is_typed_like_the_sibling_surfaces() {
+    // chat/messages accept a tool object without `type` and type it `function`; dropping it here
+    // returned 200 with no tools rendered at all.
+    let (_, tools) = conv(json!({
+        "input": "hi",
+        "tools": [
+            {"name": "get_weather", "description": "w", "parameters": {"type": "object"}},
+            {"name": "Read", "description": "r", "input_schema": {"type": "object"}}
+        ]
+    }));
+    assert_eq!(
+        tools,
+        json!([
+            {"type": "function", "function": {"name": "get_weather", "description": "w", "parameters": {"type": "object"}}},
+            {"type": "function", "function": {"name": "Read", "description": "r", "parameters": {"type": "object"}}}
+        ])
+    );
+    // Non-object entries are still ignored, and unknown *types* still 400.
+    let (_, tools) = conv(json!({"input": "hi", "tools": ["nope", 7]}));
+    assert_eq!(tools, json!([]));
+    assert!(serve::responses::responses_input_to_chat(&json!({
+        "input": "hi",
+        "tools": [{"type": "web_search"}]
+    }))
+    .is_err());
+}
+
+#[test]
 fn responses_unknown_items_skipped_but_item_reference_rejected() {
     let e = serve::responses::responses_input_to_chat(&json!({
         "input": [
@@ -252,4 +280,27 @@ fn split_truncated_thinking_yields_reasoning_only() {
     let pieces = drain(&mut s, &["partial thought"]);
     assert!(matches!(pieces[0], StreamPiece::Reasoning(_)));
     assert_eq!(pieces.len(), 1);
+}
+
+#[test]
+fn responses_reasoning_followed_by_function_call_attaches_and_does_not_leak() {
+    let body = json!({
+        "input": [
+            {"type": "message", "role": "user", "content": "Check files."},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Plan turn 1."}]},
+            {"type": "function_call", "call_id": "call_1", "name": "ls", "arguments": "{\"path\":\".\"}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "README.md"},
+            {"type": "message", "role": "assistant", "content": "Found README.md."},
+            {"type": "message", "role": "user", "content": "Thanks"}
+        ]
+    });
+    let (messages, _) = conv(body);
+    let arr = messages.as_array().unwrap();
+    // Turn 1 assistant message (created by function_call) MUST carry "Plan turn 1."
+    assert_eq!(arr[1]["role"], "assistant");
+    assert_eq!(arr[1]["reasoning_content"], json!("Plan turn 1."));
+    assert_eq!(arr[1]["tool_calls"][0]["function"]["name"], "ls");
+    // Turn 2 assistant message MUST NOT inherit stale pending_reasoning from Turn 1!
+    assert_eq!(arr[3]["role"], "assistant");
+    assert!(arr[3].get("reasoning_content").is_none());
 }

@@ -812,6 +812,10 @@ enum AnchorBank {
     PendingLive,
     /// Backed by `attn_banks[idx]` (`tokens` is a valid prefix of `attn_banks[idx].tokens`).
     Bank(usize),
+    /// Live-only one-off anchor (the `/v1/decisions` shared state prefix and its kin): validated
+    /// against `gpu_kv_tokens` like `Unbanked`, never admitted to `attn_banks`, cleared on live
+    /// reset, never session-owned, and the first eviction victim of any persistent save.
+    Ephemeral,
 }
 
 struct PrefixSlot {
@@ -819,7 +823,8 @@ struct PrefixSlot {
     tokens: Vec<u32>,
     has_mtp: bool,
     has_df2: bool,
-    is_periodic: bool,
+    kind: prefix_cache::AnchorKind,
+    session_key: Option<u64>,
     last_used_tick: u64,
     i_gdn: usize,
     i_gconv: usize,
@@ -1007,7 +1012,6 @@ pub struct Qwen4Gpu {
     kv_token_bytes: u64,
     attn_banks: Vec<AttentionBank>,
     prefix_slots: Vec<PrefixSlot>,
-    next_prefix_evict: usize,
     cache_tick: u64,
     live_bank_idx: Option<usize>,
     live_restored_len: usize,
@@ -1017,6 +1021,8 @@ pub struct Qwen4Gpu {
     gpu_kv_tokens: Vec<u32>,
     gpu_mtp_kv_tokens: Vec<u32>,
     gpu_df2_kv_tokens: Vec<u32>,
+    prompt_hints: prefix_cache::PromptHints,
+    last_prefix_report: prefix_cache::PrefixReport,
     // Host-side embedding + SSD PLE table
     emb_bytes: Vec<u8>,
     emb_canon: Canonical,
@@ -1054,6 +1060,90 @@ fn metal_slot_budget_reserves_working_set_headroom() {
     assert!(check_metal_slots(5, 550, 1000, 100).is_err());
     assert!(check_metal_slots(2, 1100, 1000, 100).is_err());
     assert!(check_metal_slots(usize::MAX, 0, 1000, 100).is_err());
+}
+
+fn clear_ephemeral_slots(slots: &mut [PrefixSlot]) {
+    for ps in slots {
+        if ps.bank == AnchorBank::Ephemeral {
+            ps.tokens.clear();
+            ps.bank = AnchorBank::Unbanked;
+            ps.has_res_end = false;
+            ps.exact_pred = None;
+            ps.exact_logits = None;
+        }
+    }
+}
+
+fn evict_oldest_exact_logits_slot(slots: &mut [PrefixSlot]) {
+    let n_with_logits = slots.iter().filter(|a| a.exact_logits.is_some()).count();
+    if n_with_logits >= 16 {
+        if let Some((old_i, _)) = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.exact_logits.is_some())
+            .min_by_key(|(_, a)| a.last_used_tick)
+        {
+            if !slots[old_i].has_res_end {
+                slots[old_i].exact_pred = None;
+            }
+            slots[old_i].exact_logits = None;
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn prefix_slot_res_end_survives_logits_eviction_and_clears_on_ephemeral_reset() {
+    let mk_slot = |bank: AnchorBank, tick: u64, has_res_end: bool| PrefixSlot {
+        bank,
+        tokens: vec![1, 2, 3],
+        has_mtp: false,
+        has_df2: false,
+        kind: prefix_cache::AnchorKind::PromptEnd,
+        session_key: None,
+        last_used_tick: tick,
+        i_gdn: 0,
+        i_gconv: 0,
+        i_pconv: 0,
+        i_mtp_h: 0,
+        i_res_end: 0,
+        i_idx_tail: 0,
+        i_df2_kv: None,
+        tail_base_slot: 0,
+        has_res_end,
+        exact_pred: Some(42),
+        exact_logits: Some(vec![0.5; 4]),
+        pinned: false,
+    };
+
+    // Slot 0 is oldest and has GPU `i_res_end` (`has_res_end == true`): evicting CPU `exact_logits`
+    // must keep `exact_pred` so exact prompt retries can still rematerialize logits from `i_res_end`.
+    let mut slots: Vec<PrefixSlot> = (0..16)
+        .map(|i| mk_slot(AnchorBank::Bank(0), 10 + i as u64, i == 0))
+        .collect();
+    evict_oldest_exact_logits_slot(&mut slots);
+    assert!(slots[0].exact_logits.is_none());
+    assert_eq!(slots[0].exact_pred, Some(42));
+    assert!(slots[0].has_res_end);
+
+    // Slot 1 becomes the oldest with `exact_logits.is_some()` and `has_res_end == false`:
+    // evicting its CPU logits leaves no way to rematerialize, so `exact_pred` must clear too.
+    slots.push(mk_slot(AnchorBank::Bank(0), 99, true));
+    evict_oldest_exact_logits_slot(&mut slots);
+    assert!(slots[1].exact_logits.is_none());
+    assert_eq!(slots[1].exact_pred, None);
+
+    // Clearing ephemeral anchors must also reset `has_res_end`.
+    let mut eph = vec![
+        mk_slot(AnchorBank::Ephemeral, 1, true),
+        mk_slot(AnchorBank::Bank(0), 2, true),
+    ];
+    clear_ephemeral_slots(&mut eph);
+    assert!(!eph[0].has_res_end);
+    assert!(eph[0].tokens.is_empty());
+    assert_eq!(eph[0].exact_pred, None);
+    assert!(eph[1].has_res_end);
+    assert_eq!(eph[1].exact_pred, Some(42));
 }
 
 impl Qwen4Gpu {
@@ -2584,7 +2674,8 @@ impl Qwen4Gpu {
                 tokens: Vec::new(),
                 has_mtp: false,
                 has_df2: false,
-                is_periodic: false,
+                kind: prefix_cache::AnchorKind::GenEnd,
+                session_key: None,
                 last_used_tick: 0,
                 i_gdn,
                 i_gconv,
@@ -2684,7 +2775,6 @@ impl Qwen4Gpu {
             kv_token_bytes: (2 * nkv * kv_head_u32 * 4) as u64,
             attn_banks,
             prefix_slots,
-            next_prefix_evict: 0,
             cache_tick: 0,
             live_bank_idx: None,
             live_restored_len: 0,
@@ -2694,6 +2784,8 @@ impl Qwen4Gpu {
             gpu_kv_tokens: Vec::new(),
             gpu_mtp_kv_tokens: Vec::new(),
             gpu_df2_kv_tokens: Vec::new(),
+            prompt_hints: prefix_cache::PromptHints::default(),
+            last_prefix_report: prefix_cache::PrefixReport::default(),
             emb_bytes,
             emb_canon,
             emb_row_bytes,
@@ -2819,7 +2911,8 @@ impl Qwen4Gpu {
                     tokens: Vec::new(),
                     has_mtp: false,
                     has_df2: false,
-                    is_periodic: false,
+                    kind: prefix_cache::AnchorKind::GenEnd,
+                    session_key: None,
                     last_used_tick: 0,
                     i_gdn,
                     i_gconv,
@@ -2856,7 +2949,8 @@ impl Qwen4Gpu {
             ps.tokens.clear();
             ps.has_mtp = false;
             ps.has_df2 = false;
-            ps.is_periodic = false;
+            ps.kind = prefix_cache::AnchorKind::GenEnd;
+            ps.session_key = None;
             ps.pinned = false;
             ps.last_used_tick = 0;
             ps.has_res_end = false;
@@ -3052,6 +3146,21 @@ impl Qwen4Gpu {
         self.live_bank_idx = None;
         self.live_restored_len = 0;
         self.clear_restored_exact();
+        self.clear_pending_live_anchors();
+        self.clear_ephemeral_anchors();
+        self.gpu_df2_kv_tokens.clear();
+        if let Some(ref df2) = self.dflash2 {
+            df2.reset_state(gpu)?;
+        }
+
+        Ok(())
+    }
+
+    /// Drop mid-prefill anchors whose attention KV was never bound to a bank (`PendingLive`).
+    /// They are unusable by `best_prefix_with_report` (the lookup arm rejects them), and the only
+    /// producer that can make them restorable is `save_prefix_ckpt_exact`'s binding loop, so any
+    /// that survive an abort/sweep are strandable slot occupants.
+    fn clear_pending_live_anchors(&mut self) {
         for ps in &mut self.prefix_slots {
             if ps.bank == AnchorBank::PendingLive {
                 ps.tokens.clear();
@@ -3061,12 +3170,12 @@ impl Qwen4Gpu {
                 ps.exact_logits = None;
             }
         }
-        self.gpu_df2_kv_tokens.clear();
-        if let Some(ref df2) = self.dflash2 {
-            df2.reset_state(gpu)?;
-        }
+    }
 
-        Ok(())
+    /// Drop ephemeral (live-only, one-off) anchors when the live arena they were validated
+    /// against is reset, so a decision state never outlives its request.
+    fn clear_ephemeral_anchors(&mut self) {
+        clear_ephemeral_slots(&mut self.prefix_slots);
     }
 
     fn record_df2_kv_written(&mut self, pos0: usize, toks: &[u32]) {
@@ -3092,20 +3201,107 @@ impl Qwen4Gpu {
             if self.gpu_mtp_kv_tokens.len() == pos0 {
                 self.gpu_mtp_kv_tokens.extend_from_slice(toks);
             }
+        } else if self.gpu_mtp_kv_tokens.len() > pos0 {
+            // Keep any prefix of `gpu_mtp_kv_tokens[pos0..]` that already matches `toks`
+            // (MTP draft writes `pos0` before trunk verify records `[pos0..pos0+k]`).
+            let keep = pos0 + prefix_cache::longest_common_prefix(&self.gpu_mtp_kv_tokens[pos0..], toks);
+            self.gpu_mtp_kv_tokens.truncate(keep);
         }
     }
 
-    fn choose_anchor_slot(&mut self, target_bank: AnchorBank, len: usize) -> usize {
+    pub fn set_prompt_hints(&mut self, hints: prefix_cache::PromptHints) {
+        self.prompt_hints = hints;
+    }
+
+    pub fn last_prefix_report(&self) -> &prefix_cache::PrefixReport {
+        &self.last_prefix_report
+    }
+
+    fn choose_anchor_slot(
+        &mut self,
+        target_bank: AnchorBank,
+        len: usize,
+        kind: prefix_cache::AnchorKind,
+        session_key: Option<u64>,
+        bank_plan: Option<(usize, usize)>,
+    ) -> Option<usize> {
+        use prefix_cache::AnchorKind;
         if let Some(i) = self.prefix_slots.iter().position(|s| {
             s.bank == target_bank && s.tokens.len() == len && s.tokens[..] == self.tok_hist[..len]
         }) {
-            return i;
+            return Some(i);
+        }
+        let max_pinned = if self.prefix_slots.len() >= 6 {
+            2
+        } else if self.prefix_slots.len() >= 2 {
+            1
+        } else {
+            0
+        };
+        if kind == AnchorKind::PinnedBase {
+            if max_pinned == 0 {
+                return None;
+            }
+            let pinned_cnt = self
+                .prefix_slots
+                .iter()
+                .filter(|s| !s.tokens.is_empty() && s.kind == AnchorKind::PinnedBase)
+                .count();
+            if pinned_cnt >= max_pinned {
+                if let Some(i) = self
+                    .prefix_slots
+                    .iter()
+                    .position(|s| !s.pinned && !s.tokens.is_empty() && s.bank == AnchorBank::Ephemeral)
+                {
+                    return Some(i);
+                }
+                return self
+                    .prefix_slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| !s.pinned && !s.tokens.is_empty() && s.kind == AnchorKind::PinnedBase)
+                    .min_by_key(|(_, s)| s.last_used_tick)
+                    .map(|(i, _)| i);
+            }
         }
         if let Some(i) = self.prefix_slots.iter().position(|s| s.tokens.is_empty()) {
-            return i;
+            return Some(i);
         }
+        if let Some((bi, sync_from)) = bank_plan {
+            if sync_from < len {
+                if let Some(i) = self.prefix_slots.iter().position(|s| {
+                    !s.tokens.is_empty() && s.bank == AnchorBank::Bank(bi) && s.tokens.len() > sync_from
+                }) {
+                    return Some(i);
+                }
+            }
+        }
+        // 3c. Prefer a `PendingLive` slot that this save's binding loop is guaranteed to clear
+        //     (its tokens are not a prefix of `tok_hist[..len]`): reusing it costs no live anchor.
+        if bank_plan.is_some() {
+            if let Some(i) = self.prefix_slots.iter().position(|s| {
+                if s.bank != AnchorBank::PendingLive || s.tokens.is_empty() {
+                    return false;
+                }
+                let al = s.tokens.len();
+                !(al <= len && al <= self.tok_hist.len() && self.tok_hist[..al] == s.tokens[..])
+            }) {
+                return Some(i);
+            }
+        }
+
+        // 3d. Reclaim an ephemeral (one-off) slot before evicting any persistent anchor: its KV
+        //     never entered `attn_banks`, so reclaiming it costs no conversation history.
+        if let Some(i) = self
+            .prefix_slots
+            .iter()
+            .position(|s| !s.pinned && !s.tokens.is_empty() && s.bank == AnchorBank::Ephemeral)
+        {
+            return Some(i);
+        }
+
+        let mut bank_counts = vec![0usize; self.attn_banks.len()];
         if self.banked() {
-            let mut bank_counts = vec![0usize; self.attn_banks.len()];
             for s in &self.prefix_slots {
                 if !s.tokens.is_empty() {
                     if let AnchorBank::Bank(bi) = s.bank {
@@ -3113,47 +3309,75 @@ impl Qwen4Gpu {
                     }
                 }
             }
-            // Thin the bank holding the most anchors evenly: drop the anchor whose removal leaves the smallest
-            // span between its neighbours, never the bank's newest. One agent's long prompt can't strip the others,
-            // and each conversation keeps fork points spread over its whole history (branches from older turns).
-            if anchor_thinning() {
-                if let Some(i) = self.thinnest_anchor_in_fullest_bank(&bank_counts) {
-                    return i;
-                }
-            }
-            // Protect every active `AttentionBank`'s sole anchor by evicting from multi-anchor banks
-            // (or `PendingLive`) first, preferring periodic mid-prefill anchors over turn boundaries!
-            if let Some((best_i, _)) = self
-                .prefix_slots
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| !s.pinned)
-                .filter(|(_, s)| match s.bank {
-                    AnchorBank::Bank(bi) => bank_counts[bi] >= 2,
-                    AnchorBank::PendingLive | AnchorBank::Unbanked => true,
-                })
-                .min_by_key(|(_, s)| (!s.is_periodic, s.last_used_tick))
-            {
-                return best_i;
-            }
-            return self
-                .prefix_slots
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, s)| (s.pinned, s.last_used_tick))
-                .map(|(i, _)| i)
-                .unwrap_or(0);
         }
+
+        // Upstream's `anchor_thinning()` + sole-anchor protection returned early here; its thinning
+        // preference is folded into the unified ranking below (`thin != Some(i)`), so the
+        // prefix-cache victim order — `Ephemeral` first, then sole-bank protection, session-tip
+        // protection, `kind`, `tick` — still governs and `PinnedBase` / parked anchors stay protected by `eligible()`.
+        let thin = if self.banked() && anchor_thinning() {
+            self.thinnest_anchor_in_fullest_bank(&bank_counts)
+        } else {
+            None
+        };
+
+        let is_session_tip = |idx: usize, s: &PrefixSlot| -> bool {
+            let Some(sk) = s.session_key else {
+                return false;
+            };
+            if Some(sk) == session_key {
+                return false;
+            };
+            !self.prefix_slots.iter().enumerate().any(|(j, other)| {
+                j != idx
+                    && !other.tokens.is_empty()
+                    && other.session_key == Some(sk)
+                    && other.last_used_tick > s.last_used_tick
+            })
+        };
+
+        let eligible = |s: &PrefixSlot| -> bool {
+            if s.pinned {
+                return false;
+            }
+            // An ephemeral anchor is disposable: any save may reclaim it regardless of its kind.
+            if s.bank == AnchorBank::Ephemeral {
+                return true;
+            }
+            if s.kind == AnchorKind::PinnedBase && kind != AnchorKind::PinnedBase {
+                return false;
+            }
+            true
+        };
+
+        let is_sole_bank = |s: &PrefixSlot| -> bool {
+            self.banked()
+                && matches!(s.bank, AnchorBank::Bank(bi) if bank_counts.get(bi).copied().unwrap_or(0) <= 1)
+        };
+
         self.prefix_slots
             .iter()
             .enumerate()
-            .min_by_key(|(_, s)| (s.pinned, !s.is_periodic, s.last_used_tick))
-            .map(|(i, _)| i)
-            .unwrap_or_else(|| {
-                let s = self.next_prefix_evict % self.prefix_slots.len();
-                self.next_prefix_evict = (s + 1) % self.prefix_slots.len();
-                s
+            .filter(|(_, s)| eligible(s))
+            .min_by_key(|&(i, s)| {
+                // Turn boundaries (PromptEnd and GenEnd) share the top unprotected tier;
+                // interior periodic/structural anchors are evicted before them.
+                let tier = match s.kind {
+                    AnchorKind::Periodic => 0u8,
+                    AnchorKind::Structural => 1u8,
+                    AnchorKind::PinnedBase => 3u8,
+                    AnchorKind::PromptEnd | AnchorKind::GenEnd => 2u8,
+                };
+                (
+                    s.bank != AnchorBank::Ephemeral,
+                    thin != Some(i),
+                    is_sole_bank(s),
+                    is_session_tip(i, s),
+                    tier,
+                    s.last_used_tick,
+                )
             })
+            .map(|(i, _)| i)
     }
 
     /// Evict from the owner (a bank, or all `PendingLive` anchors counted as one provisional owner) holding the most
@@ -3182,7 +3406,7 @@ impl Qwen4Gpu {
             .map(|k| {
                 let prev = if k == 0 { 0 } else { own[k - 1].0 };
                 let s = &self.prefix_slots[own[k].1];
-                ((!s.is_periodic, own[k + 1].0 - prev, s.last_used_tick), own[k].1)
+                ((s.kind != prefix_cache::AnchorKind::Periodic, own[k + 1].0 - prev, s.last_used_tick), own[k].1)
             })
             .filter(|&(_, i)| !self.prefix_slots[i].pinned)
             .min_by_key(|&(key, _)| key)
@@ -3191,9 +3415,14 @@ impl Qwen4Gpu {
 
     /// Lightweight mid-prefill recurrent anchor (~0.3 ms GPU->GPU copy, zero KV bank copy):
     /// bound to the prompt's `AttentionBank` once `save_prefix_ckpt` syncs at prompt end!
-    fn save_periodic_prefill_anchor(&mut self, gpu: &Gpu, with_mtp: bool) -> Result<()> {
+    fn save_mid_prefill_anchor(
+        &mut self,
+        gpu: &Gpu,
+        with_mtp: bool,
+        kind: prefix_cache::AnchorKind,
+    ) -> Result<()> {
         let len = self.tok_hist.len();
-        if len < 16 || self.prefix_slots.len() < 2 {
+        if len < prefix_cache::MIN_ANCHOR_LEN || self.prefix_slots.len() < 2 {
             return Ok(());
         }
         if self.gpu_kv_tokens.len() < len || self.gpu_kv_tokens[..len] != self.tok_hist[..len] {
@@ -3212,9 +3441,21 @@ impl Qwen4Gpu {
         } else {
             AnchorBank::Unbanked
         };
-        let slot_idx = self.choose_anchor_slot(target_bank, len);
-        // A slot taken over for other content gives up its pin; re-saving the same point keeps it.
-        if self.prefix_slots[slot_idx].tokens[..] != self.tok_hist[..len] {
+        let session_key = self.prompt_hints.session_key;
+        let Some(slot_idx) = self.choose_anchor_slot(target_bank, len, kind, session_key, None) else {
+            return Ok(());
+        };
+        let existing_same = self.prefix_slots[slot_idx].bank == target_bank
+            && self.prefix_slots[slot_idx].tokens.len() == len
+            && self.prefix_slots[slot_idx].tokens[..] == self.tok_hist[..len];
+        if existing_same && (self.prefix_slots[slot_idx].has_mtp || !mtp_ok) && (self.prefix_slots[slot_idx].has_df2 || !df2_ok) {
+            let tick = self.next_tick();
+            let ps = &mut self.prefix_slots[slot_idx];
+            ps.kind = ps.kind.max(kind);
+            ps.last_used_tick = tick;
+            return Ok(());
+        }
+        if !existing_same {
             self.prefix_slots[slot_idx].pinned = false;
         }
         self.prefix_slots[slot_idx].tokens.clear();
@@ -3276,7 +3517,12 @@ impl Qwen4Gpu {
         ps.tokens.extend_from_slice(&self.tok_hist[..len]);
         ps.has_mtp = mtp_ok;
         ps.has_df2 = df2_ok;
-        ps.is_periodic = true;
+        ps.kind = kind;
+        ps.session_key = if kind == prefix_cache::AnchorKind::PinnedBase {
+            None
+        } else {
+            session_key
+        };
         ps.last_used_tick = tick;
         ps.tail_base_slot = tail_base as u32;
         Ok(())
@@ -3284,7 +3530,154 @@ impl Qwen4Gpu {
 
     /// Snapshot recurrent state, the raw index tail and, for independent histories, append-only attention deltas.
     pub fn save_prefix_ckpt(&mut self, gpu: &Gpu, with_mtp: bool) -> Result<()> {
-        self.save_prefix_ckpt_exact(gpu, with_mtp, None, None)
+        self.save_prefix_ckpt_exact(gpu, with_mtp, None, None, prefix_cache::AnchorKind::PromptEnd)
+    }
+
+    /// Push the recurrent/index-tail (plus optional MTP-head and DF2) live-arena snapshot copies
+    /// into `items`, writing into `prefix_slots[slot_idx]`. Shared by the persistent and ephemeral
+    /// anchor writers so both snapshot the identical state.
+    fn push_anchor_snapshot_items<'a>(
+        &'a self,
+        items: &mut Vec<Item<'a>>,
+        slot_idx: usize,
+        tail_base: u64,
+        copy_recurrent: bool,
+        copy_mtp_head: bool,
+        copy_res_end: bool,
+        copy_df2: bool,
+    ) {
+        let hc_bytes = (self.cfg.hc_dim() as u64) * 4;
+        let idx_hd_bytes = (self.cfg.idx_head_dim as u64) * 2;
+        let ring_layer_bytes = 4096 * idx_hd_bytes;
+        let tail_layer_bytes = 4 * idx_hd_bytes;
+        let ps = &self.prefix_slots[slot_idx];
+        if copy_recurrent {
+            items.push(Item::Copy(
+                &self.keep[self.i_gdn_state],
+                (self.live_slot * self.gdn_state_bytes) as u64,
+                &self.keep[ps.i_gdn],
+                0,
+                self.gdn_state_bytes as u64,
+            ));
+            items.push(Item::Copy(
+                &self.keep[self.i_gdn_conv],
+                (self.live_slot * self.gdn_conv_bytes) as u64,
+                &self.keep[ps.i_gconv],
+                0,
+                self.gdn_conv_bytes as u64,
+            ));
+            items.push(Item::Copy(
+                &self.keep[self.i_ple_conv],
+                (self.live_slot * self.ple_conv_bytes) as u64,
+                &self.keep[ps.i_pconv],
+                0,
+                self.ple_conv_bytes as u64,
+            ));
+            for l in 0..self.n_qsa_total as u64 {
+                items.push(Item::Copy(
+                    &self.keep[self.i_idx_raw],
+                    l * ring_layer_bytes + tail_base * idx_hd_bytes,
+                    &self.keep[ps.i_idx_tail],
+                    l * tail_layer_bytes,
+                    tail_layer_bytes,
+                ));
+            }
+        }
+        if copy_mtp_head {
+            items.push(Item::Copy(&self.keep[self.i_mtp_h_in], 0, &self.keep[ps.i_mtp_h], 0, hc_bytes));
+        }
+        if copy_res_end {
+            items.push(Item::Copy(&self.keep[self.i_res_hc], 0, &self.keep[ps.i_res_end], 0, hc_bytes));
+        }
+        if copy_df2 {
+            if let (Some(df2), Some(i_dkv)) = (&self.dflash2, ps.i_df2_kv) {
+                df2.append_save_kv_items(&self.keep[i_dkv], items);
+            }
+        }
+    }
+
+    /// Save the one-off shared `/v1/decisions` state prefix as an ephemeral anchor: the snapshot
+    /// lives only in `prefix_slots`, no `attn_banks` entry is chosen, copied, or evicted, so
+    /// priming a decision state can never displace a chat session's warm conversation bank.
+    fn save_prefix_ckpt_ephemeral(&mut self, gpu: &Gpu, with_mtp: bool) -> Result<()> {
+        let len = self.tok_hist.len();
+        if len < prefix_cache::MIN_ANCHOR_LEN || self.prefix_slots.is_empty() {
+            return Ok(());
+        }
+        if self.gpu_kv_tokens.len() < len || self.gpu_kv_tokens[..len] != self.tok_hist[..len] {
+            return Ok(());
+        }
+        let mtp_ok = with_mtp
+            && self.has_mtp
+            && self.mtp_kv_len as usize == len
+            && self.gpu_mtp_kv_tokens.len() >= len
+            && self.gpu_mtp_kv_tokens[..len] == self.tok_hist[..len];
+        let df2_ok = self.dflash2.is_some()
+            && self.gpu_df2_kv_tokens.len() >= len
+            && self.gpu_df2_kv_tokens[..len] == self.tok_hist[..len];
+
+        // Only an already-ephemeral slot holding this exact prefix, an empty slot, or another
+        // ephemeral slot may be used: a one-off state never evicts a persistent anchor.
+        let exact_eph = self.prefix_slots.iter().position(|s| {
+            s.bank == AnchorBank::Ephemeral
+                && s.tokens.len() == len
+                && s.tokens[..] == self.tok_hist[..len]
+        });
+        let slot_idx = exact_eph
+            .or_else(|| self.prefix_slots.iter().position(|s| s.tokens.is_empty()))
+            .or_else(|| {
+                self.prefix_slots
+                    .iter()
+                    .position(|s| s.bank == AnchorBank::Ephemeral)
+            });
+        let Some(slot_idx) = slot_idx else {
+            return Ok(());
+        };
+
+        let kind = prefix_cache::AnchorKind::PromptEnd;
+        let prev_same = exact_eph == Some(slot_idx);
+        let prev_has_mtp = prev_same && self.prefix_slots[slot_idx].has_mtp;
+        let prev_has_df2 = prev_same && self.prefix_slots[slot_idx].has_df2;
+        let prev_kind = if prev_same { self.prefix_slots[slot_idx].kind } else { kind };
+        let final_has_mtp = prev_has_mtp || mtp_ok;
+        let final_has_df2 = prev_has_df2 || df2_ok;
+        if !prev_same {
+            self.prefix_slots[slot_idx].tokens.clear();
+            self.prefix_slots[slot_idx].has_res_end = false;
+            self.prefix_slots[slot_idx].exact_pred = None;
+            self.prefix_slots[slot_idx].exact_logits = None;
+        }
+
+        let tail_base = ((len & !3) & 4095) as u64;
+        {
+            let mut items = Vec::with_capacity(14 + 3 * self.n_qsa_total);
+            self.push_anchor_snapshot_items(
+                &mut items,
+                slot_idx,
+                tail_base,
+                !prev_same,
+                mtp_ok && !prev_has_mtp,
+                false,
+                df2_ok && !prev_has_df2,
+            );
+            if !items.is_empty() {
+                gpu.run_items(&items, 1)?;
+            }
+        }
+
+        let tick = self.next_tick();
+        let ps = &mut self.prefix_slots[slot_idx];
+        ps.bank = AnchorBank::Ephemeral;
+        if !prev_same {
+            ps.tokens.extend_from_slice(&self.tok_hist[..len]);
+        }
+        ps.has_mtp = final_has_mtp;
+        ps.has_df2 = final_has_df2;
+        ps.kind = prev_kind.max(kind);
+        ps.session_key = None;
+        ps.last_used_tick = tick;
+        ps.tail_base_slot = tail_base as u32;
+        Ok(())
     }
 
     fn save_prefix_ckpt_exact(
@@ -3293,9 +3686,10 @@ impl Qwen4Gpu {
         with_mtp: bool,
         exact_pred: Option<u32>,
         exact_logits: Option<Vec<f32>>,
+        kind: prefix_cache::AnchorKind,
     ) -> Result<()> {
         let len = self.tok_hist.len();
-        if len < 16 || self.prefix_slots.is_empty() {
+        if len < prefix_cache::MIN_ANCHOR_LEN || self.prefix_slots.is_empty() {
             return Ok(());
         }
         if self.gpu_kv_tokens.len() < len || self.gpu_kv_tokens[..len] != self.tok_hist[..len] {
@@ -3326,7 +3720,7 @@ impl Qwen4Gpu {
             } else if let Some(bi) = self.live_bank_idx.filter(|&bi| !self.pinned_bank(bi)).filter(|&bi| {
                 let r = self.live_restored_len;
                 let b = &self.attn_banks[bi];
-                r >= 16
+                r >= prefix_cache::MIN_ANCHOR_LEN
                     && r <= len
                     && r == b.last_prompt_len
                     && b.tokens.len() >= r
@@ -3335,7 +3729,7 @@ impl Qwen4Gpu {
                 // (b) Same conversation with a re-serialized assistant reply on its latest turn (`r == last_prompt_len`):
                 Some((bi, self.live_restored_len))
             } else {
-                // (c) Brand-new conversation OR true branch from an older turn (`> 1024` tokens prior to bank tip):
+                // (c) Brand-new conversation OR true branch from an older turn:
                 //     allocate a free bank or evict the LRU bank (preferring `bi != live_bank_idx` so the parent stays intact!).
                 //     A bank holding a parked generation (`park_turn_end`) is taken only when every bank does.
                 let bi = self
@@ -3383,6 +3777,16 @@ impl Qwen4Gpu {
             }
         }
 
+        let target_bank = match bank_plan {
+            Some((bi, _)) => AnchorBank::Bank(bi),
+            None => AnchorBank::Unbanked,
+        };
+        let session_key = self.prompt_hints.session_key;
+        let Some(slot_idx) = self.choose_anchor_slot(target_bank, len, kind, session_key, bank_plan) else {
+            // Low-priority GenEnd skipped when all slots hold higher-priority PromptEnd/PinnedBase anchors.
+            return Ok(());
+        };
+
         // Pre-invalidate any bank prefix/anchors that are about to be overwritten so a failed GPU copy
         // can never leave a stale key pointing at partially overwritten buffers.
         if let Some((bi, sync_from)) = bank_plan {
@@ -3401,27 +3805,29 @@ impl Qwen4Gpu {
             }
         }
 
-        let target_bank = match bank_plan {
-            Some((bi, _)) => AnchorBank::Bank(bi),
-            None => AnchorBank::Unbanked,
+        let prev_same = self.prefix_slots[slot_idx].bank == target_bank
+            && self.prefix_slots[slot_idx].tokens.len() == len
+            && self.prefix_slots[slot_idx].tokens[..] == self.tok_hist[..len];
+        let prev_has_mtp = prev_same && self.prefix_slots[slot_idx].has_mtp;
+        let prev_has_df2 = prev_same && self.prefix_slots[slot_idx].has_df2;
+        let prev_kind = if prev_same {
+            self.prefix_slots[slot_idx].kind
+        } else {
+            kind
         };
-        let slot_idx = self.choose_anchor_slot(target_bank, len);
-        // A slot taken over for other content gives up its pin; re-saving the same point keeps it.
-        if self.prefix_slots[slot_idx].tokens[..] != self.tok_hist[..len] {
-            self.prefix_slots[slot_idx].pinned = false;
-        }
-        self.prefix_slots[slot_idx].tokens.clear();
-        self.prefix_slots[slot_idx].has_res_end = false;
-        self.prefix_slots[slot_idx].exact_pred = None;
-        self.prefix_slots[slot_idx].exact_logits = None;
+        let final_has_mtp = prev_has_mtp || mtp_ok;
+        let final_has_df2 = prev_has_df2 || df2_ok;
 
-        let hc_bytes = (self.cfg.hc_dim() as u64) * 4;
-        let idx_hd_bytes = (self.cfg.idx_head_dim as u64) * 2;
+        if !prev_same {
+            self.prefix_slots[slot_idx].pinned = false;
+            self.prefix_slots[slot_idx].tokens.clear();
+            self.prefix_slots[slot_idx].has_res_end = false;
+            self.prefix_slots[slot_idx].exact_pred = None;
+            self.prefix_slots[slot_idx].exact_logits = None;
+        }
+
         let tail_base = ((len & !3) & 4095) as u64;
-        let ring_layer_bytes = 4096 * idx_hd_bytes;
-        let tail_layer_bytes = 4 * idx_hd_bytes;
         {
-            let ps = &self.prefix_slots[slot_idx];
             let mut items = Vec::with_capacity(14 + 3 * self.n_qsa_total);
             if let Some((bi, sync_from)) = bank_plan {
                 // If MTP KV wasn't previously populated for `[0..sync_from]` on this bank, sync full `[0..len]` when `mtp_ok`.
@@ -3432,48 +3838,18 @@ impl Qwen4Gpu {
                 };
                 self.copy_attention_range(&self.attn_banks[bi], eff_from, len, true, &mut items);
             }
-            items.push(Item::Copy(
-                &self.keep[self.i_gdn_state],
-                (self.live_slot * self.gdn_state_bytes) as u64,
-                &self.keep[ps.i_gdn],
-                0,
-                self.gdn_state_bytes as u64,
-            ));
-            items.push(Item::Copy(
-                &self.keep[self.i_gdn_conv],
-                (self.live_slot * self.gdn_conv_bytes) as u64,
-                &self.keep[ps.i_gconv],
-                0,
-                self.gdn_conv_bytes as u64,
-            ));
-            items.push(Item::Copy(
-                &self.keep[self.i_ple_conv],
-                (self.live_slot * self.ple_conv_bytes) as u64,
-                &self.keep[ps.i_pconv],
-                0,
-                self.ple_conv_bytes as u64,
-            ));
-            if mtp_ok {
-                items.push(Item::Copy(&self.keep[self.i_mtp_h_in], 0, &self.keep[ps.i_mtp_h], 0, hc_bytes));
+            self.push_anchor_snapshot_items(
+                &mut items,
+                slot_idx,
+                tail_base,
+                !prev_same,
+                mtp_ok && !prev_has_mtp,
+                exact_pred.is_some(),
+                df2_ok && !prev_has_df2,
+            );
+            if !items.is_empty() {
+                gpu.run_items(&items, 1)?;
             }
-            if exact_pred.is_some() {
-                items.push(Item::Copy(&self.keep[self.i_res_hc], 0, &self.keep[ps.i_res_end], 0, hc_bytes));
-            }
-            if df2_ok {
-                if let (Some(df2), Some(i_dkv)) = (&self.dflash2, ps.i_df2_kv) {
-                    df2.append_save_kv_items(&self.keep[i_dkv], &mut items);
-                }
-            }
-            for l in 0..self.n_qsa_total as u64 {
-                items.push(Item::Copy(
-                    &self.keep[self.i_idx_raw],
-                    l * ring_layer_bytes + tail_base * idx_hd_bytes,
-                    &self.keep[ps.i_idx_tail],
-                    l * tail_layer_bytes,
-                    tail_layer_bytes,
-                ));
-            }
-            gpu.run_items(&items, 1)?;
         }
 
         let tick = self.next_tick();
@@ -3488,21 +3864,19 @@ impl Qwen4Gpu {
                 bank.tokens.clear();
                 bank.tokens.extend_from_slice(&self.tok_hist[..len]);
             }
-            if mtp_ok {
-                bank.mtp_kv_len = len;
+            if final_has_mtp {
+                bank.mtp_kv_len = bank.mtp_kv_len.max(len);
             } else {
                 bank.mtp_kv_len = bank.mtp_kv_len.min(sync_from);
             }
-            if exact_pred.is_some() {
-                bank.last_prompt_len = len;
-            } else if sync_from == 0 {
+            if exact_pred.is_some() || sync_from == 0 {
                 bank.last_prompt_len = len;
             }
             bank.last_used_tick = tick;
             self.live_bank_idx = Some(bi);
             self.live_restored_len = len;
 
-            // Bind any mid-prefill periodic anchors from this request directly to `Bank(bi)`!
+            // Bind any mid-prefill periodic/structural anchors from this request directly to `Bank(bi)`!
             for a in &mut self.prefix_slots {
                 if a.bank == AnchorBank::PendingLive {
                     let al = a.tokens.len();
@@ -3518,32 +3892,31 @@ impl Qwen4Gpu {
 
         // Bound CPU `exact_logits` retention to <= 16 anchors (~15.5 MiB max for 248K vocab).
         if exact_logits.is_some() {
-            let n_with_logits = self.prefix_slots.iter().filter(|a| a.exact_logits.is_some()).count();
-            if n_with_logits >= 16 {
-                if let Some((old_i, _)) = self
-                    .prefix_slots
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, a)| a.exact_logits.is_some())
-                    .min_by_key(|(_, a)| a.last_used_tick)
-                {
-                    self.prefix_slots[old_i].exact_pred = None;
-                    self.prefix_slots[old_i].exact_logits = None;
-                }
-            }
+            evict_oldest_exact_logits_slot(&mut self.prefix_slots);
         }
 
         let ps = &mut self.prefix_slots[slot_idx];
         ps.bank = target_bank;
-        ps.tokens.extend_from_slice(&self.tok_hist[..len]);
-        ps.has_mtp = mtp_ok;
-        ps.has_df2 = df2_ok;
-        ps.is_periodic = false;
+        if !prev_same {
+            ps.tokens.extend_from_slice(&self.tok_hist[..len]);
+        }
+        ps.has_mtp = final_has_mtp;
+        ps.has_df2 = final_has_df2;
+        ps.kind = prev_kind.max(kind);
+        if ps.kind == prefix_cache::AnchorKind::PinnedBase {
+            ps.session_key = None;
+        } else if session_key.is_some() {
+            ps.session_key = session_key;
+        }
         ps.last_used_tick = tick;
         ps.tail_base_slot = tail_base as u32;
-        ps.has_res_end = exact_pred.is_some();
-        ps.exact_pred = exact_pred;
-        ps.exact_logits = exact_logits;
+        if exact_pred.is_some() {
+            ps.has_res_end = true;
+            ps.exact_pred = exact_pred;
+        }
+        if exact_logits.is_some() {
+            ps.exact_logits = exact_logits;
+        }
         Ok(())
     }
 
@@ -3555,7 +3928,12 @@ impl Qwen4Gpu {
     }
 
     pub fn reusable_prefix_len_with_mtp(&self, prompt: &[u32], need_mtp: bool) -> usize {
-        self.best_prefix(prompt, need_mtp, false).map(|(_, l)| l).unwrap_or(0)
+        // Length-only: skip the full-bank LCP attribution pass (`build_simple_report`) that
+        // the scheduling probe discards.
+        self.best_prefix_with_report(prompt, need_mtp, false, false)
+            .0
+            .map(|(_, l, _)| l)
+            .unwrap_or(0)
     }
 
     /// Restore the longest valid cached prefix of `prompt` (`<= prompt.len()`, allowing `l == prompt.len()`
@@ -3572,13 +3950,26 @@ impl Qwen4Gpu {
         allow_exact_state_only: bool,
     ) -> Result<usize> {
         self.clear_restored_exact();
-        let best = self.best_prefix(prompt, need_mtp, allow_exact_state_only);
-        self.restore_best(gpu, prompt, need_mtp, best)
+        let (best, report) = self.best_prefix_with_report(prompt, need_mtp, allow_exact_state_only, true);
+        self.last_prefix_report = report;
+        self.restore_best(gpu, prompt, best)
     }
 
-    fn best_prefix(&self, prompt: &[u32], need_mtp: bool, allow_exact_state_only: bool) -> Option<(usize, usize)> {
+    /// `allow_exact_state_only` (upstream): where set, an exact-length anchor is usable without
+    /// cached logits because the caller wants the state, not `PromptEnd` logits.
+    fn best_prefix_with_report(
+        &self,
+        prompt: &[u32],
+        need_mtp: bool,
+        allow_exact_state_only: bool,
+        build_report: bool,
+    ) -> (Option<(usize, usize, bool)>, prefix_cache::PrefixReport) {
         let need_df2 = self.dflash2.is_some();
-        let mut best: Option<(usize, usize)> = None; // (slot_idx, len)
+        let mut best_aux: Option<(usize, usize)> = None; // (slot_idx, len)
+        let mut best_trunk: Option<(usize, usize)> = None;
+        let mut had_mode_mismatch = false;
+        let mut had_kv_evicted = false;
+
         for (si, ps) in self.prefix_slots.iter().enumerate() {
             let l = ps.tokens.len();
             if l == 0 || l > prompt.len() {
@@ -3590,45 +3981,97 @@ impl Qwen4Gpu {
             {
                 continue;
             }
-            if need_mtp && !ps.has_mtp {
-                continue;
-            }
-            if need_df2 && !ps.has_df2 {
-                continue;
-            }
             if prompt[..l] != ps.tokens[..l] {
                 continue;
             }
-            match ps.bank {
+            let (trunk_kv_ok, mtp_kv_ok) = match ps.bank {
                 AnchorBank::Bank(bi) => {
                     let b = &self.attn_banks[bi];
-                    if b.tokens.len() < l || b.tokens[..l] != ps.tokens[..l] {
-                        continue;
-                    }
-                    if need_mtp && b.mtp_kv_len < l {
-                        continue;
-                    }
+                    let tok_ok = b.tokens.len() >= l && b.tokens[..l] == ps.tokens[..l];
+                    (tok_ok, tok_ok && ps.has_mtp && b.mtp_kv_len >= l)
                 }
-                AnchorBank::Unbanked => {
-                    if self.gpu_kv_tokens.len() < l || self.gpu_kv_tokens[..l] != ps.tokens[..l] {
-                        continue;
-                    }
-                    if need_mtp && (self.gpu_mtp_kv_tokens.len() < l || self.gpu_mtp_kv_tokens[..l] != ps.tokens[..l]) {
-                        continue;
-                    }
+                AnchorBank::Unbanked | AnchorBank::Ephemeral => {
+                    let tok_ok = self.gpu_kv_tokens.len() >= l && self.gpu_kv_tokens[..l] == ps.tokens[..l];
+                    let m_ok = tok_ok
+                        && ps.has_mtp
+                        && self.gpu_mtp_kv_tokens.len() >= l
+                        && self.gpu_mtp_kv_tokens[..l] == ps.tokens[..l];
+                    (tok_ok, m_ok)
                 }
+                // Mid-prefill anchor whose KV never synced to a bank: unusable here, but nothing
+                // was evicted, so it must not be attributed as `KvEvicted`.
                 AnchorBank::PendingLive => continue,
+            };
+            if !trunk_kv_ok {
+                had_kv_evicted = true;
+                continue;
             }
-            if best.map(|(bsi, bl)| (l, ps.last_used_tick) > (bl, self.prefix_slots[bsi].last_used_tick)).unwrap_or(true) {
-                best = Some((si, l));
+            if need_df2 && !ps.has_df2 {
+                had_mode_mismatch = true;
+                continue;
+            }
+            if best_trunk
+                .map(|(bsi, bl)| (l, ps.last_used_tick) > (bl, self.prefix_slots[bsi].last_used_tick))
+                .unwrap_or(true)
+            {
+                best_trunk = Some((si, l));
+            }
+            if mtp_kv_ok {
+                if best_aux
+                    .map(|(bsi, bl)| (l, ps.last_used_tick) > (bl, self.prefix_slots[bsi].last_used_tick))
+                    .unwrap_or(true)
+                {
+                    best_aux = Some((si, l));
+                }
+            } else if need_mtp {
+                had_mode_mismatch = true;
             }
         }
-        best
+
+        // Graceful MTP degradation: if a trunk-only anchor saves >= DEGRADE_AUX_MIN_GAIN tokens over
+        // the best MTP anchor (or no MTP anchor exists), restore trunk without MTP instead of cold-prefilling!
+        let (chosen, degraded_spec) = if !need_mtp {
+            match best_trunk {
+                Some((si, l)) => {
+                    let has_m = best_aux.is_some_and(|(asi, al)| asi == si && al == l);
+                    (Some((si, l, has_m)), false)
+                }
+                None => (None, false),
+            }
+        } else {
+            match (best_aux, best_trunk) {
+                (Some((_, la)), Some((si_t, lt)))
+                    if lt >= la.saturating_add(prefix_cache::DEGRADE_AUX_MIN_GAIN) =>
+                {
+                    (Some((si_t, lt, false)), true)
+                }
+                (Some((si_a, la)), _) => (Some((si_a, la, true)), false),
+                (None, Some((si_t, lt))) => (Some((si_t, lt, false)), true),
+                (None, None) => (None, false),
+            }
+        };
+
+        let restored = chosen.map(|(_, l, _)| l).unwrap_or(0);
+        if !build_report {
+            return (chosen, prefix_cache::PrefixReport::default());
+        }
+        let report = prefix_cache::build_simple_report(
+            prompt,
+            restored,
+            self.attn_banks
+                .iter()
+                .map(|b| b.tokens.as_slice())
+                .chain(self.prefix_slots.iter().map(|s| s.tokens.as_slice())),
+            need_df2 && had_mode_mismatch && restored == 0,
+            had_kv_evicted && restored == 0,
+            degraded_spec,
+        );
+        (chosen, report)
     }
 
-    fn restore_best(&mut self, gpu: &Gpu, prompt: &[u32], need_mtp: bool, best: Option<(usize, usize)>) -> Result<usize> {
+    fn restore_best(&mut self, gpu: &Gpu, prompt: &[u32], best: Option<(usize, usize, bool)>) -> Result<usize> {
         let need_df2 = self.dflash2.is_some();
-        let Some((si, l)) = best else {
+        let Some((si, l, restore_mtp)) = best else {
             if self.banked() { self.reset_live(gpu)?; } else { self.reset_state(gpu)?; }
             return Ok(0);
         };
@@ -3638,7 +4081,7 @@ impl Qwen4Gpu {
         }
         let live_kv_ok = self.gpu_kv_tokens.len() >= l
             && self.gpu_kv_tokens[..l] == prompt[..l]
-            && (!need_mtp || (self.gpu_mtp_kv_tokens.len() >= l && self.gpu_mtp_kv_tokens[..l] == prompt[..l]));
+            && (!restore_mtp || (self.gpu_mtp_kv_tokens.len() >= l && self.gpu_mtp_kv_tokens[..l] == prompt[..l]));
         let hc_bytes = (self.cfg.hc_dim() as u64) * 4;
         let idx_hd_bytes = (self.cfg.idx_head_dim as u64) * 2;
         let ring_layer_bytes = 4096 * idx_hd_bytes;
@@ -3655,7 +4098,7 @@ impl Qwen4Gpu {
             items.push(Item::Copy(&self.keep[ps.i_gdn], 0, &self.keep[self.i_gdn_state], 0, self.gdn_state_bytes as u64));
             items.push(Item::Copy(&self.keep[ps.i_gconv], 0, &self.keep[self.i_gdn_conv], 0, self.gdn_conv_bytes as u64));
             items.push(Item::Copy(&self.keep[ps.i_pconv], 0, &self.keep[self.i_ple_conv], 0, self.ple_conv_bytes as u64));
-            if need_mtp {
+            if restore_mtp {
                 items.push(Item::Copy(&self.keep[ps.i_mtp_h], 0, &self.keep[self.i_mtp_h_in], 0, hc_bytes));
             }
             if l == prompt.len() && ps.has_res_end {
@@ -3695,19 +4138,31 @@ impl Qwen4Gpu {
                     self.gpu_kv_tokens.extend_from_slice(&prompt[..l]);
                 }
             }
-            AnchorBank::Unbanked | AnchorBank::PendingLive => {
+            AnchorBank::Unbanked | AnchorBank::PendingLive | AnchorBank::Ephemeral => {
                 self.live_bank_idx = None;
                 self.live_restored_len = l;
                 self.gpu_kv_tokens.truncate(l);
             }
         }
-        if need_mtp {
+        // Mode-decoupling invariant: NEVER wipe valid live MTP KV when `!restore_mtp`!
+        if restore_mtp {
             self.gpu_mtp_kv_tokens.clear();
             self.gpu_mtp_kv_tokens.extend_from_slice(&prompt[..l]);
             self.mtp_kv_len = l as u32;
+        } else if live_kv_ok {
+            let keep = prefix_cache::longest_common_prefix(&self.gpu_mtp_kv_tokens, &prompt[..l]);
+            self.gpu_mtp_kv_tokens.truncate(keep);
+            self.mtp_kv_len = keep as u32;
         } else {
+            let valid_m = match anchor_bank {
+                AnchorBank::Bank(bi) => self.attn_banks[bi].mtp_kv_len.min(l),
+                _ => 0,
+            };
             self.gpu_mtp_kv_tokens.clear();
-            self.mtp_kv_len = 0;
+            if valid_m > 0 {
+                self.gpu_mtp_kv_tokens.extend_from_slice(&prompt[..valid_m]);
+            }
+            self.mtp_kv_len = valid_m as u32;
         }
         if need_df2 {
             self.gpu_df2_kv_tokens.clear();
@@ -4167,10 +4622,17 @@ impl Qwen4Gpu {
     /// returning `(predicted_next_token, gpu_secs)`. Uses dense FA2 while `pos0+n <= 2050` and
     /// XMX Sparse QSA (Lightning Indexer + 3-pass radix top-512 + sparse FA2) for all longer contexts!
     pub fn prefill_fast(&mut self, gpu: &Gpu, prompt: &[u32], with_mtp: bool) -> Result<(u32, f64)> {
-        self.prefill_fast_ex(gpu, prompt, with_mtp, true)
+        self.prefill_fast_ex(gpu, prompt, with_mtp, true, true)
     }
 
-    fn prefill_fast_ex(&mut self, gpu: &Gpu, prompt: &[u32], with_mtp: bool, run_out_head: bool) -> Result<(u32, f64)> {
+    fn prefill_fast_ex(
+        &mut self,
+        gpu: &Gpu,
+        prompt: &[u32],
+        with_mtp: bool,
+        run_out_head: bool,
+        save_mid_anchors: bool,
+    ) -> Result<(u32, f64)> {
         if prompt.is_empty() {
             bail!("empty prompt");
         }
@@ -4190,17 +4652,42 @@ impl Qwen4Gpu {
         let mut total_gpu_secs = 0.0f64;
         let mut off = 0usize;
         let chunk_cap = self.prefill.as_ref().map(|pf| pf.chunk_cap()).unwrap_or(PF_CHUNK);
+        // Upstream's `anchor_stride(chunk_cap)` fixes the periodic cadence; our `PromptHints` plan
+        // supplies the structural (`PromptEnd`/`PinnedBase`) anchors and spaces the periodic ones.
         let periodic_stride = anchor_stride(chunk_cap);
         let mut last_periodic_pos = pos;
+        let total_end = pos + prompt.len();
+        // Structural hints only (`max_periodic = 0`): upstream's chunk-end periodic cadence
+        // (`anchor_stride(chunk_cap)`) owns the periodic anchors so prefill never splits a chunk
+        // at an arbitrary offset (which would change the floating-point path vs a cold run).
+        let anchor_targets = if save_mid_anchors {
+            self.prompt_hints.plan_prefill_anchors(
+                total_end,
+                pos,
+                1,
+                periodic_stride.min(2048),
+                0,
+            )
+        } else {
+            Vec::new()
+        };
+        let mut next_anchor_idx = 0usize;
 
         while off < prompt.len() {
             if self.is_cancelled() {
+                self.clear_pending_live_anchors();
                 bail!("generation cancelled during prefill");
             }
             let rem = prompt.len() - off;
-            let can_use_pf = self.prefill.is_some() && rem >= 8;
+            let next_target = anchor_targets.get(next_anchor_idx).copied();
+            let step_to_target = next_target.map(|(tp, _)| tp.saturating_sub(pos));
+            let eff_rem = match step_to_target {
+                Some(d) if d > 0 && d < rem => d,
+                _ => rem,
+            };
+            let can_use_pf = self.prefill.is_some() && eff_rem >= 8;
             if !can_use_pf {
-                // Fall back to M=1 for tiny tail (< 8 tokens)
+                // Fall back to M=1 for tiny tail (< 8 tokens) or short step to a structural anchor
                 let tok = prompt[off];
                 let (pred, s) = self.step(gpu, tok, pos as u32)?;
                 total_gpu_secs += s;
@@ -4215,6 +4702,15 @@ impl Qwen4Gpu {
                 }
                 pos += 1;
                 off += 1;
+                if let Some((tp, kind)) = next_target {
+                    if pos == tp && off < prompt.len() {
+                        if with_mtp && self.has_mtp {
+                            self.mtp_kv_len = pos as u32;
+                        }
+                        let _ = self.save_mid_prefill_anchor(gpu, with_mtp && self.has_mtp, kind);
+                        next_anchor_idx += 1;
+                    }
+                }
                 if off == prompt.len() {
                     if with_mtp && self.has_mtp {
                         self.mtp_kv_len = pos as u32;
@@ -4224,7 +4720,7 @@ impl Qwen4Gpu {
                 continue;
             }
 
-            let chunk_n = safe_idx_ring_chunk(pos, rem.min(chunk_cap));
+            let chunk_n = safe_idx_ring_chunk(pos, eff_rem.min(chunk_cap));
             let slice = &prompt[off..off + chunk_n];
             let is_middle_chunk = off + chunk_n < prompt.len();
 
@@ -4299,11 +4795,31 @@ impl Qwen4Gpu {
             self.record_kv_written(pos, slice, with_mtp && self.has_mtp);
             pos += chunk_n;
             off += chunk_n;
-            if is_middle_chunk && pos.saturating_sub(last_periodic_pos) >= periodic_stride {
+            let mut saved_here = false;
+            while let Some(&(tp, kind)) = anchor_targets.get(next_anchor_idx) {
+                if pos >= tp {
+                    if is_middle_chunk && pos == tp {
+                        if with_mtp && self.has_mtp {
+                            self.mtp_kv_len = pos as u32;
+                        }
+                        let _ = self.save_mid_prefill_anchor(gpu, with_mtp && self.has_mtp, kind);
+                        last_periodic_pos = pos;
+                        saved_here = true;
+                    }
+                    next_anchor_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            if save_mid_anchors && !saved_here && is_middle_chunk && pos.saturating_sub(last_periodic_pos) >= periodic_stride {
                 if with_mtp && self.has_mtp {
                     self.mtp_kv_len = pos as u32;
                 }
-                let _ = self.save_periodic_prefill_anchor(gpu, with_mtp && self.has_mtp);
+                let _ = self.save_mid_prefill_anchor(
+                    gpu,
+                    with_mtp && self.has_mtp,
+                    prefix_cache::AnchorKind::Periodic,
+                );
                 last_periodic_pos = pos;
             }
         }
@@ -4381,6 +4897,7 @@ impl Qwen4Gpu {
         self.cancel_flag
             .as_ref()
             .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+            || cancel::is_cancelled()
     }
 
     pub fn profile_prefill_at(&mut self, gpu: &Gpu, pos0: usize, n: usize) -> Result<()> {
@@ -4465,7 +4982,13 @@ impl Qwen4Gpu {
                 raw_pred
             };
             let cap_logits = self.capture_m1_exact_logits(gpu, (!greedy).then_some(&logits_buf)).unwrap_or(None);
-            let _ = self.save_prefix_ckpt_exact(gpu, false, Some(raw_pred), cap_logits);
+            let _ = self.save_prefix_ckpt_exact(
+                gpu,
+                false,
+                Some(raw_pred),
+                cap_logits,
+                prefix_cache::AnchorKind::PromptEnd,
+            );
             (nt, end_pos)
         };
         stats.prefill_secs = t0.elapsed().as_secs_f64();
@@ -4487,32 +5010,61 @@ impl Qwen4Gpu {
             };
             pos += 1;
         }
-        // Save a distinct turn-end anchor (append-only delta KV sync) WITHOUT overwriting the prompt-end anchor,
-        // so both exact-token continuations AND re-serialized tool-call clients get maximum prefix hits!
+        // Save a distinct turn-end bonus anchor (never allowed to evict PromptEnd/PinnedBase!).
         if self.tok_hist.len() > prompt_end_len && (!self.banked() || self.prefix_slots.len() > self.attn_banks.len()) {
-            let _ = self.save_prefix_ckpt(gpu, false);
+            let _ = self.save_prefix_ckpt_exact(gpu, false, None, None, prefix_cache::AnchorKind::GenEnd);
         }
         Ok(stats)
     }
 
     /// Prime the GPU-resident prefix cache with `prefix` (reused across all questions in a multi-question decision request).
     pub fn prime_prefix(&mut self, gpu: &Gpu, prefix: &[u32]) -> Result<usize> {
-        if prefix.len() < 16 {
+        self.prime_prefix_mode(gpu, prefix, false)
+    }
+
+    /// One-off shared prefix (`/v1/decisions`, `/v1/systemone`): snapshot it as an ephemeral
+    /// live-only anchor so priming a decision state never selects or evicts a conversation bank.
+    pub fn prime_prefix_ephemeral(&mut self, gpu: &Gpu, prefix: &[u32]) -> Result<usize> {
+        self.prime_prefix_mode(gpu, prefix, true)
+    }
+
+    fn prime_prefix_mode(&mut self, gpu: &Gpu, prefix: &[u32], ephemeral: bool) -> Result<usize> {
+        if prefix.len() < prefix_cache::MIN_ANCHOR_LEN {
             return Ok(0);
         }
         let _ple_ka = self.ple_table.as_ref().map(|p| p.enter_active());
-        let hit = self.restore_prefix_or_reset_ex(gpu, prefix, false, true)?;
+        let want_mtp = self.has_mtp && self.dflash2.is_none();
+        let hit = self.restore_prefix_or_reset_ex(gpu, prefix, want_mtp, true)?;
         let suffix = &prefix[hit..];
+        let keep_mtp = want_mtp && (self.tok_hist.is_empty() || self.mtp_kv_len as usize == self.tok_hist.len());
         if !suffix.is_empty() {
             let pos0 = self.tok_hist.len() as u32;
             if self.prefill.is_some() && suffix.len() >= 8 {
-                let _ = self.prefill_fast_ex(gpu, suffix, false, false)?;
+                // `run_out_head == false`: a prime only needs the state, not logits.
+                let _ = self.prefill_fast_ex(gpu, suffix, keep_mtp, false, !ephemeral)?;
             } else {
                 for (i, &tok) in suffix.iter().enumerate() {
-                    let _ = self.step(gpu, tok, pos0 + i as u32)?;
+                    let p = pos0 + i as u32;
+                    let _ = self.step(gpu, tok, p)?;
+                    if let Some(ref df2) = self.dflash2 {
+                        df2.commit_staged_taps(gpu, 1, p)?;
+                        self.record_df2_kv_written(p as usize, &[tok]);
+                    }
+                    if keep_mtp {
+                        let _ = self.mtp_catchup_staged(gpu, tok, p);
+                        let _ = gpu.submit_recorded(&self.cmd_copy_res_to_mtp[0]);
+                        self.record_kv_written(p as usize, &[tok], true);
+                    }
+                }
+                if keep_mtp {
+                    self.mtp_kv_len = pos0 + suffix.len() as u32;
                 }
             }
-            let _ = self.save_prefix_ckpt(gpu, false);
+            if ephemeral {
+                let _ = self.save_prefix_ckpt_ephemeral(gpu, keep_mtp);
+            } else {
+                let _ = self.save_prefix_ckpt(gpu, keep_mtp);
+            }
         }
         Ok(hit)
     }
@@ -4534,13 +5086,21 @@ impl Qwen4Gpu {
         self.clear_restored_exact();
         let pos0 = self.tok_hist.len() as u32;
         if self.prefill.is_some() && suffix.len() >= 8 {
-            let _ = self.prefill_fast_ex(gpu, suffix, false, false)?;
+            let _ = self.prefill_fast_ex(gpu, suffix, false, false, false)?;
         } else {
             for (i, &tok) in suffix.iter().enumerate() {
-                let _ = self.step(gpu, tok, pos0 + i as u32)?;
+                let p = pos0 + i as u32;
+                let _ = self.step(gpu, tok, p)?;
+                if let Some(ref df2) = self.dflash2 {
+                    df2.commit_staged_taps(gpu, 1, p)?;
+                    self.record_df2_kv_written(p as usize, &[tok]);
+                }
             }
         }
         let _ = gpu.submit_recorded(&self.cmd_out_logits_m1)?;
+        // `eval_logits` never syncs a prompt-end anchor, so any mid-prefill `PendingLive` anchors
+        // its `prefill_fast` call planted can never be bound; sweep them instead of stranding slots.
+        self.clear_pending_live_anchors();
         let mut logits = vec![0.0f32; self.cfg.vocab_size as usize];
         gpu.read_buf(&self.keep[self.i_logits], bytemuck::cast_slice_mut(&mut logits))?;
         Ok((logits, hit))
@@ -4590,7 +5150,7 @@ impl Qwen4Gpu {
                 || this.gpu_kv_tokens.as_slice() != prefix
                 || this.mrope_delta != 0
             {
-                let _ = this.prime_prefix(gpu, prefix)?;
+                let _ = this.prime_prefix_ephemeral(gpu, prefix)?;
             }
             if this.tok_hist.as_slice() != prefix {
                 bail!(
@@ -5007,7 +5567,11 @@ impl Qwen4Gpu {
         n_draft: usize,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<SpecStats> {
-        if !self.has_mtp || self.batch_m < 2 || n_draft == 0 {
+        if !self.has_mtp
+            || self.batch_m < 2
+            || n_draft == 0
+            || (!self.tok_hist.is_empty() && self.mtp_kv_len as usize != self.tok_hist.len())
+        {
             return self.generate_stream(gpu, prompt, max_new, None, sink);
         }
         let exact_hit = if prompt.is_empty() {
@@ -5077,7 +5641,13 @@ impl Qwen4Gpu {
             }
             self.mtp_kv_len = pos;
             let cap_logits = self.capture_m1_exact_logits(gpu, None).unwrap_or(None);
-            let _ = self.save_prefix_ckpt_exact(gpu, true, Some(next_tok), cap_logits);
+            let _ = self.save_prefix_ckpt_exact(
+                gpu,
+                true,
+                Some(next_tok),
+                cap_logits,
+                prefix_cache::AnchorKind::PromptEnd,
+            );
         }
         let prompt_end_len = pos as usize;
         stats.prefill_secs = t0.elapsed().as_secs_f64();
@@ -5218,7 +5788,7 @@ impl Qwen4Gpu {
                     let _ = gpu.submit_recorded(&self.cmd_copy_res_to_mtp[0]);
                 }
                 if !self.banked() || self.prefix_slots.len() > self.attn_banks.len() {
-                    let _ = self.save_prefix_ckpt(gpu, true);
+                    let _ = self.save_prefix_ckpt_exact(gpu, true, None, None, prefix_cache::AnchorKind::GenEnd);
                 }
             }
         } else {
@@ -5331,7 +5901,7 @@ impl Qwen4Gpu {
             next_tok = pred;
         }
         if self.tok_hist.len() > prompt_end_len && (!self.banked() || self.prefix_slots.len() > self.attn_banks.len()) {
-            let _ = self.save_prefix_ckpt(gpu, true);
+            let _ = self.save_prefix_ckpt_exact(gpu, true, None, None, prefix_cache::AnchorKind::GenEnd);
         }
         Ok(stats)
     }
@@ -5460,7 +6030,8 @@ impl Qwen4Gpu {
         //   1. `DFlash 2` block-8 diffusion drafter + `ShadowBurstDrafter` (`T == 0` & `T > 0`),
         //   2. `blk.40` MTP neural drafter + `ShadowBurstDrafter` (`T == 0` & `T > 0`, multiline code, tool calls, `"prediction"`),
         //   3. Pure `ShadowBurstDrafter` + `SpecGovernor` on MTP-less GGUFs (`T == 0` & `T > 0`).
-        let use_mtp = self.dflash2.is_none() && self.has_mtp && n_draft > 0 && can_verify;
+        let mtp_synced = self.tok_hist.is_empty() || self.mtp_kv_len as usize == self.tok_hist.len();
+        let use_mtp = self.dflash2.is_none() && self.has_mtp && n_draft > 0 && can_verify && mtp_synced;
         if self.dflash2.is_none() && !use_mtp {
             if !has_pred_or_shadow || !can_verify {
                 return self.generate_stream(gpu, prompt, max_new, sample, sink);
@@ -5565,7 +6136,13 @@ impl Qwen4Gpu {
                 last_pred
             };
             let cap_logits = self.capture_m1_exact_logits(gpu, (!greedy).then_some(&logits_buf)).unwrap_or(None);
-            let _ = self.save_prefix_ckpt_exact(gpu, use_mtp, Some(raw_pred), cap_logits);
+            let _ = self.save_prefix_ckpt_exact(
+                gpu,
+                use_mtp,
+                Some(raw_pred),
+                cap_logits,
+                prefix_cache::AnchorKind::PromptEnd,
+            );
             chosen
         };
         let prompt_end_len = (pos0 + prompt.len() as u32) as usize;
@@ -6065,7 +6642,7 @@ impl Qwen4Gpu {
             let _ = flush_pending_mtp(self, &mut pending_mtp, &mut stats);
         }
         if self.tok_hist.len() > prompt_end_len && (!self.banked() || self.prefix_slots.len() > self.attn_banks.len()) {
-            let _ = self.save_prefix_ckpt(gpu, use_mtp);
+            let _ = self.save_prefix_ckpt_exact(gpu, use_mtp, None, None, prefix_cache::AnchorKind::GenEnd);
         }
         Ok(stats)
     }

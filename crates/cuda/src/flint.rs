@@ -728,6 +728,8 @@ pub struct FlintCuda {
     d_kv_glob: DeviceBuffer,
     prefix_slots: Vec<FlintPrefixSlot>,
     next_prefix_evict: usize,
+    prompt_hints: prefix_cache::PromptHints,
+    last_prefix_report: prefix_cache::PrefixReport,
     tok_hist: Vec<u32>,
     gpu_kv_tokens: Vec<u32>,
     graph_m1: [Option<GraphExec>; 2],
@@ -775,6 +777,7 @@ impl FlintCuda {
             chunk.clamp(16, max_ch),
             None,
             free_before,
+            total_vram,
         )
     }
 
@@ -800,6 +803,8 @@ impl FlintCuda {
 
         let (_, total0) = ctx0.mem_info().unwrap_or((0, 0));
         let (_, total1) = ctx1.mem_info().unwrap_or((0, 0));
+        // Both TP ranks must pick the same prefix-slot count, so size it from the smaller card.
+        let cluster_total_vram = total0.min(total1);
         let max_ch = if total0.min(total1) >= 40 * (1usize << 30) { 2048 } else { 1024 };
         let eff_chunk = chunk.clamp(16, max_ch);
         let syncs_per_step = (2 * full_cfg.n_layer as usize + 8) as i32;
@@ -829,6 +834,7 @@ impl FlintCuda {
             eff_chunk,
             Some(comm.endpoints[0].clone()),
             free0_before,
+            cluster_total_vram,
         )?;
         let r1 = Self::finish_open(
             devices[1],
@@ -843,6 +849,7 @@ impl FlintCuda {
             eff_chunk,
             Some(comm.endpoints[1].clone()),
             free1_before,
+            cluster_total_vram,
         )?;
         Ok((r0, r1, comm))
     }
@@ -861,6 +868,7 @@ impl FlintCuda {
         chunk: usize,
         tp_ep: Option<TpRankEndpoints>,
         free_before: usize,
+        cluster_total_vram: usize,
     ) -> Result<Self> {
         let _ = weights.w_output.enable_q6kp_screen(&ctx, &kernels, &stream)?;
         let ctx_aligned = ctx_len.next_multiple_of(32).max(64);
@@ -880,10 +888,9 @@ impl FlintCuda {
         d_kv_swa.zero()?;
         d_kv_glob.zero()?;
 
-        let (_, total_vram) = ctx.mem_info().unwrap_or((0, 0));
         // `FlintPrefixSlot` only copies the 513-token SWA window (~10 MiB/slot), so keep 2 slots
         // on 16 GiB GPUs for full Turn-2 prefix-cache hit rate.
-        let n_prefix_slots = if total_vram >= 40 * (1usize << 30) { 4usize } else { 2usize };
+        let n_prefix_slots = if cluster_total_vram >= 40 * (1usize << 30) { 4usize } else { 2usize };
         let mut prefix_slots = Vec::with_capacity(n_prefix_slots);
         for _ in 0..n_prefix_slots {
             prefix_slots.push(FlintPrefixSlot {
@@ -922,6 +929,8 @@ impl FlintCuda {
             d_kv_glob,
             prefix_slots,
             next_prefix_evict: 0,
+            prompt_hints: prefix_cache::PromptHints::default(),
+            last_prefix_report: prefix_cache::PrefixReport::default(),
             tok_hist: Vec::new(),
             gpu_kv_tokens: Vec::new(),
             graph_m1: [None, None],
@@ -1088,27 +1097,66 @@ impl FlintCuda {
         Ok(())
     }
 
+    pub fn set_prompt_hints(&mut self, hints: prefix_cache::PromptHints) {
+        self.prompt_hints = hints;
+    }
+
+    pub fn last_prefix_report(&self) -> &prefix_cache::PrefixReport {
+        &self.last_prefix_report
+    }
+
+    pub fn reusable_prefix_len(&self, prompt: &[u32]) -> usize {
+        let need_df = self.dflash.is_some();
+        self.prefix_slots
+            .iter()
+            .filter(|ps| {
+                let l = ps.tokens.len();
+                l > 0
+                    && l < prompt.len()
+                    && (!need_df || ps.df_kv_copy.as_ref().is_some_and(|s| s.pos >= l))
+                    && prompt[..l] == ps.tokens[..l]
+                    && self.gpu_kv_tokens.len() >= l
+                    && self.gpu_kv_tokens[..l] == ps.tokens[..l]
+            })
+            .map(|ps| ps.tokens.len())
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn restore_prefix_or_reset(&mut self, prompt: &[u32]) -> Result<usize> {
         let need_df = self.dflash.is_some();
         let mut best: Option<(usize, usize)> = None;
+        let mut had_mode_mismatch = false;
+        let mut had_kv_evicted = false;
         for (si, ps) in self.prefix_slots.iter().enumerate() {
             let l = ps.tokens.len();
             if l == 0 || l >= prompt.len() {
-                continue;
-            }
-            if need_df && ps.df_kv_copy.as_ref().map_or(true, |s| s.pos < l) {
                 continue;
             }
             if prompt[..l] != ps.tokens[..l] {
                 continue;
             }
             if self.gpu_kv_tokens.len() < l || self.gpu_kv_tokens[..l] != ps.tokens[..l] {
+                had_kv_evicted = true;
+                continue;
+            }
+            if need_df && ps.df_kv_copy.as_ref().is_none_or(|s| s.pos < l) {
+                had_mode_mismatch = true;
                 continue;
             }
             if best.map(|(_, bl)| l > bl).unwrap_or(true) {
                 best = Some((si, l));
             }
         }
+        let restored = best.map(|(_, l)| l).unwrap_or(0);
+        self.last_prefix_report = prefix_cache::build_simple_report(
+            prompt,
+            restored,
+            self.prefix_slots.iter().map(|s| s.tokens.as_slice()),
+            had_mode_mismatch && restored == 0,
+            had_kv_evicted && restored == 0,
+            false,
+        );
         let Some((si, l)) = best else {
             self.reset()?;
             return Ok(0);
@@ -1820,6 +1868,7 @@ impl FlintCuda {
         let mut off = 0usize;
         let mut last_pred = 0u32;
         while off < prompt.len() {
+            cancel::check_single_rank(self.tp_ep.is_some())?;
             let take = (prompt.len() - off).min(self.chunk);
             let slice = &prompt[off..off + take];
             let is_last = off + take == prompt.len();

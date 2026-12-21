@@ -10,7 +10,9 @@ vulkan = ["dep:vk", "dep:kernels"]
 metal = ["vulkan"]
 
 [dependencies]
+cancel = { path = "../cancel" }
 gguf = { path = "../gguf" }
+prefix-cache = { path = "../prefix-cache" }
 quant = { path = "../quant" }
 kernels = { path = "../kernels", optional = true }
 sidecar = { path = "../sidecar" }

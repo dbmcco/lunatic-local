@@ -359,6 +359,10 @@ struct Qwen4Scratch {
     max_pools: usize,
     qsa_scores_rows: usize,
     logits_cap: usize,
+    /// Row capacity of the `[max_m, …]` scratch buffers (`max_m = eff_chunk.max(MAX_BATCH_SLOTS)`).
+    max_m: usize,
+    /// Row capacity of the spec-only buffers (`verify_toks_host`, `b_slot_pos`, `df2_taps` taps, argmax).
+    max_spec_m: usize,
 }
 
 pub struct Qwen4Cuda {
@@ -898,6 +902,8 @@ impl Qwen4Cuda {
             max_pools,
             qsa_scores_rows,
             logits_cap,
+            max_m,
+            max_spec_m,
         };
 
         let persistent_grid = kernels.persistent_cta_grid("ink2_nvfp4_mlp_persistent", 128, 2).unwrap_or(kernels.sm_count);
@@ -2502,6 +2508,7 @@ impl Qwen4Cuda {
             if i != 0 && self.weights.ple_table.is_some() && self.weights.device_ple.is_none() {
                 self.stream.synchronize()?;
             }
+            cancel::check_single_rank(self.tp_ep.is_some())?;
             let m = ch.len();
             self.fill_ple_host_seq(slot, ch, true);
             let ch_i32: Vec<i32> = ch.iter().map(|&t| t as i32).collect();
@@ -3260,11 +3267,23 @@ impl Qwen4Cuda {
         };
         let b = slot_ids.len();
         let max_p = self.slot_ctx_cap.min(self.cfg.indexer_budget);
+        // `W = 8` is the narrowest batched width (one DFlash2 block), so a batch that cannot fit
+        // `B * 8` rows in the scratch / DFlash2 commit budget must keep the plain batched step:
+        // `forward_body` and `launch_batch_spec_verify_commit` do not bounds-check `m`.
         b >= 2
             && b <= df2.max_slots
+            && b * 8 <= self.batch_spec_row_cap()
             && slot_ids.iter().all(|&s| s < df2.max_slots)
             && positions.iter().all(|&p| p + MAX_BATCH_VERIFY_W + 2 <= max_p)
             && b.saturating_mul(8) <= self.max_m
+    }
+
+    /// Largest `m = B * W` a batched spec verify+commit may launch: the `[max_m, …]` scratch
+    /// rows, the spec-only rows, and (when DFlash2 is loaded) its `max_commit` context budget.
+    /// In the TP=2 path `max_m` is also the allreduce inbox row count, so it bounds that too.
+    fn batch_spec_row_cap(&self) -> usize {
+        let df2_cap = self.dflash2.as_ref().map_or(usize::MAX, |d| d.max_commit);
+        self.scratch.max_m.min(self.scratch.max_spec_m).min(df2_cap)
     }
 
     fn launch_batch_spec_verify_commit(&self, b: usize, w: usize, short_ctx: bool) -> Result<()> {
@@ -3449,6 +3468,11 @@ impl Qwen4Cuda {
         positions: &[usize],
     ) -> Result<Vec<Vec<u32>>> {
         let b = slot_ids.len();
+        // `df2.commit_context_batch` rejects `total > max_commit`, but by then the verify/accept/
+        // GDN/PLE commit kernels have already been enqueued for `m = B * W` rows. Bound the width
+        // here so the commit can never be planned past capacity.
+        let row_cap = self.batch_spec_row_cap();
+        ensure!(b * 8 <= row_cap, "batched spec {b} slots x W>=8 exceeds row cap {row_cap}");
         let df_mxfp8_sc = if b * 8 > 16 {
             Some((self.scratch.mxfp8_xq.ptr(), self.scratch.mxfp8_xs.ptr()))
         } else {
@@ -3509,7 +3533,10 @@ impl Qwen4Cuda {
         }
         let w = {
             let w16 = b <= MAX_BATCH_SLOTS && ext16_hits * 4 >= b * 3;
-            if w16 && b * MAX_BATCH_VERIFY_W <= self.max_m {
+            // A width-16 step needs `B * 16` rows, and `row_cap` also carries the DFlash2 `max_commit`
+            // context budget, which `commit_context_batch` only rejects after the verify/commit
+            // kernels are already enqueued for `m` rows.
+            if w16 && b * MAX_BATCH_VERIFY_W <= row_cap {
                 MAX_BATCH_VERIFY_W
             } else {
                 8usize

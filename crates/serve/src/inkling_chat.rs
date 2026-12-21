@@ -47,6 +47,8 @@ pub struct InklingMessage {
     pub reasoning_content: Option<String>,
     pub tool_calls: Vec<InklingToolCall>,
     pub tool_call_id: Option<String>,
+    /// True when the client attached Anthropic-style `cache_control` to this message or a block inside it.
+    pub cache_control: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,6 +229,18 @@ fn dt(segs: &mut Vec<EncodeSegment>, text: &str) {
     }
 }
 
+/// Emit message content as data segments, expanding each genuine `IMAGE_SENTINEL` (inserted by
+/// `parse_rich_messages` for one image block) into an `allow_special` `IMAGE_SENTINEL` segment.
+/// Literal sentinel text typed by the user was escaped at parse time, so it stays in data text.
+fn dt_with_images(segs: &mut Vec<EncodeSegment>, content: &str) {
+    for (i, part) in content.split(crate::IMAGE_SENTINEL).enumerate() {
+        if i > 0 {
+            sp(segs, crate::IMAGE_SENTINEL);
+        }
+        dt(segs, part);
+    }
+}
+
 fn write_sorted_json(v: &Value, out: &mut String) {
     match v {
         Value::Null => out.push_str("null"),
@@ -286,28 +300,29 @@ fn value_to_map(v: Option<&Value>) -> Map<String, Value> {
 
 fn content_value_to_text(v: Option<&Value>) -> String {
     match v {
-        Some(Value::String(s)) => s.clone(),
+        Some(Value::String(s)) => crate::escape_literal_sentinels(s),
         Some(Value::Array(blocks)) => {
             let mut out = String::new();
             for b in blocks {
                 if let Some(s) = b.as_str() {
-                    out.push_str(s);
+                    out.push_str(&crate::escape_literal_sentinels(s));
                     continue;
                 }
                 let bt = b.get("type").and_then(|t| t.as_str()).unwrap_or("text");
                 match bt {
                     "text" | "input_text" => {
                         if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
-                            out.push_str(t);
+                            out.push_str(&crate::escape_literal_sentinels(t));
                         }
                     }
                     "image" | "image_url" | "input_image" => out.push_str(crate::IMAGE_SENTINEL),
+                    "tool_result" => out.push_str(&content_value_to_text(b.get("content"))),
                     _ => {}
                 }
             }
             out
         }
-        Some(other) => other.to_string(),
+        Some(other) => crate::escape_literal_sentinels(&other.to_string()),
         None => String::new(),
     }
 }
@@ -339,7 +354,7 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
         if !sys.is_empty() {
             out.push(InklingMessage {
                 role: "system".to_string(),
-                content: Some(sys.to_string()),
+                content: Some(crate::escape_literal_sentinels(sys)),
                 ..Default::default()
             });
         }
@@ -368,23 +383,28 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
         let mut anth_thinking = String::new();
         let mut anth_tool_results: Vec<InklingMessage> = Vec::new();
         let mut had_tool_results = false;
+        let mut cache_control = m.get("cache_control").is_some_and(|v| !v.is_null());
         match m.get("content") {
             Some(Value::String(s)) => {
-                text.push_str(s);
+                text.push_str(&crate::escape_literal_sentinels(s));
                 has_content = true;
             }
             Some(Value::Array(blocks)) => {
                 has_content = true;
                 for b in blocks {
                     if let Some(s) = b.as_str() {
-                        text.push_str(s);
+                        text.push_str(&crate::escape_literal_sentinels(s));
                         continue;
+                    }
+                    let block_cc = b.get("cache_control").is_some_and(|v| !v.is_null());
+                    if block_cc {
+                        cache_control = true;
                     }
                     let bt = b.get("type").and_then(|t| t.as_str()).unwrap_or("text");
                     match bt {
                         "text" | "input_text" => {
                             if let Some(t) = b.get("text").and_then(|t| t.as_str()) {
-                                text.push_str(t);
+                                text.push_str(&crate::escape_literal_sentinels(t));
                             }
                         }
                         "image" | "image_url" | "input_image" => text.push_str(crate::IMAGE_SENTINEL),
@@ -408,6 +428,7 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
                                 role: "tool".to_string(),
                                 content: Some(res_txt),
                                 tool_call_id: tcid,
+                                cache_control: block_cc,
                                 ..Default::default()
                             });
                         }
@@ -460,6 +481,7 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
             reasoning_content: rc,
             tool_calls,
             tool_call_id,
+            cache_control,
         });
     }
     out
@@ -513,6 +535,15 @@ fn emit_tool_header(segs: &mut Vec<EncodeSegment>, role_tok: &str, name: Option<
     }
 }
 
+#[derive(Default)]
+struct InkSegMarks {
+    base_end_seg: Option<usize>,
+    first_turn_end_seg: Option<usize>,
+    last_asst_end_seg: Option<usize>,
+    pre_gen_seg: Option<usize>,
+    cache_control_segs: Vec<usize>,
+}
+
 /// Build the exact segment sequence matching the Inkling GGUF chat template (+ generation prompt).
 pub fn encode_inkling_segments(
     messages: &[InklingMessage],
@@ -520,9 +551,19 @@ pub fn encode_inkling_segments(
     reasoning_effort: Option<&str>,
     add_generation_prompt: bool,
 ) -> Vec<EncodeSegment> {
+    encode_inkling_segments_marked(messages, tools, reasoning_effort, add_generation_prompt).0
+}
+
+fn encode_inkling_segments_marked(
+    messages: &[InklingMessage],
+    tools: Option<&Value>,
+    reasoning_effort: Option<&str>,
+    add_generation_prompt: bool,
+) -> (Vec<EncodeSegment>, InkSegMarks) {
     let specs = canonical_tool_specs(tools);
     let effort_str = inkling_effort_str(reasoning_effort);
     let mut segs = Vec::with_capacity(messages.len() * 6 + 16);
+    let mut marks = InkSegMarks::default();
 
     if !specs.is_empty() {
         sp(&mut segs, MSG_SYSTEM);
@@ -533,24 +574,28 @@ pub fn encode_inkling_segments(
     }
 
     let mut tool_names: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
-    for m in messages {
+
+    let last_asst_idx = messages.iter().rposition(|m| m.role == "assistant");
+    let mut effort_emitted = false;
+    for (mi, m) in messages.iter().enumerate() {
+        // Scope the tool_call_id -> tool-name map to the most recent assistant turn (mirrors
+        // qwen4_chat's `id_index.clear()` per assistant boundary) so a reused id from an earlier
+        // turn never mislabels this turn's `<|message_tool|>` header.
         if m.role == "assistant" {
+            tool_names.clear();
             for tc in &m.tool_calls {
                 if let Some(id) = tc.id.as_deref() {
                     tool_names.entry(id).or_insert(tc.name.as_str());
                 }
             }
         }
-    }
-
-    let mut effort_emitted = false;
-    for m in messages {
         if !effort_emitted && m.role != "system" {
             sp(&mut segs, MSG_SYSTEM);
             sp(&mut segs, CONTENT_TEXT);
             dt(&mut segs, &format!("Thinking effort level: {effort_str}"));
             sp(&mut segs, END_MESSAGE);
             effort_emitted = true;
+            marks.base_end_seg = Some(segs.len());
         }
 
         let role_tok = match m.role.as_str() {
@@ -591,7 +636,7 @@ pub fn encode_inkling_segments(
             if !skip_empty_assistant {
                 emit_tool_header(&mut segs, role_tok, header_name.as_deref());
                 sp(&mut segs, CONTENT_TEXT);
-                dt(&mut segs, content);
+                dt_with_images(&mut segs, content);
                 sp(&mut segs, END_MESSAGE);
             }
         }
@@ -612,6 +657,17 @@ pub fn encode_inkling_segments(
         if m.role == "assistant" {
             sp(&mut segs, CONTENT_MODEL_END_SAMPLING);
         }
+
+        let seg_end = segs.len();
+        if effort_emitted && marks.first_turn_end_seg.is_none() {
+            marks.first_turn_end_seg = Some(seg_end);
+        }
+        if Some(mi) == last_asst_idx && mi + 1 < messages.len() {
+            marks.last_asst_end_seg = Some(seg_end);
+        }
+        if m.cache_control {
+            marks.cache_control_segs.push(seg_end);
+        }
     }
 
     if !effort_emitted {
@@ -619,9 +675,14 @@ pub fn encode_inkling_segments(
         sp(&mut segs, CONTENT_TEXT);
         dt(&mut segs, &format!("Thinking effort level: {effort_str}"));
         sp(&mut segs, END_MESSAGE);
+        marks.base_end_seg = Some(segs.len());
     }
 
     if add_generation_prompt {
+        // Anchor right before the generation prompt scaffolding (`<|message_model|><|content_thinking|>...`):
+        // effort=0 injects `"Respond directly."` and tool-call turns skip thinking, so the post-generation-prompt
+        // tail is not always echoed into Turn N+1's history, whereas `pre_gen_seg` is always an exact prefix.
+        marks.pre_gen_seg = Some(segs.len());
         if effort_str == "0" {
             sp(&mut segs, MSG_MODEL);
             sp(&mut segs, CONTENT_THINKING);
@@ -634,7 +695,7 @@ pub fn encode_inkling_segments(
             sp(&mut segs, CONTENT_THINKING);
         }
     }
-    segs
+    (segs, marks)
 }
 
 pub fn render_inkling_tokens(
@@ -643,12 +704,57 @@ pub fn render_inkling_tokens(
     tools: Option<&Value>,
     reasoning_effort: Option<&str>,
 ) -> Result<Vec<u32>> {
-    let segs = encode_inkling_segments(messages, tools, reasoning_effort, true);
+    render_inkling_tokens_with_hints(tok, messages, tools, reasoning_effort).map(|(ids, _)| ids)
+}
+
+pub fn render_inkling_tokens_with_hints(
+    tok: &Tokenizer,
+    messages: &[InklingMessage],
+    tools: Option<&Value>,
+    reasoning_effort: Option<&str>,
+) -> Result<(Vec<u32>, prefix_cache::PromptHints)> {
+    let (segs, marks) = encode_inkling_segments_marked(messages, tools, reasoning_effort, true);
     let mut ids = Vec::new();
-    for s in &segs {
+    let mut base_end = None;
+    let mut pre_gen_end = None;
+    let mut first_turn_end = None;
+    let mut breakpoints = Vec::new();
+    for (si, s) in segs.iter().enumerate() {
         ids.extend(tok.tokenize_segment(&s.text, s.allow_special)?);
+        let seg_after = si + 1;
+        if marks.base_end_seg == Some(seg_after) {
+            base_end = Some(ids.len());
+        }
+        if marks.pre_gen_seg == Some(seg_after) {
+            pre_gen_end = Some(ids.len());
+        }
+        if marks.first_turn_end_seg == Some(seg_after) {
+            first_turn_end = Some(ids.len());
+        }
+        if marks.last_asst_end_seg == Some(seg_after)
+            || marks.cache_control_segs.contains(&seg_after)
+        {
+            breakpoints.push(ids.len());
+        }
     }
-    Ok(ids)
+    breakpoints.sort_unstable();
+    breakpoints.dedup();
+    let hints = prefix_cache::PromptHints {
+        // Only pin a constant base when there is a real system/tools block (>= 64 tokens),
+        // not a bare 15-token `"Thinking effort level: X"` header.
+        base_end: base_end.filter(|&b| b >= 64),
+        pre_gen_end,
+        breakpoints,
+        // Session identity spans the tokens after the constant base up to the first turn's end:
+        // the turn end is fixed across the session's turns, and skipping the base keeps two
+        // tenants behind a >=2048-token shared base from hashing the same tokens.
+        session_key: crate::http::session_key_from_region(
+            &ids,
+            base_end.unwrap_or(0),
+            first_turn_end.or(base_end).unwrap_or(ids.len()),
+        ),
+    };
+    Ok((ids, hints))
 }
 
 pub fn render_inkling_string(
@@ -658,7 +764,7 @@ pub fn render_inkling_string(
 ) -> String {
     encode_inkling_segments(messages, tools, reasoning_effort, true)
         .into_iter()
-        .map(|s| s.text)
+        .map(|s| if s.allow_special { s.text } else { crate::guard_data_segment(s.text) })
         .collect()
 }
 
@@ -687,7 +793,10 @@ pub fn render_inkling_simple(
             ..Default::default()
         });
     }
-    render_inkling_string(&msgs, None, reasoning_effort)
+    encode_inkling_segments(&msgs, None, reasoning_effort, true)
+        .into_iter()
+        .map(|s| s.text)
+        .collect()
 }
 
 /// Parse one `<|content_invoke_tool_json|>{...}` payload plus its header name.
@@ -935,8 +1044,8 @@ mod tests {
     fn parse_generated_ids_reasoning_content_and_tool_call() {
         let tok = tiny_tok();
         // Simulate generation after `<|message_model|><|content_thinking|>`.
-        let r#gen = "<|end_message|><|message_model|>durable_memory<|content_invoke_tool_json|>{\"name\":\"durable_memory\",\"args\":{\"op\":\"surface\"}}<|end_message|>";
-        let ids = tok.encode(r#gen).unwrap();
+        let gen_text = "<|end_message|><|message_model|>durable_memory<|content_invoke_tool_json|>{\"name\":\"durable_memory\",\"args\":{\"op\":\"surface\"}}<|end_message|>";
+        let ids = tok.encode(gen_text).unwrap();
         let parsed = parse_inkling_generated_ids(&tok, &ids, true);
         assert_eq!(parsed.tool_calls.len(), 1);
         assert_eq!(parsed.tool_calls[0].0, "durable_memory");

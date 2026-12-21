@@ -540,10 +540,11 @@ impl GpuPrefill {
                     let p_attend = push_pipe(
                         &mut pipes,
                         if cfg.hunyuan {
-                            // 32 queries per group, 128-wide packed Q, no gate.
+                            // 32 queries per group, 128-wide packed Q, no gate. Push size is
+                            // `AttnPush`'s (32 B: `pos` full width + appended `meta`).
                             gpu.new_pipe(kernels::ATTN_SPV, &[
                                 &keep[i_qg], &keep[i_v], &dec.keep[ikv], &dec.keep[ivv], &keep[i_mid16], &keep[i_frame],
-                            ], 28, 256, &[(0, cfg.head_dim)])?
+                            ], std::mem::size_of::<AttnPush>() as u32, 256, &[(0, cfg.head_dim)])?
                         } else {
                             attn_pipe(gpu, &keep[i_qg], &keep[i_v], &dec.keep[ikv], &dec.keep[ivv], &keep[i_mid16], &keep[i_frame])?
                         },
@@ -728,6 +729,7 @@ impl GpuPrefill {
         gpu.write_buf(&self.keep[self.i_frame], bytemuck::cast_slice(&frame))?;
 
         while offset < tokens.len() {
+            cancel::check()?;
             let chunk_len = (tokens.len() - offset).min(self.max_batch);
             let is_last_chunk = offset + chunk_len == tokens.len();
             let n_tok = chunk_len as u32;
@@ -873,12 +875,13 @@ impl GpuPrefill {
 
                         let ap = AttnPush {
                             op: cfg.prefill_op(),
-                            pos: if cfg.hunyuan { cur_pos | relocated } else { (cur_pos & 0xFFFF) | (n_tok << 16) },
+                            pos: cur_pos | relocated,
                             ctx: if cfg.hunyuan { n_tok } else { dec.ctx },
                             n_heads: nh,
                             n_kv: nkv,
                             hd,
                             scale: dec.scale,
+                            meta: n_tok,
                         };
                         let att_gx = if hd == 256 || cfg.hunyuan { n_tok.div_ceil(32) * nh } else { n_tok * nh };
                         add_pf(*p_attend, bytemuck::bytes_of(&ap).to_vec(), att_gx, 1, true);
@@ -1148,6 +1151,7 @@ impl GpuPrefill {
                         n_kv: nkv,
                         hd,
                         scale: dec.scale,
+                        meta: 0,
                     };
                     let att_gx = if hd == 256 || cfg.hunyuan { max_seg_len.div_ceil(32) * nh } else { max_seg_len * nh };
                     add_pf(*p_attend, bytemuck::bytes_of(&ap).to_vec(), att_gx, 1, n_segs, true);
@@ -1435,14 +1439,13 @@ impl GpuPrefill {
 
                     let ap = AttnPush {
                         op: if independent { 7 } else { cfg.prefill_op() },
-                        pos: if cfg.hunyuan { pos0 } else {
-                            (pos0 & 0xFFFF) | (n_tok << 16) | ((tree_l_main & 0xF) << 24) | ((tree_parent & 0xF) << 28)
-                        },
+                        pos: pos0,
                         ctx: if cfg.hunyuan { n_tok } else { dec.ctx },
                         n_heads: nh,
                         n_kv: nkv,
                         hd,
                         scale: dec.scale,
+                        meta: n_tok | (tree_l_main << 16) | (tree_parent << 24),
                     };
                     let att_gx = if !independent && (hd == 256 || cfg.hunyuan) { n_tok.div_ceil(32) * nh } else { n_tok * nh };
                     add_pf(*p_attend, bytemuck::bytes_of(&ap).to_vec(), att_gx, 1, true);

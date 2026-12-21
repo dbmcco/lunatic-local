@@ -171,39 +171,31 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
     int n_u4 = total >> 3;
     const uint4* src_u4 = (const uint4*)a.local_in;
     uint4* rem_u4 = (uint4*)rem_buf;
+    const int base_u4 = (int)blockIdx.x * 1024;
     bool use_reg_cache = FAST_RELEASE
-        && (gridDim.x == 1)
+        && (gridDim.x <= 8)
         && (blockDim.x == 256)
         && (a.norm_w == nullptr)
         && (a.residual_in == nullptr)
         && ((total & 7) == 0)
-        && (n_u4 <= 1280);
+        && (n_u4 <= (int)gridDim.x * 1024);
     uint4 lv0 = make_uint4(0u, 0u, 0u, 0u);
     uint4 lv1 = make_uint4(0u, 0u, 0u, 0u);
     uint4 lv2 = make_uint4(0u, 0u, 0u, 0u);
     uint4 lv3 = make_uint4(0u, 0u, 0u, 0u);
-    uint4 lv4 = make_uint4(0u, 0u, 0u, 0u);
     if (use_reg_cache) {
-        if (tid < n_u4) {
-            lv0 = src_u4[tid];
-            tp2_st_wt_u4(rem_u4 + tid, lv0);
-        }
-        if (tid + 256 < n_u4) {
-            lv1 = src_u4[tid + 256];
-            tp2_st_wt_u4(rem_u4 + tid + 256, lv1);
-        }
-        if (tid + 512 < n_u4) {
-            lv2 = src_u4[tid + 512];
-            tp2_st_wt_u4(rem_u4 + tid + 512, lv2);
-        }
-        if (tid + 768 < n_u4) {
-            lv3 = src_u4[tid + 768];
-            tp2_st_wt_u4(rem_u4 + tid + 768, lv3);
-        }
-        if (tid + 1024 < n_u4) {
-            lv4 = src_u4[tid + 1024];
-            tp2_st_wt_u4(rem_u4 + tid + 1024, lv4);
-        }
+        const int i0 = base_u4 + tid;
+        const int i1 = base_u4 + 256 + tid;
+        const int i2 = base_u4 + 512 + tid;
+        const int i3 = base_u4 + 768 + tid;
+        if (i0 < n_u4) lv0 = src_u4[i0];
+        if (i1 < n_u4) lv1 = src_u4[i1];
+        if (i2 < n_u4) lv2 = src_u4[i2];
+        if (i3 < n_u4) lv3 = src_u4[i3];
+        if (i0 < n_u4) tp2_st_wt_u4(rem_u4 + i0, lv0);
+        if (i1 < n_u4) tp2_st_wt_u4(rem_u4 + i1, lv1);
+        if (i2 < n_u4) tp2_st_wt_u4(rem_u4 + i2, lv2);
+        if (i3 < n_u4) tp2_st_wt_u4(rem_u4 + i3, lv3);
     } else {
         for (int i = gtid; i < n_u4; i += gstride) {
             tp2_st_wt_u4(rem_u4 + i, src_u4[i]);
@@ -214,8 +206,9 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
     }
 
     // 2. System-scope release store once all participating CTAs finish pushing.
-    // On `sm_70+` single-CTA (`FAST_RELEASE`), `__syncthreads()` + `st.release.sys.global.u64` already orders
-    // all CTA stores via PTX causality order without a 256-thread `fence.sc.sys` (`__threadfence_system()`).
+    // PTX MCM (`sm_70+`): `st.global.wt` -> `bar.cta.sync` -> `tid==0` `atom.add.acq_rel.gpu`
+    // -> last-CTA `st.release.sys.global.u64` transitively orders all CTA payload writes before
+    // the peer GPU's `ld.acquire.sys` without a 256-thread `fence.sc.sys` (`__threadfence_system()`).
     __syncthreads();
     if (gridDim.x == 1) {
         if constexpr (!FAST_RELEASE) {
@@ -225,12 +218,27 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
             tp2_st_release_sys_u64(rem_flag, seq);
         }
     } else {
+        // Multi-CTA release has no upstream precedent for the fast-release path; keep the
+        // system fence covering all participating CTAs' payload writes.
         __threadfence_system();
         if (tid == 0) {
-            uint32_t prev = atomicAdd(&a.state->cta_arrive[slot], 1u);
+            uint32_t prev;
+#if LF_ARCH >= 700
+            if constexpr (FAST_RELEASE) {
+                asm volatile("atom.add.acq_rel.gpu.u32 %0, [%1], 1;"
+                             : "=r"(prev) : "l"(&a.state->cta_arrive[slot]) : "memory");
+            } else {
+                prev = atomicAdd(&a.state->cta_arrive[slot], 1u);
+            }
+#else
+            __threadfence();
+            prev = atomicAdd(&a.state->cta_arrive[slot], 1u);
+#endif
             if (prev + 1u == gridDim.x) {
                 a.state->cta_arrive[slot] = 0u;
-                __threadfence_system();
+                if constexpr (!FAST_RELEASE) {
+                    __threadfence_system();
+                }
                 tp2_st_release_sys_u64(rem_flag, seq);
             }
         }
@@ -291,7 +299,7 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
                 uint16_t p_bits = tp2_ld_cv_u16(((const uint16_t*)loc_buf) + row_off + c);
                 float pv = lf_bf(*(const bf16_t*)&p_bits);
                 float lv = lf_bf(a.local_in[row_off + c]);
-                float hv = h[c] + lv + pv;
+                float hv = h[c] + (lv + pv);
                 h[c] = hv;
                 sq = fmaf(hv, hv, sq);
             }
@@ -349,7 +357,7 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
                 float pv = lf_bf(*(const bf16_t*)&p_bits);
                 float lv = lf_bf(a.local_in[row_off + c]);
                 float rv = a.residual_in ? lf_bf(a.residual_in[row_off + c]) : 0.f;
-                bf16_t h_bf = lf_tobf(rv + lv + pv);
+                bf16_t h_bf = lf_tobf(rv + (lv + pv));
                 a.sum_out[row_off + c] = h_bf;
                 float hv = lf_bf(h_bf);
                 sq = fmaf(hv, hv, sq);
@@ -418,11 +426,22 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
             return ov;
 #endif
         };
-        if (tid < n_u4) out_u4[tid] = add_bf16_u4(lv0, tp2_ld_cv_u4(peer_u4 + tid));
-        if (tid + 256 < n_u4) out_u4[tid + 256] = add_bf16_u4(lv1, tp2_ld_cv_u4(peer_u4 + tid + 256));
-        if (tid + 512 < n_u4) out_u4[tid + 512] = add_bf16_u4(lv2, tp2_ld_cv_u4(peer_u4 + tid + 512));
-        if (tid + 768 < n_u4) out_u4[tid + 768] = add_bf16_u4(lv3, tp2_ld_cv_u4(peer_u4 + tid + 768));
-        if (tid + 1024 < n_u4) out_u4[tid + 1024] = add_bf16_u4(lv4, tp2_ld_cv_u4(peer_u4 + tid + 1024));
+        const int i0 = base_u4 + tid;
+        const int i1 = base_u4 + 256 + tid;
+        const int i2 = base_u4 + 512 + tid;
+        const int i3 = base_u4 + 768 + tid;
+        uint4 pv0 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 pv1 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 pv2 = make_uint4(0u, 0u, 0u, 0u);
+        uint4 pv3 = make_uint4(0u, 0u, 0u, 0u);
+        if (i0 < n_u4) pv0 = tp2_ld_cv_u4(peer_u4 + i0);
+        if (i1 < n_u4) pv1 = tp2_ld_cv_u4(peer_u4 + i1);
+        if (i2 < n_u4) pv2 = tp2_ld_cv_u4(peer_u4 + i2);
+        if (i3 < n_u4) pv3 = tp2_ld_cv_u4(peer_u4 + i3);
+        if (i0 < n_u4) out_u4[i0] = add_bf16_u4(lv0, pv0);
+        if (i1 < n_u4) out_u4[i1] = add_bf16_u4(lv1, pv1);
+        if (i2 < n_u4) out_u4[i2] = add_bf16_u4(lv2, pv2);
+        if (i3 < n_u4) out_u4[i3] = add_bf16_u4(lv3, pv3);
         return;
     }
     for (int i = gtid; i < n_u4; i += gstride) {
@@ -450,6 +469,16 @@ LF_DEV void tp2_push_sum_bf16_impl(const Tp2AllReduceArgs& a) {
 
 LF_KERNEL(tp2_push_sum_bf16, Tp2AllReduceArgs) { tp2_push_sum_bf16_impl<false>(a); }
 LF_KERNEL(tp2_push_sum_bf16_fast, Tp2AllReduceArgs) { tp2_push_sum_bf16_impl<true>(a); }
+
+// Warp-wide block-32 FP8 E4M3 quantize (`d = f16(amax / 448)`), shared by TX pack and RX local
+// round-trip so Rank 0 and Rank 1 compute bit-identical `res + (fp8(r0) + fp8(r1))` sums.
+LF_DEV uint8_t tp2_quant_e4m3_b32(float v, uint16_t& sc_u16, float& d) {
+    float amax = lf_warp_max(fabsf(v));
+    sc_u16 = __half_as_ushort(__float2half(amax * (1.f / 448.f)));
+    d = __half2float(__ushort_as_half(sc_u16));
+    float inv = (d > 0.f) ? (1.f / d) : 0.f;
+    return lf_e4m3_from_f32(v * inv);
+}
 
 // Block-scaled 32-element `FP8 E4M3` PCIe AllReduce (`1.0625 B/elem` vs `2.0 B/elem` BF16 = `1.88x` less PCIe traffic!).
 // Used for `M >= 8` verify & prefill chunks (`norm_w == 0 && (total % 32) == 0`), reusing the exact same ring slots:
@@ -481,11 +510,9 @@ LF_KERNEL(tp2_push_sum_fp8, Tp2AllReduceArgs) {
     // 1. Warp-quantize each 32-element BF16 block -> 32B E4M3 + 2B f16 scale via posted PCIe writes
     for (int b32 = gwid; b32 < n_b32; b32 += gwstride) {
         float v = lf_bf(a.local_in[(int64_t)b32 * 32 + lane]);
-        float amax = lf_warp_max(fabsf(v));
-        __half d_h = __float2half(amax * (1.f / 448.f));
-        float d = __half2float(d_h);
-        float inv = (d > 0.f) ? (1.f / d) : 0.f;
-        uint32_t q = (uint32_t)lf_e4m3_from_f32(v * inv);
+        uint16_t sc_u16;
+        float d;
+        uint32_t q = (uint32_t)tp2_quant_e4m3_b32(v, sc_u16, d);
         uint32_t q1 = __shfl_xor_sync(0xffffffffu, q, 1);
         uint32_t q2 = __shfl_xor_sync(0xffffffffu, q, 2);
         uint32_t q3 = __shfl_xor_sync(0xffffffffu, q1, 2);
@@ -498,7 +525,7 @@ LF_KERNEL(tp2_push_sum_fp8, Tp2AllReduceArgs) {
             tp2_st_wt_u4(((uint4*)rem_raw) + (int64_t)b32 * 2 + (lane >> 4), make_uint4(w0, w1, w2, w3));
         }
         if (lane == 0) {
-            *(volatile uint16_t*)(rem_sc + b32) = __half_as_ushort(d_h);
+            *(volatile uint16_t*)(rem_sc + b32) = sc_u16;
         }
     }
 
@@ -523,7 +550,7 @@ LF_KERNEL(tp2_push_sum_fp8, Tp2AllReduceArgs) {
     }
     __syncthreads();
 
-    // 3. Coherent `ld.global.cv` E4M3 dequant + sum (+ optional residual) -> `sum_out`
+    // 3. Coherent `ld.global.cv` E4M3 dequant + symmetric sum (+ optional residual) -> `sum_out`
     const uint4* peer_c4 = (const uint4*)loc_raw;
     for (int b32 = gwid; b32 < n_b32; b32 += gwstride) {
         uint16_t sc_u16 = (lane == 0) ? tp2_ld_cv_u16(loc_sc + b32) : 0u;
@@ -543,9 +570,12 @@ LF_KERNEL(tp2_push_sum_fp8, Tp2AllReduceArgs) {
         float peer_v = lf_e4m3_to_f32(code) * d;
 
         int64_t idx = (int64_t)b32 * 32 + lane;
-        float loc_v = lf_bf(a.local_in[idx]);
+        uint16_t loc_sc_u16;
+        float loc_d;
+        uint8_t loc_q = tp2_quant_e4m3_b32(lf_bf(a.local_in[idx]), loc_sc_u16, loc_d);
+        float loc_v = lf_e4m3_to_f32(loc_q) * loc_d;
         float res_v = a.residual_in ? lf_bf(a.residual_in[idx]) : 0.f;
-        a.sum_out[idx] = lf_tobf(res_v + loc_v + peer_v);
+        a.sum_out[idx] = lf_tobf(res_v + (loc_v + peer_v));
     }
 }
 
@@ -572,11 +602,9 @@ LF_KERNEL(tp2_dma_pack_fp8, Tp2AllReduceArgs) {
     for (int b32 = gwid; b32 < n_b32; b32 += gwstride) {
         int64_t idx = (int64_t)b32 * 32 + lane;
         float v = lf_bf(__ldg(a.local_in + idx));
-        float amax = lf_warp_max(fabsf(v));
-        uint16_t sc_u16 = __half_as_ushort(__float2half(amax * (1.f / 448.f)));
-        float d = __half2float(__ushort_as_half(sc_u16));
-        float inv = (d > 0.f) ? (1.f / d) : 0.f;
-        uint8_t q = lf_e4m3_from_f32(v * inv);
+        uint16_t sc_u16;
+        float d;
+        uint8_t q = tp2_quant_e4m3_b32(v, sc_u16, d);
         dst_raw[idx] = q;
         if (lane == 0) dst_sc[b32] = sc_u16;
     }
@@ -636,9 +664,12 @@ LF_KERNEL(tp2_dma_unpack_sum_fp8, Tp2AllReduceArgs) {
         float d = __half2float(__ushort_as_half(sc_u16));
         int64_t idx = (int64_t)b32 * 32 + lane;
         float peer_v = lf_e4m3_to_f32(__ldg(src_raw + idx)) * d;
-        float loc_v = lf_bf(__ldg(a.local_in + idx));
+        uint16_t loc_sc_u16;
+        float loc_d;
+        uint8_t loc_q = tp2_quant_e4m3_b32(lf_bf(__ldg(a.local_in + idx)), loc_sc_u16, loc_d);
+        float loc_v = lf_e4m3_to_f32(loc_q) * loc_d;
         float res_v = a.residual_in ? lf_bf(__ldg(a.residual_in + idx)) : 0.f;
-        a.sum_out[idx] = lf_tobf(res_v + loc_v + peer_v);
+        a.sum_out[idx] = lf_tobf(res_v + (loc_v + peer_v));
     }
 }
 
@@ -665,7 +696,7 @@ LF_KERNEL(tp2_dma_sum_bf16, Tp2AllReduceArgs) {
         bf16_t* op = (bf16_t*)&ov;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            op[j] = lf_tobf((a.residual_in ? lf_bf(rp[j]) : 0.f) + lf_bf(lp[j]) + lf_bf(pp[j]));
+            op[j] = lf_tobf((a.residual_in ? lf_bf(rp[j]) : 0.f) + (lf_bf(lp[j]) + lf_bf(pp[j])));
         }
         o8[i8] = ov;
     }
@@ -674,10 +705,15 @@ LF_KERNEL(tp2_dma_sum_bf16, Tp2AllReduceArgs) {
 // Vocab-parallel greedy + `--spec-margin` reducer (`grid = [1, 1, 1], block = [256, 1, 1]`, `rows <= 64`):
 // Each rank reduces its local `[rows, local_vocab]` slice, exchanges `16 bytes/row` (`Tp2VocabPacket`),
 // and deterministically picks the global argmax (with exact `--spec-margin` draft check) on both ranks!
+// Row-parallel vocab argmax (`grid = [rows, 1, 1], block = [256, 1, 1]`).
+// Each CTA owns one row (old version looped over all `rows` serially in a single CTA on one SM —
+// ~200x off the bandwidth floor). Float4-vectorized scan; grid-wide arrive on `cta_arrive[slot]`
+// (same protocol as `tp2_push_sum_fp8`) so the release flag is set only after every row's packet
+// is written, then each CTA merges its own row.
 LF_KERNEL(tp2_vocab_argmax_reduce, Tp2VocabRedArgs) {
     __shared__ float s_val[8];
     __shared__ int32_t s_idx[8];
-    __shared__ Tp2VocabPacket my_pkts[64];
+    __shared__ Tp2VocabPacket s_lp;
 
     int tid = (int)threadIdx.x;
     int wid = tid >> 5;
@@ -685,120 +721,155 @@ LF_KERNEL(tp2_vocab_argmax_reduce, Tp2VocabRedArgs) {
     int slot = a.sync_idx & (TP2_RING_SLOTS - 1);
     uint64_t seq = a.state->step_gen * (uint64_t)a.syncs_per_step + (uint64_t)a.sync_idx;
 
+    int rows = min(a.rows, 64);
+    int r = (int)blockIdx.x;
+    if (r >= rows) {
+        return;
+    }
+
     Tp2VocabPacket* rem_pkt = a.remote_pkt_base + slot * 64;
     const Tp2VocabPacket* loc_pkt = a.local_pkt_base + slot * 64;
     uint64_t* rem_flag = a.remote_flags + slot * 16;
     const uint64_t* loc_flag = a.local_flags + slot * 16;
 
-    int rows = min(a.rows, 64);
-
-    for (int r = 0; r < rows; ++r) {
-        const float* lrow = a.local_logits + (int64_t)r * a.local_vocab;
-        float best_v = -INFINITY;
-        int32_t best_i = a.vocab_offset;
-        if (a._pad == 2 && a.draft_toks != nullptr) {
-            // Fast path: `local_logits` = stage1 part_vals[local_vocab], `draft_toks` = stage1 part_idxs[local_vocab]!
-            const int32_t* idx_row = a.draft_toks + (int64_t)r * a.local_vocab;
-            for (int c = tid; c < a.local_vocab; c += 256) {
-                int glob_id = a.vocab_offset + idx_row[c];
-                float v = lrow[c];
-                if (v > best_v || (v == best_v && glob_id < best_i)) {
-                    best_v = v;
-                    best_i = glob_id;
-                }
-            }
-        } else {
-            for (int c = tid; c < a.local_vocab; c += 256) {
-                int glob_id = a.vocab_offset + c;
-                if (a.unpadded_vocab > 0 && glob_id >= a.unpadded_vocab) continue;
-                float v = lrow[c];
-                if (v > best_v || (v == best_v && glob_id < best_i)) {
-                    best_v = v;
-                    best_i = glob_id;
-                }
+    const float* lrow = a.local_logits + (int64_t)r * a.local_vocab;
+    const int V = a.local_vocab;
+    float best_v = -INFINITY;
+    int32_t best_i = a.vocab_offset;
+    if (a._pad == 2 && a.draft_toks != nullptr) {
+        // Fast path: `local_logits` = stage1 part_vals, `draft_toks` = stage1 part_idxs.
+        const int32_t* idx_row = a.draft_toks + (int64_t)r * V;
+        for (int c = tid; c < V; c += 256) {
+            int glob_id = a.vocab_offset + idx_row[c];
+            float v = lrow[c];
+            if (v > best_v || (v == best_v && glob_id < best_i)) {
+                best_v = v;
+                best_i = glob_id;
             }
         }
-        // Warp reduce (tie-break toward smaller token ID!)
+    } else if ((((uintptr_t)lrow) & 15u) == 0u) {
+        // Vectorized scan: 4 floats per 16B load.
+        const float4* lrow4 = (const float4*)lrow;
+        const int n4 = V >> 2;
+        const int unp = a.unpadded_vocab;
+        for (int c = tid; c < n4; c += 256) {
+            float4 f = lrow4[c];
+            int g = a.vocab_offset + (c << 2);
+            if (unp > 0 && g + 3 >= unp) {
+                if (g + 0 < unp && (f.x > best_v || (f.x == best_v && g < best_i))) { best_v = f.x; best_i = g; }
+                if (g + 1 < unp && (f.y > best_v || (f.y == best_v && g + 1 < best_i))) { best_v = f.y; best_i = g + 1; }
+                if (g + 2 < unp && (f.z > best_v || (f.z == best_v && g + 2 < best_i))) { best_v = f.z; best_i = g + 2; }
+                if (g + 3 < unp && (f.w > best_v || (f.w == best_v && g + 3 < best_i))) { best_v = f.w; best_i = g + 3; }
+            } else {
+                if (f.x > best_v || (f.x == best_v && g < best_i)) { best_v = f.x; best_i = g; }
+                if (f.y > best_v || (f.y == best_v && g + 1 < best_i)) { best_v = f.y; best_i = g + 1; }
+                if (f.z > best_v || (f.z == best_v && g + 2 < best_i)) { best_v = f.z; best_i = g + 2; }
+                if (f.w > best_v || (f.w == best_v && g + 3 < best_i)) { best_v = f.w; best_i = g + 3; }
+            }
+        }
+        for (int c = (n4 << 2) + tid; c < V; c += 256) {
+            int glob_id = a.vocab_offset + c;
+            if (unp > 0 && glob_id >= unp) continue;
+            float v = lrow[c];
+            if (v > best_v || (v == best_v && glob_id < best_i)) { best_v = v; best_i = glob_id; }
+        }
+    } else {
+        for (int c = tid; c < V; c += 256) {
+            int glob_id = a.vocab_offset + c;
+            if (a.unpadded_vocab > 0 && glob_id >= a.unpadded_vocab) continue;
+            float v = lrow[c];
+            if (v > best_v || (v == best_v && glob_id < best_i)) {
+                best_v = v;
+                best_i = glob_id;
+            }
+        }
+    }
+    // Warp reduce (tie-break toward smaller token ID!)
 #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
-            int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
-            if (ov > best_v || (ov == best_v && oi < best_i)) {
-                best_v = ov;
-                best_i = oi;
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+        int32_t oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            best_v = ov;
+            best_i = oi;
+        }
+    }
+    if (lane == 0) {
+        s_val[wid] = best_v;
+        s_idx[wid] = best_i;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float bv = (lane < 8) ? s_val[lane] : -INFINITY;
+        int32_t bi = (lane < 8) ? s_idx[lane] : 0x7fffffff;
+#pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) {
+                bv = ov;
+                bi = oi;
             }
         }
         if (lane == 0) {
-            s_val[wid] = best_v;
-            s_idx[wid] = best_i;
-        }
-        __syncthreads();
-        if (wid == 0) {
-            float bv = (lane < 8) ? s_val[lane] : -INFINITY;
-            int32_t bi = (lane < 8) ? s_idx[lane] : 0x7fffffff;
-#pragma unroll
-            for (int off = 4; off > 0; off >>= 1) {
-                float ov = __shfl_xor_sync(0xffffffffu, bv, off);
-                int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
-                if (ov > bv || (ov == bv && oi < bi)) {
-                    bv = ov;
-                    bi = oi;
+            float dv = -INFINITY;
+            if (a._pad != 2 && a.draft_toks != nullptr) {
+                int dt = a.draft_toks[r];
+                if (dt >= a.vocab_offset && dt < a.vocab_offset + V) {
+                    dv = lrow[dt - a.vocab_offset];
                 }
             }
-            if (lane == 0) {
-                float dv = -INFINITY;
-                if (a._pad != 2 && a.draft_toks != nullptr) {
-                    int dt = a.draft_toks[r];
-                    if (dt >= a.vocab_offset && dt < a.vocab_offset + a.local_vocab) {
-                        dv = lrow[dt - a.vocab_offset];
-                    }
-                }
-                Tp2VocabPacket p;
-                p.max_val = bv;
-                p.best_tok = bi;
-                p.draft_val = dv;
-                p._pad = 0;
-                my_pkts[r] = p;
-                tp2_st_wt_u4(((uint4*)rem_pkt) + r, *(const uint4*)&p);
-            }
+            Tp2VocabPacket p;
+            p.max_val = bv;
+            p.best_tok = bi;
+            p.draft_val = dv;
+            p._pad = 0;
+            s_lp = p;
+            tp2_st_wt_u4(((uint4*)rem_pkt) + r, *(const uint4*)&p);
         }
-        __syncthreads();
     }
+    __syncthreads();
 
+    // Grid-wide arrive on `cta_arrive[slot]` (same protocol as `tp2_push_sum_fp8`): the release
+    // flag is published only after every row's packet has been written by its CTA.
+    // CTAs `r >= rows` returned early above, so exactly `rows` CTAs arrive here.
     if (tid == 0) {
         __threadfence_system();
-        tp2_st_release_sys_u64(rem_flag, seq);
+        if (rows == 1) {
+            tp2_st_release_sys_u64(rem_flag, seq);
+        } else {
+            uint32_t prev = atomicAdd(&a.state->cta_arrive[slot], 1u);
+            if (prev + 1u == (uint32_t)rows) {
+                a.state->cta_arrive[slot] = 0u;
+                __threadfence_system();
+                tp2_st_release_sys_u64(rem_flag, seq);
+            }
+        }
         while (tp2_ld_acquire_sys_u64(loc_flag) < seq) {}
     }
     __syncthreads();
 
-    if (tid < rows) {
-        // Recompute/load local packet for row `tid`? Note `my_pkts[r]` was only populated on `tid == 0`!
-        // Let thread 0 merge all `rows` (`<= 64` = `< 0.5 us`!), zero register array pressure across 256 threads!
-    }
     if (tid == 0) {
-        for (int r = 0; r < rows; ++r) {
-            Tp2VocabPacket lp = my_pkts[r];
-            uint4 pu4 = tp2_ld_cv_u4(((const uint4*)loc_pkt) + r);
-            Tp2VocabPacket pp = *(const Tp2VocabPacket*)&pu4;
-            float best_v = lp.max_val;
-            int32_t best_i = lp.best_tok;
-            if (pp.max_val > best_v || (pp.max_val == best_v && pp.best_tok < best_i)) {
-                best_v = pp.max_val;
-                best_i = pp.best_tok;
-            }
-            if (a._pad != 2 && a.draft_toks != nullptr && a.spec_margin > 0.f && (a._pad == 0 || r + 1 < rows)) {
-                int dt = a.draft_toks[r];
-                float dv = fmaxf(lp.draft_val, pp.draft_val);
-                if (dt >= 0 && (a.unpadded_vocab <= 0 || dt < a.unpadded_vocab) && isfinite(dv)) {
-                    if (best_v - dv <= a.spec_margin) {
-                        best_i = dt;
-                    }
+        Tp2VocabPacket lp = s_lp;
+        uint4 pu4 = tp2_ld_cv_u4(((const uint4*)loc_pkt) + r);
+        Tp2VocabPacket pp = *(const Tp2VocabPacket*)&pu4;
+        float best_v = lp.max_val;
+        int32_t best_i = lp.best_tok;
+        if (pp.max_val > best_v || (pp.max_val == best_v && pp.best_tok < best_i)) {
+            best_v = pp.max_val;
+            best_i = pp.best_tok;
+        }
+        if (a._pad != 2 && a.draft_toks != nullptr && a.spec_margin > 0.f && (a._pad == 0 || r + 1 < rows)) {
+            int dt = a.draft_toks[r];
+            float dv = fmaxf(lp.draft_val, pp.draft_val);
+            if (dt >= 0 && (a.unpadded_vocab <= 0 || dt < a.unpadded_vocab) && isfinite(dv)) {
+                if (best_v - dv <= a.spec_margin) {
+                    best_i = dt;
                 }
             }
-            if (best_i < 0 || (a.unpadded_vocab > 0 && best_i >= a.unpadded_vocab)) best_i = 0;
-            a.out_toks[r] = best_i;
         }
+        if (best_i < 0 || (a.unpadded_vocab > 0 && best_i >= a.unpadded_vocab)) best_i = 0;
+        a.out_toks[r] = best_i;
     }
 }
 
