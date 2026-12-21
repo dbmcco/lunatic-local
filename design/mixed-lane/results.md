@@ -1,8 +1,57 @@
 # Mixed-lane evidence • 21 Dec 2026
 
-**The scheduling reversal reproduces on CPU. The candidate fixes that choice. No measured GPU latency improvement yet.** The M3 Max has one GPU and the production server is resident. A second port is not a second GPU. No live requests, restarts, changes to the launch script or changes to the gateway.
+**The short edit finished in 6.55 s instead of 26.19 s; the long read took 49.07 s instead of 43.12 s.** One matched cold collision per setting, not a general speed estimate. The first version improved only time to first content. No change to the regular server binary, launch settings or gateway.
 
-## What ran
+## Metal run • 21 Dec 2026
+
+Apple M3 Max, 30 GPU cores, 96 GiB, Metal 4. I drained 8099 and saved the openings before each exclusive window. Fresh 18099 process per condition, GPU guard enabled, same Qwen4-35B-A3B Mix-31G, context 131072, eight banks, SJF, 16-token decode slices, MTP exact verification, safe math, reasoning off. Synthetic fixtures only. Editor in the batch list; reader and chats interactive. This exposes the conflict, not necessarily the original callers' classes.
+
+The [per-turn measurements](metal.csv) use client elapsed milliseconds. Intended and sent are offsets from condition zero. First, last and done are relative to send. Gap is the longest gap **between content chunks**; it excludes a stall after the last word. Blank means unavailable. The content group is an equality label assigned from the full output digest, not a score. Rates use the whole condition after priming, so compare per-turn times rather than rates across differently staged controls. The server's initial cache estimate comes from its done line; streamed usage can instead report how much of the request was restored on the last resume. For example, 32,781 reported cached tokens on a fresh 35,441-token read came from this read's own checkpoints. Do not count those as warm tokens.
+
+### Cold collision (row 2)
+
+One 1,113-token edit arrived 18.49 s into a 35,441-token read. Times in seconds, tracing **off**. Each row is a single run.
+
+| Run | Build / preemption | Edit first | Edit done | Reader done |
+|---|---|---:|---:|---:|
+| pilot/solo | 31b703e / prefill | 1.51 | 1.56 | — |
+| pilot/batch | 6f55b6a / batch | 26.14 | 26.19 | 43.12 |
+| pilot/before | 6f55b6a / prefill | 27.55 | 27.60 | 44.53 |
+| pilot/after | 31b703e / prefill | 2.22 | 27.85 | 46.31 |
+| repair/fixed | 937a4e0 / prefill | 3.66 | 6.55 | 49.07 |
+
+In pilot/diag, the first scheduler fix handed the GPU to the edit at token 16,397. The editor wrote four tokens, then parked for the reader. Eight further saves immediately reselected that same reader: the picker treated parked writers as ineligible after they stepped aside. The stream had all the visible text but the request could not finish. This is why inter-content gaps alone missed the stall.
+
+The new regression reproduces the second choice, using the real requeue. The repair leaves hold, overdue and ready turns alone. In the remaining fallback the shortest reader gives way to a writer already ahead of it in the queue. A reader that just progressed goes to the back.
+
+In repair/diag, both requests restored at zero initially. The reader saved at 16,397, the editor wrote four tokens and parked, then the reader restored at 16,397 and saved at 18,445. The editor resumed at 1,116 of 1,117 tokens and finished at 6.42 s. The reader restored at 18,445 with zero pinned banks on the next chunk and finished at 48.40 s. No immediate self-selection. Traced runs establish order, not the timing comparison. Both answers matched across the cold collision runs.
+
+Separate checks on **31b703e**: abort at 3.00 s, engine confirmed cancellation at 4.53 s with zero written. This was a read, not a disconnect immediately after a save. In the writer test a chat triggered by the first word got content in 431 ms, and the writer resumed, completing 479 tokens in 7.05 s. Longest writer gap 429 ms.
+
+### Three chats, editor and 24,000-token reader
+
+Each chat and the editor had three turns scheduled at +1, +5 and +9 s. Each owner waited for its prior stream to finish. The old setting delayed later chat sends by up to 28.49 s, so a median measured only after send would hide the stall. Worst time from the **scheduled** chat turn to first content fell from 30.52 s to 2.45 s. All nine chat turns started within 3 ms of schedule on the repair. The whole workload still took about 37 s either way.
+
+| Run | First wave of chats, send to first content | Worst chat gap | Worst edit, scheduled to first content | Reader done |
+|---|---:|---:|---:|---:|
+| repair/base • 6f55b6a batch | 29.81–30.52 s | 1.61 s | 35.64 s | 34.78 s |
+| repair/mixed • 937a4e0 prefill | 1.82–2.45 s | 0.77 s | 9.97 s | 37.02 s |
+
+The editor still stalled. On the repair, its first answer had a 3.67 s gap. Its second turn saw zero of 1,445 input tokens reused; the last turn was sent 7.23 s late. The baseline also lost reuse, on its first edit. The timings alone do not identify an eviction mechanism.
+
+With four short owners and no reader (repair/short), no chat waited more than 0.80 s for content. The editor still had zero cache reuse twice and took up to 3.23 s to start. With owners run one at a time (repair/control), every chat and edit started within 0.26 s. The reader alone finished in 30.36 s.
+
+**Correctness failed in all four conditions.** Nine chats and the reader passed in both mixed runs; only two edits out of three passed. On the first edit the answer was wrapped in backticks instead of being a bare replacement line, confirmed by equality against that exact synthetic fixture. It also happened alone and with just the four short owners. Each client exited 1. The failed control did not emit a reference file. Comparing the recorded digests afterward with `compareDigests` showed zero differences from control across 13 mixed, 13 baseline and 12 short turns. The wrong answer matched too. The correctness check was not changed.
+
+This is a single pass, not the proposed three alternating repeats. No isolated warm collision, other arrival rows, class swaps, sustained arrivals, second simultaneous cold reader or gateway measurement. There is no starvation bound here. Before changing defaults, isolate the editor's cache loss and exact-line failure, then repeat across classes and arrival orders.
+
+### Service check
+
+21 Dec, ET (UTC-05:00): drained and stopped the usual server at 14:02:07 and 14:10:12. The usual launch including warm-up finished successfully at 14:07:44 and 14:18:20 respectively. The first pre-launch utilization sample was still high (99%); no second model client was observed during that trial. Before the repair trial it fell from 98% to 0%, then 0%. These are not continuously monitored GPU isolation or thermal controls.
+
+The regular server log had two drops before the first switch, three between windows and none after the second restore through 14:18:25 ET (UTC-05:00). It cannot count calls that failed to connect while stopped. All 67 measured client turns are recorded, including one intentional cancellation and four wrong edits. No measured timeouts or missed turns. Verified the original binary, guard, health response and a correct test answer on 8099; 18099 closed.
+
+## Offline evidence
 
 - Baseline: class-first dispatch could return a recently parked reader instead of the edit it yielded to. In the five-request regression, the last two selections were reader then edit. The new test failed on that order before the fix.
 - Candidate: `9ca072f` changes the Qwen4 text path for **both** `LUNATIC_PREEMPT=prefill` and `LUNATIC_QUEUE=sjf` together. Among competing reads, it compares restorable work and uses class only to break ties. The existing production `batch` policy did not switch. No change to prompt chunks. A save failure still holds the live writer; an acknowledged save followed by disconnect now releases its pin.
@@ -21,11 +70,11 @@ cargo test --locked --offline --features metal -p serve
 node --test scripts/lane-checks/*.test.ts
 ```
 
-117 Rust tests passed, one unrelated translation checkpoint test ignored. 33 Node tests passed. Strict TypeScript checking passed. This is the serve suite, not the full workspace suite.
+118 Rust tests passed at 937a4e0, one unrelated translation checkpoint test ignored. 33 Node tests passed. Strict TypeScript checking passed. This is the serve suite, not the full workspace suite.
 
-## Still to measure • isolated GPU only
+## Reproduction and remaining comparisons • isolated GPU only
 
-Follow [trial.md](trial.md). On an otherwise idle test host, start a fresh instance per condition with the specified model, port **18099**, eight banks, 131072 context, 16-token slices, SJF and `LUNATIC_AGENT_HEADER=x-gw-agent`. Test `batch` and `prefill` separately; use the pre-change binary at 6f55b6a for the old prefill comparison. Set the test batch list to editor, reader, both or neither for the class swaps. Do not run a second model beside production.
+Follow [trial.md](trial.md). On an otherwise idle test host, start a fresh instance per condition with the specified model, port **18099**, eight banks, 131072 context, 16-token slices, SJF and `LUNATIC_AGENT_HEADER=x-gw-agent`. Test `batch` and `prefill` separately; use the pre-change binary at 6f55b6a for the old prefill comparison. Set the test batch list to editor, reader, both or neither for the class swaps. Do not run a second model beside an active server.
 
 Use the test server's exact model ID for MODEL_ID. Each example is a **separate fresh-server invocation**; digest files must not already exist.
 

@@ -1,6 +1,6 @@
-# Mixed specialist trial • client built, live comparison pending
+# Mixed specialist trial • protocol and live evidence
 
-See [results and commands](results.md) for the CPU replay, offline calibration and the GPU isolation requirement.
+See [results and commands](results.md) for the Metal results, CPU replay, fixture calibration and remaining comparisons.
 
 The first question is whether a new long read stalls three warm conversations and repeated small edits. Don't build mail access or a transcript product to find out.
 
