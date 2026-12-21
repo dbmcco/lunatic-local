@@ -6,11 +6,13 @@ PROVISIONAL
 - "Part of my vision is having different specific agents doing different things."
 - "Like the fast coding Tessera agent, or my companion agents, or maybe a transcrip agent or email triage agent.  Unsure."
 - "shouldn't the system think about it dynamically?"
+- "how does lunatic (as an inference engine and sort of orchestration engine) fit this thinking?"
 
 ## Does
-Let independent specialists share one loaded model so a short turn can interrupt a long read without losing either job's place.
+Lunatic runs inference and shares compute across independent specialists; the agent orchestrator chooses the work, who does it and when the result matters.
 
 ## Maths
+- timing: identical requests can have different deadlines. The caller knows when a result is useful; Lunatic can estimate its cost. A first word matters in conversation; a meeting summary needs to finish in time.
 - specialization: keep separate instructions, working history, grants and output contracts outside the engine. A specialist may have many conversations. None needs a dedicated model or permanent GPU slot.
 - reuse: work left to read = prompt length minus the longest compatible, restorable prefix. The same name with a changed prompt can be cold. Evicting a cached prefix must cost time, not erase a conversation.
 - progress: while reading, the next result is first content; while writing, it is the next piece of the answer. A paused writer has little left to read; rotate writers rather than always ranking them first.
@@ -29,6 +31,7 @@ Let independent specialists share one loaded model so a short turn can interrupt
 
 ## Decides
 - person purpose: which jobs to delegate, allowable actions and what delay is acceptable.
+- model coordination: the agent orchestrator chooses specialists, dependencies and any timing need from the task. Lunatic manages residency, execution order, pauses and resumption within available capacity.
 - model work: the specialist interprets the request, selects relevant context and proposes an answer or action within its remit.
 - policy access: the host keeps each history separate, checks grants before effects and binds the call to an allowed model. The engine never grants access.
 - policy ageing: three minutes is the proposed promotion age, not a response guarantee. A 90-second client cannot rely on it. Count failures and stop work on disconnect.
@@ -36,12 +39,13 @@ Let independent specialists share one loaded model so a short turn can interrupt
 - code mechanics: measure reusable state, elapsed time and remaining work; apply the declared tradeoff at existing boundaries; keep each stream, cancellation and saved state paired with the right request.
 
 ## Language
-A host combines instructions, an input or continuing conversation, allowed actions and a reply shape. It sends just the assembled turn to the existing model interface. Change the instructions, input and reply shape to move from meeting decisions to draft mail triage. No new engine verb.
+A host combines instructions, an input or continuing conversation, allowed actions and a reply shape. The current interface carries the assembled turn. Any future timing signal belongs to that turn, not the specialist. Its wire format is open. Change the instructions, input and reply shape to move from meeting decisions to draft mail triage. No new engine verb.
 
 ## Forbids
 - No role registry, agent-specific speed rule, prompt classifier or required identity header for ordinary scheduling. Never substitute a label for a grant or a compatible prefix.
 - No hidden loss of history, cross-conversation output, repeated effects, abandoned reads or leaked pins. No change to greedy answer bytes for speed.
 - No live inbox, real transcript, new model, gateway deployment or production restart to prove the idea.
+- No guessing urgency from prompt size, content or caller name. No task delegation or tool execution inside Lunatic.
 - No hard wait guarantee derived from a queue setting. No calling an empty stream an answer.
 
 ## Example
