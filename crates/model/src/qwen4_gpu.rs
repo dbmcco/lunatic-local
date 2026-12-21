@@ -444,14 +444,7 @@ impl DenseW {
                 }
                 let nb1_q6k = self.canon == Canonical::Q6K && self.k == 256;
                 let xe = nb1_q6k && cfg!(target_os = "linux") && gpu.coopmat.f16_m == 8;
-                // gemv_kq.metal single-block K=256 path (SPEC_5 == 1) tiles K per M: SH_SB = M * TILE_K * 8,
-                // and TILE_K is 16 at M=1 but 4 at M=8, so the same row reduces in a different order at the two
-                // shapes. Speculative decode compares exactly those two (m=8 draft against m=1 verify), so the
-                // fast path cannot hold exact parity: it is the first bad commit of
-                // qwen4_multislot_branching_periodic_anchors_exact_retry_and_mtp_parity (upstream e1c9acc). Off
-                // until the reduction is m-invariant; the deployed v0.4.8 line never had it.
-                const KQ_Q6K_SINGLE_BLOCK_FAST_PATH: bool = false;
-                let metal_nb1 = nb1_q6k && KQ_Q6K_SINGLE_BLOCK_FAST_PATH && cfg!(target_os = "macos");
+                let metal_nb1 = nb1_q6k && cfg!(target_os = "macos");
                 let metal_two = cfg!(target_os = "macos")
                     && !nb1_q6k
                     && m >= 1
