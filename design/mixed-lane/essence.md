@@ -18,10 +18,10 @@ Measure how much slower each specialist gets when the others are working, and wh
 
 ## Blocks
 - have model: Tessera's metered model access (tessera/services/model/model.ts); the stock OpenAI adapter buffers the reply and omits caller and cache detail.
-- make scripts/lane-checks/stream-provider.ts: test-only local Tessera provider recording stream events per fixture (next: compare direct and gateway latency)
+- have scripts/lane-checks/stream-provider.ts: local test-only Tessera adapter with stream event timing, checked in stream-provider.test.ts. This consumer-specific adapter stays in this repository.
 - have scripts/lane-checks/base.py: client-side stream timing pattern, not its empty-stream fallback or production default.
 - have scripts/lane-checks/gate.py: compare isolated and contended greedy output.
-- have crates/serve/src/lib.rs: done, dropped and yield events. See baseline.md for their limits.
+- have crates/serve/src/lib.rs: done, dropped and yield events, plus the opt-in per-turn trace with crates/model/src/qwen4_gpu.rs. See results.md for interpretation.
 
 ## Decides
 - person purpose: which specialists are worth keeping and what responsiveness feels acceptable. No commitment to a mail or transcript agent yet.

@@ -1,4 +1,6 @@
-# Mixed specialist trial • proposed, not run
+# Mixed specialist trial • client built, live comparison pending
+
+See [results and commands](results.md) for the CPU replay, offline calibration and the GPU isolation requirement.
 
 The first question is whether a new long read stalls three warm conversations and repeated small edits. Don't build mail access or a transcript product to find out.
 
@@ -14,7 +16,7 @@ At each safe boundary record a local per-request sequence number, elapsed time, 
 
 If the existing mode passes across classes without breaking streaming, progress or parity, no replacement scheduler is needed. If it fails, change only the decision proved wrong, then repeat. See [the design](../shared-model/essence.md).
 
-### What the current picker already tells us
+### Pre-change picker evidence
 
 A CPU-only check on ab61e59 exercised the actual `slice::pick_ready`, `first_interactive` and `pick_next` functions in the order used by `pop_next` (SJF on, no overdue or held requests). The hypothetical queue was [edit, just parked reader], both before first content, with [each observed edit length, 20,000] uncached tokens. Every edit exceeded the 1,024 ready cutoff, but every edit plus the default 1,024 relative margin was smaller than the reader's remainder. Those are two different comparisons.
 
