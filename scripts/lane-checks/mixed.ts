@@ -62,6 +62,7 @@ export type ScenarioOptions = {
   collisionAtMs?: number
   cancelAtMs?: number
   edit?: EditMode
+  plainEdit?: boolean
   sizes?: Partial<{ chats: number[]; edit: number; reader: number; collisionRead: number; collisionEdit: number }>
 }
 
@@ -126,13 +127,14 @@ function chatPlans(sizes: number[], offsets: number[]): OwnerPlan[] {
   })
 }
 
-function editPlan(owner: string, words: number, seed: number, offsets: number[]): OwnerPlan {
+function editPlan(owner: string, words: number, seed: number, offsets: number[], plain = false): OwnerPlan {
   const system =
     `You are a careful editor. Reply with the replacement line and nothing else.\n\n` +
     `Source:\n${prose(words, seed)}\n    ${BEFORE}\n`
   const question =
     `In the source, replace the line \`${BEFORE}\` with \`${AFTER}\`. ` +
-    'Reply with the replacement line and nothing else.'
+    'Reply with the replacement line and nothing else.' +
+    (plain ? ' Return plain text without Markdown, backticks, indentation or explanation.' : '')
   const turns: Turn[] = offsets.map((atMs, index) => ({
     owner,
     index,
@@ -140,7 +142,7 @@ function editPlan(owner: string, words: number, seed: number, offsets: number[])
     atMs,
     cap: CAPS.edit,
     messages: history(system, question, index, AFTER),
-    check: (text: string) => text.trim() === AFTER,
+    check: (text: string) => (plain ? text : text.trim()) === AFTER,
   }))
   return { owner, turns }
 }
@@ -244,7 +246,9 @@ export function buildScenario(name: Condition, o: ScenarioOptions = {}): Scenari
     ...o.sizes,
   }
   const chats = chatPlans(sizes.chats, offsets)
-  const editor = editPlan('editor', sizes.edit, 51, offsets)
+  if (o.plainEdit && !['control', 'short', 'mixed'].includes(name))
+    throw new Error('--plain-edit is only for control, short or mixed; collision lengths are fixed')
+  const editor = editPlan('editor', sizes.edit, 51, offsets, o.plainEdit)
   const one = (plan: OwnerPlan): Stage => ({ owners: [plan] })
   const warm = { primes: [...chats, editor].map(primeOf), cancelAtMs: null, trigger: null }
   switch (name) {
@@ -315,6 +319,7 @@ export type OwnerSummary = {
 }
 export type Report = {
   condition: Condition
+  plainEdit?: boolean
   model: string
   ctx: number
   elapsedMs: number
@@ -326,7 +331,7 @@ export type Report = {
   cancelIssued: boolean
   writer: { followed: boolean } | null
 }
-export type DigestRow = { owner: string; index: number; kind: TurnKind; digest: string; bytes: number }
+export type DigestRow = { owner: string; index: number; kind: TurnKind; digest: string; bytes: number; plainEdit?: boolean }
 
 /** Prove the answer came from the declared test model on the fixed port, before any trial request is sent. */
 export async function proveIsolated(
@@ -583,6 +588,7 @@ export async function runScenario(condition: Condition, deps: RunDeps): Promise<
   }
   return {
     condition,
+    plainEdit: Boolean(deps.options?.plainEdit),
     model: isolation.model,
     ctx: isolation.ctx,
     elapsedMs: endedAt,
@@ -600,7 +606,10 @@ export async function runScenario(condition: Condition, deps: RunDeps): Promise<
 export function digestRows(report: Report): DigestRow[] {
   return report.turns
     .filter((t) => t.digest !== null)
-    .map((t) => ({ owner: t.owner, index: t.index, kind: t.kind, digest: t.digest!, bytes: t.bytes }))
+    .map((t) => ({
+      owner: t.owner, index: t.index, kind: t.kind, digest: t.digest!, bytes: t.bytes,
+      ...(t.kind === 'edit' && report.plainEdit ? { plainEdit: true } : {}),
+    }))
 }
 
 /** Byte parity: equal digests mean equal answers, so a greedy mismatch blocks adoption without keeping either text. */
@@ -619,6 +628,7 @@ export function compareDigests(current: DigestRow[], prior: DigestRow[]): string
     const before = was.get(key(row))
     was.delete(key(row))
     if (!before || before.kind !== row.kind) failures.push('no reference for ' + key(row))
+    else if (Boolean(before.plainEdit) !== Boolean(row.plainEdit)) failures.push('different edit fixture for ' + key(row))
     else if (before.digest !== row.digest) failures.push(`${key(row)} ${before.digest.slice(0, 12)} -> ${row.digest.slice(0, 12)}`)
   }
   for (const missing of was.keys()) failures.push('missing ' + missing)
@@ -636,7 +646,7 @@ export function failedTrial(report: Report, parity: string[] | null): boolean {
 export function printReport(report: Report, parity: string[] | null = null, log: (line: string) => void = console.log): void {
   const ms = (n: number | null) => (n === null ? '-' : `${n.toFixed(0)}`)
   log(
-    `condition=${report.condition} model=${report.model} ctx=${report.ctx} elapsed=${report.elapsedMs.toFixed(0)}ms ` +
+    `condition=${report.condition}${report.plainEdit ? ' plain-edit' : ''} model=${report.model} ctx=${report.ctx} elapsed=${report.elapsedMs.toFixed(0)}ms ` +
       `primed=${report.primedMs.toFixed(0)}ms correct/min=${report.correctPerMinute.toFixed(2)}`,
   )
   for (const t of report.turns)
@@ -662,6 +672,7 @@ export type Cli = {
   expectModel: string
   expectCtx: number
   edit: EditMode
+  plainEdit: boolean
   row: number
   digests?: string
   compare?: string
@@ -683,6 +694,7 @@ export function parseCli(argv: string[]): Cli {
       ctx: { type: 'string' },
       row: { type: 'string' },
       edit: { type: 'string' },
+      'plain-edit': { type: 'boolean' },
       digests: { type: 'string' },
       compare: { type: 'string' },
       json: { type: 'boolean' },
@@ -701,6 +713,7 @@ export function parseCli(argv: string[]): Cli {
     expectModel: values['expect-model']!,
     expectCtx,
     edit,
+    plainEdit: Boolean(values['plain-edit']),
     row,
     digests: values.digests,
     compare: values.compare,
@@ -713,7 +726,7 @@ async function main(): Promise<void> {
   const report = await runScenario(cli.condition, {
     fetch: (url, init) => globalThis.fetch(url, init),
     isolation: { expectModel: cli.expectModel, expectCtx: cli.expectCtx },
-    options: { edit: cli.edit, row: cli.row },
+    options: { edit: cli.edit, row: cli.row, plainEdit: cli.plainEdit },
   })
   let parity: string[] | null = null
   if (cli.compare) {

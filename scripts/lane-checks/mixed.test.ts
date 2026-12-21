@@ -35,7 +35,7 @@ function answerFor(body: any) {
 
 // One fake model server: the isolation probe, then SSE answers derived from the request. It records bodies, never
 // text. `delayFor` lets one owner hold its answer so a later turn on that owner becomes late.
-function fake(o: { wrong?: boolean; empty?: boolean; delayFor?: (owner: string) => number; chunkDelayMs?: number } = {}) {
+function fake(o: { wrong?: boolean; empty?: boolean; exact?: boolean; delayFor?: (owner: string) => number; chunkDelayMs?: number } = {}) {
   const bodies: { owner: string; body: any; url: string }[] = []
   const fetch: Fetch = async (url, init) => {
     if (url === TEST_BASE + '/v1/models')
@@ -50,7 +50,7 @@ function fake(o: { wrong?: boolean; empty?: boolean; delayFor?: (owner: string) 
     const delay = o.delayFor?.(owner) ?? 0
     if (delay) await new Promise((r) => setTimeout(r, delay))
     const words = o.empty ? [] : (o.wrong ? 'wrong answer' : answerFor(body)).split(' ')
-    const parts = [delta(''), ...words.map((w: string) => delta(w + ' ')), line({ choices: [], usage: { prompt_tokens: 12, completion_tokens: words.length, prompt_tokens_details: { cached_tokens: 0 } } }), DONE]
+    const parts = [delta(''), ...words.map((w: string, i) => delta(o.exact && i === words.length - 1 ? w : w + ' ')), line({ choices: [], usage: { prompt_tokens: 12, completion_tokens: words.length, prompt_tokens_details: { cached_tokens: 0 } } }), DONE]
     return new Response(
       new ReadableStream({
         async start(c) {
@@ -171,6 +171,40 @@ test('one stream that failed, or a failed parity check, cannot produce a success
   const bad = await runScenario('mixed', deps(fake({ empty: true }).fetch))
   assert.equal(failedTrial(bad, null), true)
   assert.equal(bad.turns.find(t => t.kind === 'chat')!.readerPhase, 'unknown')
+})
+
+test('the explicit plain edit is a separate fixture with byte-exact output', () => {
+  const cli = parseCli(['--condition', 'mixed', '--expect-model', 'lane-test', '--plain-edit'])
+  assert.equal(cli.plainEdit, true)
+  assert.throws(() => buildScenario('collision', { plainEdit: true }), /plain-edit/)
+  for (const name of ['control', 'short', 'mixed'] as const) {
+    const editor = (plainEdit: boolean) => buildScenario(name, { plainEdit }).stages
+      .flatMap(s => s.owners).find(o => o.owner === 'editor')!.turns
+    const original = editor(false)
+    const plain = editor(true)
+    for (const [i, t] of plain.entries()) {
+      assert.deepEqual(t.messages[0], original[i].messages[0])
+      assert.equal(t.messages.at(-1)!.content, original[i].messages.at(-1)!.content +
+        ' Return plain text without Markdown, backticks, indentation or explanation.')
+      assert.equal(t.check('depth += 2'), true)
+      for (const wrong of ['\x60depth += 2\x60', 'depth += 2\n', ' depth += 2']) assert.equal(t.check(wrong), false)
+    }
+  }
+})
+
+test('plain and original edit controls cannot certify one another even with identical bytes', async () => {
+  const r = await runScenario('short', deps(fake().fetch, { options: { plainEdit: true } }))
+  assert.equal(r.plainEdit, true)
+  assert.equal(failedTrial(r, null), true) // fake adds a trailing space
+  const control = await runScenario('control', deps(fake({ exact: true }).fetch, { options: { plainEdit: true } }))
+  const mixed = await runScenario('mixed', deps(fake({ exact: true }).fetch, { options: { plainEdit: true } }))
+  assert.equal(failedTrial(control, null), false)
+  assert.equal(failedTrial(mixed, compareDigests(digestRows(mixed), digestRows(control))), false)
+  const plain = digestRows(mixed)
+  const original = digestRows({ ...mixed, plainEdit: false })
+  assert.deepEqual(compareDigests(plain, plain), [])
+  assert.equal(compareDigests(plain, original).length, 3)
+  assert.equal(compareDigests(original, plain).length, 3)
 })
 
 test('a correct value embedded in a contradictory or unrelated answer is not an exact fixture match', () => {
