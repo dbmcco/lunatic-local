@@ -30,7 +30,7 @@ Judge lane work by first-word time and smoothness with several agents at once.
   QWEN4_EXACT_VERIFY=1 LUNATIC_MTL_MATH=safe LUNATIC_KEEP_WARM_MS=1000` plus the batch and plain agent lists.
 - Rollback: `runs/lunatic/serve_default.sh v0510` (the previous binary, kept as
   `target/release/lunatic-local.pre-v060`, no decode slices).
-- Every restart resets the soak clock. `PLAN-prod-cutover.md` (primary tree, branch `port/v0511`) is the record; a
+- Every restart resets the soak clock. `PLAN-prod-cutover.md` (repo root, branch `main`) is the record; a
   cron job (`runs/lunatic/wake.sh`, every two hours at :07) runs a pi agent that appends to it and commits there.
   Write each restart into that plan with the exact time from the `=== lunatic start` lines in
   `runs/lunatic/server.log`.
@@ -94,7 +94,7 @@ not declared: the work left before a request can speak (uncached prompt tokens) 
 can speak soonest goes first; a running reader or writer gives way to anyone who is ready; nobody waits past a
 floor. A stated "a person is waiting" survives only as a tie-break. No table of which callers matter.
 
-### 4a. Lane half (this repo, branch `feat/caller-identity`, off `main`)
+### 4a. Lane half (this repo; start a new branch off `main`)
 
 Where things are:
 
@@ -186,7 +186,7 @@ script with a different `LUNATIC_BIN`, and go back with `serve_default.sh prod`.
 ## 6. Standing rules
 
 - Times in ET with the offset. No pushes, PRs or issues without Braydon's word for that one. Nothing deleted without
-  his word (the 17 worktrees under `.worktrees/` included; `slice`, `v060` and `up-main` are merged or pushed).
+  his word (worktrees included; see section 8 for the five that remain and why).
 - Card before build (`essence` skill), a different model challenges the design, tests first, commit in small steps
   on a branch.
 - Never touch ollama. Do not edit under `runs/` beyond the launch script change a task needs; never by hand in the
@@ -207,3 +207,23 @@ script with a different `LUNATIC_BIN`, and go back with `serve_default.sh prod`.
 - Ideas raised and not started: transcript triage as a batch caller on the decisions endpoints
   (`/v1/decisions`, `/v1/systemone`); a small side model for it only if volume demands; local TTS (a second
   process on the same GPU, so it competes with the lane while speaking).
+
+## 8. Git state after the 21 Dec clean-up
+
+- The repo root is on `main`, which is the trunk and what prod is built from. `fork/main` (dbmcco/lunatic-local)
+  is kept current by the wake job. `origin` is upstream (lunaroute/lunatic-local).
+- Merged into `main` and their branches deleted: decode slices, the v0.5.11 and v0.6.0 ports, this card and
+  handoff. Twelve finished worktrees were removed.
+- Worktrees that remain, and why:
+  - `.worktrees/up-main` (`pr/decode-slice`): the open upstream PR #141; keep until it is merged or closed.
+  - `.worktrees/upstream`, `.worktrees/v051`, `.worktrees/u48tiles`: `runs/lunatic/serve_default.sh` rollback
+    variants (ex8v, ex10, ex11 and older) start binaries from their `target/` folders. `v051` also has three
+    uncommitted files.
+  - `.worktrees/slots` (`feat/qwen4-metal-branch-ckpts`): one uncommitted change to `qwen4_prefill.rs` and an
+    untracked test, from an earlier session. Not ours to discard.
+- Local branches kept because their tips are not merged into `main`: the old experiment lines (all on the fork) and
+  three whose tips exist nowhere else (`pr/qwen4-exact-mtp`, `pr/serve-queue-sjf`, `pr/metal-moe-tiles-32`; their
+  content was merged upstream by squash).
+- Older one-off measurement scripts under `runs/lunatic/` still name removed worktrees (`main`, `slots` builds,
+  `upbundle`, `up739`, `pr-a`); they are history, not in use.
+

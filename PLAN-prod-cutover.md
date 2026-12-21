@@ -359,3 +359,17 @@ on `main`'s commit.
 **For Braydon, flagged once, not argued:** an upstream PR is open in his name and he should read it before anyone else
 does.
 
+
+## 20. 21 Dec 11:50 ET (UTC-05:00) - git clean-up, on Braydon's word; S6d is closed
+
+"Let's get all our git and worktrees sorted out, cleaned up and merged where possible." Done without touching the
+lane (prod pid and binary unchanged):
+
+- The repo root is now on **`main`**; `port/v0511` is merged and its local branch deleted. **Wakes: commit to `main`.**
+- Removed twelve finished, clean worktrees: `slice`, `v060`, `identity`, `up510`, `pristine0510`, `pr`, `pr-a`,
+  `pr-b`, `main`, `metal`, `upbundle`, `up739`. Every branch they held is either merged into `main` or still exists
+  as a local branch (and on the fork where the ledger says so). No branch with unmerged work was deleted.
+- Kept: `upstream`, `v051`, `u48tiles` (serve_default.sh rollback variants start binaries from them), `slots`
+  (uncommitted work from an earlier session), `up-main` (open upstream PR #141).
+- **S6d is closed by this; there is nothing left for a wake to prune.** Do not prune the five that remain.
+- What to build next and the current state are in `design/caller-identity/HANDOFF.md`.
