@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "cuda"
-version = "0.5.11"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "gguf"
-version = "0.5.11"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -449,7 +449,7 @@ dependencies = [
 
 [[package]]
 name = "kernels"
-version = "0.5.11"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -498,7 +498,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
 name = "lunatic-asr"
-version = "0.5.11"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "cuda",
@@ -509,14 +509,16 @@ dependencies = [
 
 [[package]]
 name = "lunatic-local"
-version = "0.5.11"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "cuda",
  "gguf",
  "half",
  "kernels",
+ "libc",
  "lunatic-asr",
+ "lunatic-tts",
  "model",
  "quant",
  "serde_json",
@@ -525,6 +527,19 @@ dependencies = [
  "tempfile",
  "tokenizer",
  "tokio",
+ "vk",
+]
+
+[[package]]
+name = "lunatic-tts"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "cuda",
+ "model",
+ "serde_json",
+ "tempfile",
+ "tokenizer",
  "vk",
 ]
 
@@ -576,7 +591,7 @@ dependencies = [
 
 [[package]]
 name = "model"
-version = "0.5.11"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -667,7 +682,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "quant"
-version = "0.5.11"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "gguf",
@@ -776,7 +791,7 @@ dependencies = [
 
 [[package]]
 name = "serve"
-version = "0.5.11"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -814,7 +829,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sidecar"
-version = "0.5.11"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "gguf",
@@ -970,14 +985,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyvec"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
 name = "tokenizer"
-version = "0.5.11"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "fancy-regex",
  "gguf",
  "serde_json",
  "tempfile",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -1018,6 +1040,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
+
+[[package]]
 name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1025,7 +1056,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vk"
-version = "0.5.11"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "ash",

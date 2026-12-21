@@ -14,6 +14,7 @@ pub mod inkling_chat;
 pub mod mistral_chat;
 pub mod qwen4_chat;
 pub mod responses;
+pub mod slice;
 
 #[cfg(feature = "cuda")]
 fn cuda_sample(cfg: &SampleCfg, seed: u64) -> (cuda::CudaSampleCfg, u64) {
@@ -48,7 +49,7 @@ pub enum CudaGraph {
     NemoChonk(Box<cuda::NemoChonkCuda>),
     Glimmer(Box<cuda::GlimmerCuda>),
     NemotronH {
-        runner: Box<cuda::NemotronHCuda>,
+        runner: Box<cuda::NemotronHRunner>,
         use_spec: bool,
     },
     NemotronDecision(Box<cuda::NemotronDecisionCuda>),
@@ -184,7 +185,8 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.prime_prefix(prefix),
             Self::Qwen4Hf(r) => r.prime_prefix(prefix),
-            Self::Qwen4HfTp2(_) | Self::NemotronDecision(_) => Ok(0),
+            Self::Qwen4HfTp2(r) => r.prime_prefix(prefix),
+            Self::NemotronDecision(_) => Ok(0),
             Self::NemoChonk(r) => r.prime_prefix(prefix),
             Self::Glimmer(r) => r.prime_prefix(prefix),
             Self::NemotronH { runner, .. } => runner.prime_prefix(prefix, true),
@@ -194,7 +196,8 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.last_prefix_hit(),
             Self::Qwen4Hf(r) => r.last_prefix_hit(),
-            Self::Qwen4HfTp2(_) | Self::NemotronDecision(_) => 0,
+            Self::Qwen4HfTp2(r) => r.last_prefix_hit(),
+            Self::NemotronDecision(_) => 0,
             Self::NemoChonk(r) => r.last_prefix_hit(),
             Self::Glimmer(r) => r.last_prefix_hit(),
             Self::NemotronH { runner, .. } => runner.last_prefix_hit,
@@ -224,10 +227,7 @@ impl CudaGraph {
                 .chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, shadow_views, sink)
                 .map(|(_, st)| st),
             Self::Qwen4Hf(r) => r.chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, sink),
-            Self::Qwen4HfTp2(r) => {
-                r.reset()?;
-                r.generate_stream(ids, max_new, sample, sink)
-            }
+            Self::Qwen4HfTp2(r) => r.chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, sink),
             Self::NemoChonk(r) => r.chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, sink),
             Self::Glimmer(r) => r
                 .chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, shadow_views, sink)
@@ -266,7 +266,7 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.eval_logits(ids),
             Self::Qwen4Hf(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
-            Self::Qwen4HfTp2(r) => r.eval_logits(ids).map(|v| (v, 0)),
+            Self::Qwen4HfTp2(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
             Self::NemoChonk(r) => r.eval_logits(ids).map(|v| (v, r.last_prefix_hit())),
             Self::Glimmer(r) => r.eval_logits(ids),
             Self::NemotronH { runner, .. } => runner.eval_logits(ids),
@@ -395,6 +395,8 @@ pub enum ModelGraph {
     NemotronH(Box<model::nemotron_h_gpu::NemotronHGpu>, bool),
     #[cfg(target_os = "macos")]
     Glimmer(Box<model::glimmer::Glimmer>),
+    #[cfg(target_os = "macos")]
+    NemoChonk(Box<model::nemochonk::NemoChonkMetal>),
     Inkling(model::inkling_gpu::InklingGpu, Option<model::dspark_gpu::DsparkGpu>),
     NemotronDecision {
         engine: Box<model::nemotron_decision_gpu::NemotronDecisionGpu>,
@@ -411,7 +413,7 @@ pub enum Backend {
         vision: Option<Mutex<VisionSlot>>,
         gpu: vk::Gpu,
         sc: Option<sidecar::Sidecar>,
-        g: gguf::Gguf,
+        g: Option<gguf::Gguf>,
     },
     #[cfg(feature = "cuda")]
     Cuda {
@@ -781,6 +783,59 @@ impl Engine {
     ) -> Result<Self> {
         let _ = (mmproj_path, no_mmproj);
         if model.is_dir() {
+            #[cfg(all(feature = "vulkan", target_os = "macos"))]
+            if model::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model) {
+                anyhow::ensure!(tp_size == 1 && mmproj_path.is_none(), "native NemoChonk Metal is single-GPU text only");
+                if let Ok(raw) = std::env::var("LUNATIC_SLOTS") {
+                    if let Ok(n) = raw.parse::<usize>() {
+                        anyhow::ensure!(n <= 1, "native NemoChonk Metal supports only 1 slot (got LUNATIC_SLOTS={n})");
+                    }
+                }
+                let tok = Arc::new(Tokenizer::from_hf_dir(model)?);
+                let extra_stops = tok.extra_stops().to_vec();
+                let model_name = model
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("NemoChonk-Nano-95B-A7B-Preview")
+                    .to_string();
+                let eff_chunk = chunk.unwrap_or(512);
+                let mut opts = model::nemochonk::NemoChonkMetalOpts::default();
+                if bf16 {
+                    opts.fp8_weights = false;
+                }
+                if kv_bf16 {
+                    opts.kv_fp8 = false;
+                }
+                if n_draft == 0 {
+                    opts.load_mtp = false;
+                }
+                let gpu = vk::Gpu::new()?;
+                let mut engine = model::nemochonk::NemoChonkMetal::open(
+                    model,
+                    ctx as usize,
+                    eff_chunk,
+                    opts,
+                )?;
+                if n_draft == usize::MAX {
+                    engine.set_mtp_depth(None);
+                } else if n_draft > 0 {
+                    engine.set_mtp_depth(Some(n_draft.min(3)));
+                }
+                let max_model_len = engine.slot_ctx_cap() as u32;
+                return Ok(Self {
+                    backend: Backend::Vulkan {
+                        graph: ModelGraph::NemoChonk(Box::new(engine)),
+                        vision: None,
+                        gpu,
+                        sc: None,
+                        g: None,
+                    },
+                    tok,
+                    model_name,
+                    max_model_len,
+                    extra_stops,
+                });
+            }
             #[cfg(feature = "cuda")]
             {
                 let tok = Arc::new(Tokenizer::from_hf_dir(model)?);
@@ -1011,15 +1066,30 @@ impl Engine {
                         None
                     };
                     let eff_chunk = chunk.unwrap_or(512);
-                    let nh = cuda::NemotronHCuda::open_default(
-                        &g,
-                        &sc,
-                        ctx as usize,
-                        eff_chunk,
-                        ext_mtp_loaded.as_ref().map(|(mg, msc)| (mg, msc)),
-                        use_spec,
-                        first_cuda_device_ordinal(devices_spec),
-                    )?;
+                    let nh = if tp_size > 1 {
+                        anyhow::ensure!(tp_size == 2, "Nemotron-H CUDA supports --tp 1 or --tp 2, got --tp {tp_size}");
+                        let devs = cuda::tp::resolve_tp_devices(2, devices_spec)?;
+                        let devs: [cuda::runtime::Device; 2] = devs.try_into().map_err(|_| anyhow::anyhow!("--tp 2 requires 2 CUDA devices"))?;
+                        cuda::NemotronHRunner::open_tp2(
+                            devs,
+                            &g,
+                            &sc,
+                            ctx as usize,
+                            eff_chunk,
+                            ext_mtp_loaded.as_ref().map(|(mg, msc)| (mg, msc)),
+                            use_spec,
+                        )?
+                    } else {
+                        cuda::NemotronHRunner::open_default(
+                            &g,
+                            &sc,
+                            ctx as usize,
+                            eff_chunk,
+                            ext_mtp_loaded.as_ref().map(|(mg, msc)| (mg, msc)),
+                            use_spec,
+                            first_cuda_device_ordinal(devices_spec),
+                        )?
+                    };
                     let mut extra_stops = Vec::new();
                     if let Ok(v) = tok.encode("<|im_end|>") {
                         if v.len() == 1 {
@@ -1096,7 +1166,7 @@ impl Engine {
                     } else {
                         cuda::glimmer::GLIMMER_DEFAULT_CHUNK_STD
                     };
-                    let gl = cuda::GlimmerCuda::open_default(
+                    let gl = cuda::GlimmerCuda::open_with_tp(
                         &g,
                         &sc,
                         ctx as usize,
@@ -1104,7 +1174,8 @@ impl Engine {
                         kv_bf16,
                         df_loaded.as_ref().map(|(dg, dsc)| (dg, dsc)),
                         n_draft,
-                        first_cuda_device_ordinal(devices_spec),
+                        tp_size,
+                        devices_spec,
                     )?;
                     let extra_stops = ["<|eot|>", "<|eom|>"]
                         .iter()
@@ -1133,7 +1204,7 @@ impl Engine {
                     let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(pp_size, tp_size, devices_spec);
                     let def_qsc_chunk = cuda::runtime::default_prefill_chunk(tp_size, vram0);
                     let runner = if is_qwen4 {
-                        let df_cand = if n_draft > 0 && tp_size == 1 && pp_size == 1 {
+                        let df_cand = if n_draft > 0 && matches!(tp_size, 1 | 2) && pp_size == 1 {
                             cuda::dflash::discover_dflash_gguf(model, draft_path)
                         } else {
                             None
@@ -1294,7 +1365,7 @@ impl Engine {
                     let extra_stops = ["<|eot|>", "<|eom|>"].iter().filter_map(|s| tok.special_id(s)).collect();
                     let graph = ModelGraph::Glimmer(Box::new(glimmer));
                     let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
-                    return Ok(Self { backend: Backend::Vulkan { graph, vision: None, gpu, sc: None, g }, tok, model_name, max_model_len: ctx, extra_stops });
+                    return Ok(Self { backend: Backend::Vulkan { graph, vision: None, gpu, sc: None, g: Some(g) }, tok, model_name, max_model_len: ctx, extra_stops });
                 }
             }
             let sc = sidecar::Sidecar::open(&model.with_extension("qsc"))?;
@@ -1376,6 +1447,9 @@ impl Engine {
                 )?;
                 if chunk.is_some() {
                     q4.set_prefill_chunk_cap(chunk);
+                }
+                if slots == 1 {
+                    q4.enable_auto_history_banks(&gpu, 6)?;
                 }
                 let final_nd = if q4.dflash2.is_some() {
                     q4.dflash2.as_ref().unwrap().cfg.block_size - 1
@@ -1550,7 +1624,7 @@ impl Engine {
                     #[cfg(not(target_os = "macos"))]
                     ModelGraph::GlimmerVk(..) => 0,
                     #[cfg(target_os = "macos")]
-                    ModelGraph::Glimmer(_) => 0,
+                    ModelGraph::Glimmer(_) | ModelGraph::NemoChonk(_) => 0,
                 };
                 if cfg!(target_os = "macos") {
                     // Lazy UMA vision residency: validate header & `proj_dim` now (<1 ms, 0 MB GPU wired memory),
@@ -1630,7 +1704,7 @@ impl Engine {
             };
             let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
             return Ok(Self {
-                backend: Backend::Vulkan { g, sc: Some(sc), gpu, graph, vision },
+                backend: Backend::Vulkan { g: Some(g), sc: Some(sc), gpu, graph, vision },
                 tok,
                 model_name,
                 max_model_len: ctx,
@@ -1684,6 +1758,9 @@ impl Engine {
                         let kv = if gl.is_kv_q8() { "+kv_q8" } else { "" };
                         return format!("{rt} (glimmer/{spec}{kv})");
                     }
+                    if let ModelGraph::NemoChonk(nc) = graph {
+                        return nc.backend_summary();
+                    }
                     return rt.into();
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -1725,6 +1802,8 @@ impl Engine {
                 ModelGraph::NemotronH(nh, use_mtp) => *use_mtp && nh.has_mtp(),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(gl) => gl.has_draft(),
+                #[cfg(target_os = "macos")]
+                ModelGraph::NemoChonk(nc) => nc.has_draft(),
                 ModelGraph::Inkling(_, ds) => ds.is_some(),
             },
             #[cfg(feature = "cuda")]
@@ -1737,7 +1816,11 @@ impl Engine {
     pub fn kv_fp8(&self) -> bool {
         match &self.backend {
             #[cfg(feature = "vulkan")]
-            Backend::Vulkan { .. } => false,
+            Backend::Vulkan { graph, .. } => match graph {
+                #[cfg(target_os = "macos")]
+                ModelGraph::NemoChonk(nc) => nc.kv_fp8(),
+                _ => false,
+            },
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph: r, .. } => r.kv_fp8(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
@@ -2023,12 +2106,14 @@ impl Engine {
         match &mut self.backend {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { g, gpu, graph, .. } => match graph {
-                ModelGraph::Qwen(_, qg) => qg.eval_logits_mm(gpu, g, &segs),
-                ModelGraph::Qwen35Metal(qm) => qm.dec.eval_logits_mm(gpu, g, &segs),
+                ModelGraph::Qwen(_, qg) => qg.eval_logits_mm(gpu, g.as_ref().expect("gguf"), &segs),
+                ModelGraph::Qwen35Metal(qm) => qm.dec.eval_logits_mm(gpu, g.as_ref().expect("gguf"), &segs),
                 ModelGraph::Qwen35(q35, _) => q35.eval_logits_mm(gpu, &segs),
                 ModelGraph::Qwen4(q4, _) => q4.eval_logits_mm(gpu, &segs),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
+                #[cfg(target_os = "macos")]
+                ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
                 ModelGraph::Inkling(ig, _) => ig.eval_logits_mm(gpu, &segs),
@@ -2072,15 +2157,17 @@ impl Engine {
         match &mut self.backend {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { g, gpu, graph, .. } => match graph {
-                ModelGraph::Qwen(_, qg) => qg.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|v| v.len()),
-                ModelGraph::Qwen35Metal(qm) => qm.dec.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|v| v.len()),
+                ModelGraph::Qwen(_, qg) => qg.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),
+                ModelGraph::Qwen35Metal(qm) => qm.dec.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),
                 ModelGraph::Qwen35(q35, _) => q35.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                 ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
+                #[cfg(target_os = "macos")]
+                ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
-                ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g, &segs, max_new, sample, sink).map(|v| v.len()),
+                ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),
                 ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
                 ModelGraph::NemotronH(..) => anyhow::bail!("Nemotron-H is text-only and does not support vision"),
                 ModelGraph::NemotronDecision { .. } => {
@@ -2108,14 +2195,16 @@ impl Engine {
         match &mut self.backend {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { g, gpu, graph, .. } => match graph {
-                ModelGraph::Qwen35Metal(qm) => qm.prime_prefix(gpu, g, prefix),
+                ModelGraph::Qwen35Metal(qm) => qm.prime_prefix(gpu, g.as_ref().expect("gguf"), prefix),
                 ModelGraph::Qwen35(q35, _) => q35.prime_prefix(gpu, prefix),
                 ModelGraph::Qwen4(q4, _) => q4.prime_prefix(gpu, prefix),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(gl) => gl.prime_prefix(gpu, prefix),
+                #[cfg(target_os = "macos")]
+                ModelGraph::NemoChonk(nc) => nc.prime_prefix(prefix),
                 ModelGraph::Flint(fl) => fl.prime_prefix(gpu, prefix),
                 ModelGraph::NemotronH(nh, _) => nh.prime_prefix(gpu, prefix, true),
-                ModelGraph::Inkling(ig, dspark) => ig.prime_prefix(gpu, g, prefix, dspark.as_mut()),
+                ModelGraph::Inkling(ig, dspark) => ig.prime_prefix(gpu, g.as_ref().expect("gguf"), prefix, dspark.as_mut()),
                 _ => Ok(0),
             },
             #[cfg(feature = "cuda")]
@@ -2132,17 +2221,22 @@ impl Engine {
         match &mut self.backend {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { g, gpu, graph, .. } => match graph {
-                ModelGraph::Qwen(_, qg) => qg.eval_logits(gpu, g, ids),
-                ModelGraph::Qwen35Metal(qm) => qm.eval_logits(gpu, g, ids),
+                ModelGraph::Qwen(_, qg) => qg.eval_logits(gpu, g.as_ref().expect("gguf"), ids),
+                ModelGraph::Qwen35Metal(qm) => qm.eval_logits(gpu, g.as_ref().expect("gguf"), ids),
                 ModelGraph::Qwen35(q35, _) => q35.eval_logits(gpu, ids),
                 ModelGraph::Qwen4(q4, _) => q4.eval_logits(gpu, ids),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(gl) => gl.eval_logits(gpu, ids),
+                #[cfg(target_os = "macos")]
+                ModelGraph::NemoChonk(nc) => {
+                    let logits = nc.eval_logits(ids)?;
+                    Ok((logits, nc.last_prefix_hit()))
+                }
                 ModelGraph::Flint(fl) => fl.eval_logits(gpu, ids),
                 #[cfg(not(target_os = "macos"))]
-                ModelGraph::GlimmerVk(gl, _) => Ok((gl.eval_logits(g, gpu, ids)?, 0)),
+                ModelGraph::GlimmerVk(gl, _) => Ok((gl.eval_logits(g.as_ref().expect("gguf"), gpu, ids)?, 0)),
                 ModelGraph::NemotronH(nh, _) => nh.eval_logits(gpu, ids),
-                ModelGraph::Inkling(ig, _) => ig.eval_logits(gpu, g, ids),
+                ModelGraph::Inkling(ig, _) => ig.eval_logits(gpu, g.as_ref().expect("gguf"), ids),
                 ModelGraph::NemotronDecision { .. } => {
                     anyhow::bail!("model is a decision-only model and does not support next-token generation")
                 }
@@ -2167,15 +2261,17 @@ impl Engine {
             match graph {
                 ModelGraph::Qwen4(q4, _) => return q4.eval_logits_batch(gpu, prefix, suffixes),
                 ModelGraph::Qwen35(q35, _) => return q35.eval_logits_batch(gpu, prefix, suffixes),
-                ModelGraph::Qwen35Metal(qm) => return qm.eval_logits_batch(gpu, g, prefix, suffixes),
+                ModelGraph::Qwen35Metal(qm) => return qm.eval_logits_batch(gpu, g.as_ref().expect("gguf"), prefix, suffixes),
                 ModelGraph::Flint(fl) => return fl.eval_logits_batch(gpu, prefix, suffixes),
-                ModelGraph::Inkling(ig, _) => return ig.eval_logits_batch(gpu, g, prefix, suffixes),
+                ModelGraph::Inkling(ig, _) => return ig.eval_logits_batch(gpu, g.as_ref().expect("gguf"), prefix, suffixes),
                 ModelGraph::NemotronH(nh, _) => return nh.eval_logits_batch(gpu, prefix, suffixes),
                 ModelGraph::NemotronDecision { .. } | ModelGraph::Qwen(_, _) => {}
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(..) => {} // sequential fallback below
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(gl) => return gl.eval_logits_batch(gpu, prefix, suffixes),
+                #[cfg(target_os = "macos")]
+                ModelGraph::NemoChonk(_) => {} // sequential fallback below (prefix cache reuses common prefix)
             }
         }
         #[cfg(feature = "cuda")]
@@ -2281,12 +2377,12 @@ impl Engine {
                         ModelGraph::Qwen(_, qg) => {
                             qg.reset_state(gpu)?;
                             qg.reset_draft_kv(gpu)?;
-                            let _ = qg.mtp_generate_stream(gpu, g, ids, max_new, sample, &mut s)?;
+                            let _ = qg.mtp_generate_stream(gpu, g.as_ref().expect("gguf"), ids, max_new, sample, &mut s)?;
                         }
                         ModelGraph::Qwen35Metal(qm) => {
                             let (_, c_tok) = qm.generate_stream(
                                 gpu,
-                                g,
+                                g.as_ref().expect("gguf"),
                                 ids,
                                 max_new,
                                 sample,
@@ -2316,10 +2412,10 @@ impl Engine {
                             if *nd > 0 && (q35.has_dflash() || (greedy && q35.has_mtp))
                                 && (greedy || sample_draft) && !cfg!(target_os = "macos") && gpu.coopmat.f16_m == 16
                                 && std::env::var("LUNATIC_SPEC_AUTO").as_deref() == Ok("1") {
-                                q35.generate_adaptive(gpu, g, ids, max_new, *nd, sample, &mut s)?;
+                                q35.generate_adaptive(gpu, g.as_ref().expect("gguf"), ids, max_new, *nd, sample, &mut s)?;
                                 cached = q35.last_prefix_hit;
                             } else if q35.has_dflash() && (greedy || sample_draft) {
-                                q35.generate_dflash(gpu, g, ids, max_new, *nd, sample, &mut s)?;
+                                q35.generate_dflash(gpu, g.as_ref().expect("gguf"), ids, max_new, *nd, sample, &mut s)?;
                                 cached = q35.last_prefix_hit;
                             } else {
                                 let use_mtp = greedy && q35.has_mtp && *nd > 0;
@@ -2368,6 +2464,24 @@ impl Engine {
                         ModelGraph::Glimmer(gl) => {
                             cached = gl.generate_with_views(gpu, ids, max_new, sample, prediction_tokens, shadow_views, &mut s)?;
                         }
+                        #[cfg(target_os = "macos")]
+                        ModelGraph::NemoChonk(nc) => {
+                            let nsc = sample.map(|(sc, seed)| {
+                                (
+                                    model::nemochonk::NemoSampleCfg {
+                                        temp: sc.temp,
+                                        top_p: sc.top_p,
+                                        top_k: sc.top_k as usize,
+                                        min_p: sc.min_p,
+                                        rep_penalty: 1.0,
+                                    },
+                                    seed,
+                                )
+                            });
+                            let sref = nsc.as_ref().map(|(c, seed)| (c, *seed));
+                            let st = nc.chat_stream_with_prediction(ids, max_new, sref, prediction_tokens, &mut s)?;
+                            cached = st.cached_tokens;
+                        }
                         ModelGraph::Flint(fl) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
                             if greedy && model::flint_gpu::FlintGpu::suffix_enabled(gpu) {
@@ -2392,7 +2506,7 @@ impl Engine {
                         #[cfg(not(target_os = "macos"))]
                         ModelGraph::GlimmerVk(gl, df2) => {
                             let sc_ref = sc.as_ref().expect("GlimmerVk requires sidecar");
-                            let _ = gl.generate_stream(g, sc_ref, gpu, df2.as_mut(), ids, max_new, sample, &mut s)?;
+                            let _ = gl.generate_stream(g.as_ref().expect("gguf"), sc_ref, gpu, df2.as_mut(), ids, max_new, sample, &mut s)?;
                         }
                         ModelGraph::NemotronH(nh, use_mtp) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
@@ -2410,9 +2524,9 @@ impl Engine {
                             // DSpark serves both greedy (argmax verify) and T > 0 (exact
                             // Leviathan/Chen rejection sampling) when the draft is present.
                             if let Some(ds) = dspark.as_mut() {
-                                let _ = ig.generate_stream_spec(gpu, g, ds, ids, max_new, sample, &mut s)?;
+                                let _ = ig.generate_stream_spec(gpu, g.as_ref().expect("gguf"), ds, ids, max_new, sample, &mut s)?;
                             } else {
-                                let _ = ig.generate_stream(gpu, g, ids, max_new, sample, &mut s)?;
+                                let _ = ig.generate_stream(gpu, g.as_ref().expect("gguf"), ids, max_new, sample, &mut s)?;
                             }
                             cached = ig.last_prefix_len();
                         }
@@ -2713,6 +2827,8 @@ pub struct QueuedGenReq {
     /// The prompt tokens already cached when this turn first ran. Kept across a prefill yield, so the done
     /// line reports the first segment rather than the resume restore.
     pub first_cached: Option<usize>,
+    /// Set once the request has stepped aside mid-answer (`LUNATIC_DECODE_SLICE`): what its earlier segments did.
+    pub slice: Option<slice::SliceCarry>,
 }
 
 /// Reserve complete KV ranges before dequeueing. Never skip an incompatible
@@ -2826,7 +2942,7 @@ fn hunyuan_metal_translation() -> Result<()> {
         inputs[7].1 = 4;
         let mut run = |inputs: &[(&[u32], usize)]| -> Result<Vec<Vec<u32>>> {
             let mut results = vec![Vec::new(); inputs.len()];
-            qm.translate_batch(gpu, g, inputs, |i, t| {
+            qm.translate_batch(gpu, g.as_ref().expect("gguf"), inputs, |i, t| {
                 results[i].push(t);
                 results[i].len() < 9
             })?;
@@ -2942,13 +3058,76 @@ fn prune_gone(q: &mut std::collections::VecDeque<QueuedGenReq>) -> Vec<(String, 
     gone
 }
 
+/// A queued request's identity while it waits: its cancel flag's address, which is unique for as long as it is queued.
+fn waiter_key(r: &QueuedGenReq) -> usize {
+    Arc::as_ptr(&r.cancel) as usize
+}
+
+/// The queue as a writer sees it at a slice boundary.
+fn slice_waiters(
+    queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>,
+    cold: &Mutex<std::collections::HashSet<usize>>,
+) -> Vec<slice::Waiter> {
+    let cold = cold.lock().unwrap();
+    queue
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| !r.tx.is_closed() && !r.cancel.load(std::sync::atomic::Ordering::Acquire))
+        .map(|r| slice::Waiter {
+            batch: r.batch,
+            image: r.mm.is_some(),
+            cold: cold.contains(&waiter_key(r)),
+            spoken: r.slice.is_some(),
+        })
+        .collect()
+}
+
 /// Pop the next live request: drops already-cancelled/disconnected entries first (one `dropped` line each), then pops the front (FIFO)
 /// or under `sjf` the one with the least uncached prefill (honoring `LUNATIC_QUEUE_MAX_WAIT_SECS` if set).
 /// Multimodal requests keep FIFO order when at the front and rank last behind text requests otherwise.
-fn pop_next(eng: &Engine, queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>, sjf: bool) -> Option<QueuedGenReq> {
+fn pop_next(
+    eng: &Engine,
+    queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>,
+    sjf: bool,
+    cold: &Mutex<std::collections::HashSet<usize>>,
+) -> Option<QueuedGenReq> {
     let mut q = queue.lock().unwrap();
     for (agent, n) in prune_gone(&mut q) {
         eprintln!("{}", dropped_line(unix_ms(), &agent, n));
+    }
+    if slice::slice_tokens() > 0 {
+        // Under decode slices the ready request that has waited longest goes next, so writers rotate; and the
+        // writer learns here which waiters cannot speak soon, so it does not step aside for them again.
+        // A writer that stepped aside is owed its turn: it is ready by construction (its answer so far is parked).
+        let uncached: Vec<usize> = q
+            .iter()
+            .map(|r| match (&r.slice, &r.mm) {
+                (Some(_), _) => 0,
+                (None, Some(_)) => usize::MAX,
+                (None, None) => eng.uncached_tokens(&r.ids),
+            })
+            .collect();
+        let batch: Vec<bool> = q.iter().map(|r| r.batch).collect();
+        let state: Vec<slice::Queued> = q
+            .iter()
+            .map(|r| match &r.slice {
+                None => slice::Queued::New,
+                Some(c) if c.hold => slice::Queued::Hold,
+                Some(_) => slice::Queued::Parked,
+            })
+            .collect();
+        let pick = slice::pick_ready(&batch, &uncached, &state);
+        *cold.lock().unwrap() = q
+            .iter()
+            .zip(&uncached)
+            .enumerate()
+            .filter(|(i, (_, u))| Some(*i) != pick && **u > slice::READY_TOKENS)
+            .map(|(_, (r, _))| waiter_key(r))
+            .collect();
+        if let Some(i) = pick {
+            return q.remove(i);
+        }
     }
     if q.len() < 2 {
         return q.pop_front();
@@ -2986,6 +3165,7 @@ pub fn drain_generation_queue(
     #[allow(unused_variables)] yield_probe: Option<model::qwen4_gpu::YieldProbe>,
     #[allow(unused_variables)] interactive_probe: Option<model::qwen4_gpu::YieldProbe>,
 ) {
+    let slice_cold = Mutex::new(std::collections::HashSet::new());
     loop {
         // Brief coalescing window when idle so simultaneous client bursts (c4/c8/c32) batch together
         let init_len = { queue.lock().unwrap().len() };
@@ -3056,7 +3236,7 @@ pub fn drain_generation_queue(
                         ((std::mem::take(&mut r.ids), r.max_new), Some((r, None, 0usize)))
                     }).unzip();
                     let inputs: Vec<_> = prompts.iter().map(|(ids, limit)| (ids.as_slice(), *limit)).collect();
-                    let res = qm.translate_batch(gpu, g, &inputs, |i, t| {
+                    let res = qm.translate_batch(gpu, g.as_ref().expect("gguf"), &inputs, |i, t| {
                         let Some((r, first, count)) = &mut live[i] else { return false };
                         let mut gone = r.tx.is_closed() || r.cancel.load(std::sync::atomic::Ordering::Acquire);
                         if !gone && !r.stops.contains(&t) {
@@ -3106,7 +3286,29 @@ pub fn drain_generation_queue(
             break;
         }
         if front_is_mm || max_slots <= 1 || (q_len == 1 && !front_is_sampled_cuda) {
-            let Some(mut item) = pop_next(&eng, queue, queue_policy_sjf() && !front_is_mm) else { continue };
+            // A request that left while parked gives its pin back, like one that runs now (below).
+            #[cfg(feature = "vulkan")]
+            if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+                for r in queue.lock().unwrap().iter() {
+                    if (r.slice.is_some() || r.first_cached.is_some())
+                        && (r.tx.is_closed() || r.cancel.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        q4.release_park(&r.ids);
+                    }
+                }
+            }
+            let Some(mut item) = pop_next(&eng, queue, queue_policy_sjf() && !front_is_mm, &slice_cold) else { continue };
+            // A parked request runs (or is dropped) now: its yield point may go. Only a Qwen4 engine with room to
+            // park one more can let this request step aside.
+            #[cfg(feature = "vulkan")]
+            let can_park = if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+                q4.release_park(&item.ids);
+                q4.can_park()
+            } else {
+                false
+            };
+            #[cfg(not(feature = "vulkan"))]
+            let can_park = false;
             if item.tx.is_closed() || item.cancel.load(std::sync::atomic::Ordering::Acquire) {
                 eprintln!("{}", dropped_line(unix_ms(), &item.agent, item.ids.len()));
                 continue;
@@ -3213,6 +3415,12 @@ pub fn drain_generation_queue(
             let t_run = std::time::Instant::now();
             let mut first_tok: Option<u128> = None;
             let mut n_gen = 0usize;
+            // Decode slices: once this segment has written a slice, step aside for a waiter that can speak soon.
+            // The tokens written so far join the prompt and the request rejoins the queue (below).
+            let slice_q = if can_park && !item.slice.is_some_and(|c| c.hold) { slice::slice_tokens() } else { 0 };
+            let (seg_max, writer_batch) = (item.max_new, item.batch);
+            let mut seg: Vec<u32> = Vec::new();
+            let mut stepped_aside = false;
             let res = eng.chat_tokens_with_opts(
                 &item.ids,
                 item.max_new,
@@ -3228,6 +3436,16 @@ pub fn drain_generation_queue(
                     if tx.send(t).is_err() {
                         cancel.store(true, std::sync::atomic::Ordering::Release);
                         return false;
+                    }
+                    if slice_q > 0 {
+                        seg.push(t);
+                        if seg.len() < seg_max
+                            && seg.len() >= slice::first_words_after(slice_q)
+                            && slice::steps_aside(writer_batch, seg.len(), slice_q, &slice_waiters(queue, &slice_cold))
+                        {
+                            stepped_aside = true;
+                            return false;
+                        }
                     }
                     true
                 },
@@ -3261,18 +3479,63 @@ pub fn drain_generation_queue(
                 continue;
             }
             let gone = been_gone;
-            if let Some(p) = &item.prompt_out {
-                p.store(item.ids.len(), std::sync::atomic::Ordering::Release);
+            // This segment's place in the whole request: a first-token time counted from the first segment's start.
+            let seg_first = |carry: &slice::SliceCarry| {
+                carry.first_ms.or(first_tok.map(|ms| ms + t_run.saturating_duration_since(carry.started).as_millis()))
+            };
+            if stepped_aside && res.is_ok() && !gone {
+                let prompt_len = item.ids.len();
+                // Park it: the engine pins the answer so far. Without that acknowledgement the request goes straight
+                // back on while its live state is still in place.
+                #[cfg(feature = "vulkan")]
+                let parked = match &mut eng.backend {
+                    Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } => q4.park_turn_end().is_some(),
+                    _ => false,
+                };
+                #[cfg(not(feature = "vulkan"))]
+                let parked = false;
+                let carry = item.slice.get_or_insert(slice::SliceCarry {
+                    prompt_len,
+                    started: t_run,
+                    first_ms: None,
+                    written: 0,
+                    slices: 0,
+                    hold: false,
+                });
+                carry.first_ms = seg_first(carry);
+                carry.written += n_gen;
+                carry.slices += 1;
+                carry.hold = !parked;
+                item.ids.extend_from_slice(&seg);
+                item.max_new -= seg.len();
+                // A sampled answer resumes on a fresh stream of draws, not a replay of the segment before.
+                if let Some((_, seed)) = item.sample.as_mut() {
+                    *seed = seed.wrapping_add(1);
+                }
+                queue.lock().unwrap().push_back(item);
+                continue;
             }
             let cached = res.as_ref().map(|(_, c)| *c).unwrap_or(0);
+            // A sliced request reports as one: its own prompt, its first segment's cache hit and first token, and
+            // everything it wrote, over the wall time from its first segment's start.
+            let (prompt_len, first_ms, written, total_ms) = match &item.slice {
+                Some(c) => (c.prompt_len, seg_first(c), c.written + n_gen, c.started.elapsed().as_millis()),
+                None => (item.ids.len(), first_tok, n_gen, t_run.elapsed().as_millis()),
+            };
+            if let Some(p) = &item.prompt_out {
+                p.store(prompt_len, std::sync::atomic::Ordering::Release);
+            }
             if let Err(ref e) = res {
                 eprintln!("lunatic: generation failed: {e:#}");
                 exit_if_device_lost(e);
             }
-            eprintln!("{}", done_line(unix_ms(), &item.agent, item.ids.len(), item.first_cached.unwrap_or(cached), first_tok, n_gen, t_run.elapsed().as_millis(), gone));
+            if let Some(c) = &item.slice {
+                eprintln!("lunatic: sliced {} agent={} slices={}", unix_ms(), item.agent, c.slices);
+            }
+            eprintln!("{}", done_line(unix_ms(), &item.agent, prompt_len, item.first_cached.unwrap_or(cached), first_ms, written, total_ms, gone));
             if res.is_ok() {
                 if let Some(ref c_out) = item.cached_out {
-                    c_out.store(cached, std::sync::atomic::Ordering::Release);
+                    c_out.store(if item.slice.is_some() { item.first_cached.unwrap_or(cached) } else { cached }, std::sync::atomic::Ordering::Release);
                 }
             }
             #[cfg(feature = "vulkan")]
@@ -3589,6 +3852,7 @@ mod queue_order_tests {
             agent: agent.into(),
             batch: false,
             first_cached: None,
+            slice: None,
         };
         (r, rx)
     }

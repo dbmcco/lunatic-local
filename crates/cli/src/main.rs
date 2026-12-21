@@ -31,10 +31,11 @@ fn open_or_build(g: &gguf::Gguf, align: u64) -> Result<sidecar::Sidecar> {
 fn usage() -> ! {
     eprintln!(
         "usage:
-  lunatic-local probe [--ctx N] [--slots N] [--type llm|asr] [--all] [--json]
-  lunatic-local catalog [--hardware <id>] [--type llm|asr] [--model <name>] [--all-quants] [--json]
+  lunatic-local probe [--ctx N] [--slots N] [--type llm|asr|tts] [--all] [--json]
+  lunatic-local catalog [--hardware <id>] [--type llm|asr|tts] [--model <name>] [--all-quants] [--json]
   lunatic-local serve <model.gguf | ckpt_dir> [--host <ip>] [--port N] [--ctx N] [--slots N] [--reasoning-effort <level>] ...
   lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--mode verbatim|clean] [--quant q4_1|...] [--device N|cpu]
+  lunatic-local speak <tts_model_dir> [<text>] [--out out.wav] [--voice <name>] [--ref-audio <wav>] [--lang auto|english|...] [--quant q8_0|f16] [--seed N] [--stdin-jsonl]
   lunatic-local info <model.gguf | nemochonk_dir> [--ctx N] [--slots N] [--tp 1|2|4]
   lunatic-local sidecar build <model.gguf> [--align N]
   lunatic-local bench <model.gguf> [--iters N]
@@ -142,12 +143,17 @@ fn main() -> Result<()> {
         Some("info") => {
             let model = Path::new(positional.get(1).context("model path required")?);
             if model.is_dir() {
-                #[cfg(feature = "cuda")]
-                if cuda::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model) {
-                    let cfg = cuda::nemochonk_config::NemoChonkConfig::from_dir(model)?;
+                if model::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model) {
+                    let cfg = model::nemochonk_config::NemoChonkConfig::from_dir(model)?;
                     let ctx = flag("--ctx", 131_072) as usize;
                     let slots = flag("--slots", 1) as usize;
+                    anyhow::ensure!(
+                        slots == 1,
+                        "native NemoChonk supports only 1 slot (got --slots {slots})"
+                    );
+                    let chunk = flag_opt("--chunk").map(|c| c as usize).unwrap_or(512);
                     let mut heap_gib = lunatic_local::budget::LIMIT_GIB;
+                    #[cfg(feature = "cuda")]
                     if let Ok(dev) = cuda::runtime::Device::get(0) {
                         if let Ok(total) = dev.total_mem() {
                             let gib = total as f64 / (1u64 << 30) as f64;
@@ -156,36 +162,59 @@ fn main() -> Result<()> {
                             }
                         }
                     }
-                    // Weights footprint after BF16/qscale -> 1x32 MXFP8 conversion (~51.93 GiB on 95B w/ MTP)
-                    let st = cuda::safetensors::Safetensors::open_dir(model)?;
-                    let _ = st;
-                    let mxfp8_b = |elems: usize| elems + elems / 32;
-                    let weights_bytes: usize = {
-                        let emb = cfg.vocab_size * cfg.dim * 2 + mxfp8_b(cfg.vocab_size * cfg.dim); // BF16 embed + MXFP8 output
-                        let moe_blocks = cfg.blocks.iter().filter(|b| b.ffn == cuda::nemochonk_config::NemoFfnKind::LatentMoE).count()
+                    #[cfg(all(target_os = "macos", feature = "vulkan"))]
+                    if let Ok(gpu) = vk::Gpu::new() {
+                        let gib = gpu.device_local_heap_bytes() as f64 / (1u64 << 30) as f64;
+                        if gib > 1.0 {
+                            heap_gib = gib;
+                        }
+                    }
+                    let kv_bf16 = args.iter().any(|a| a == "--kv-bf16");
+                    let bf16 = args.iter().any(|a| a == "--bf16");
+                    #[cfg(all(target_os = "macos", feature = "vulkan"))]
+                    let (weights_bytes, kv_bytes, state_bytes, fixed_bytes) = {
+                        let mut opts = model::nemochonk::NemoChonkMetalOpts::default();
+                        opts.fp8_weights = !bf16;
+                        opts.kv_fp8 = !kv_bf16;
+                        let est = model::nemochonk::estimate_metal_budget_bytes(&cfg, ctx, chunk, opts)?;
+                        (est.weights as usize, est.kv as usize, est.state as usize, est.fixed as usize)
+                    };
+                    #[cfg(not(all(target_os = "macos", feature = "vulkan")))]
+                    let (weights_bytes, kv_bytes, state_bytes, fixed_bytes) = {
+                        let mxfp8_b = |elems: usize| elems + elems / 32;
+                        let lin_b = |elems: usize| if bf16 { elems * 2 } else { mxfp8_b(elems) };
+                        let emb = cfg.vocab_size * cfg.dim * 2 + lin_b(cfg.vocab_size * cfg.dim);
+                        let moe_blocks = cfg.blocks.iter().filter(|b| b.ffn == model::nemochonk_config::NemoFfnKind::LatentMoE).count()
                             + usize::from(cfg.mtp_n_layers > 0 && cfg.mtp_is_moe);
+                        let dense_blocks = cfg.blocks.iter().filter(|b| b.ffn == model::nemochonk_config::NemoFfnKind::Dense).count();
                         let moe_per = cfg.moe_num_experts
                             * (cfg.moe_expert_hidden_dim * (cfg.moe_latent_dim / 2 + cfg.moe_latent_dim / 32)
                                 + cfg.moe_latent_dim * (cfg.moe_expert_hidden_dim / 2 + cfg.moe_expert_hidden_dim / 32))
                             + (cfg.moe_num_experts + cfg.moe_latent_dim) * cfg.dim * 2
-                            + mxfp8_b(cfg.moe_latent_dim * cfg.dim)
-                            + 2 * mxfp8_b(cfg.moe_expert_hidden_dim * cfg.moe_num_shared_experts * cfg.dim);
-                        let gdp_per = mxfp8_b((cfg.gdp_conv_dim() + cfg.gdp_o_dim() + cfg.gdp_v_heads * 4) * cfg.dim)
-                            + mxfp8_b(cfg.dim * cfg.gdp_o_dim());
-                        let dsa_per = mxfp8_b(((cfg.n_heads + 2) * cfg.head_dim + cfg.n_heads * cfg.head_dim
+                            + lin_b(cfg.moe_latent_dim * cfg.dim)
+                            + 2 * lin_b(cfg.moe_expert_hidden_dim * cfg.moe_num_shared_experts * cfg.dim);
+                        let dense_per = 2 * lin_b(cfg.hidden_dim * cfg.dim);
+                        let gdp_per = lin_b((cfg.gdp_conv_dim() + cfg.gdp_o_dim() + cfg.gdp_v_heads * (1 + cfg.gdp_num_householder)) * cfg.dim)
+                            + lin_b(cfg.dim * cfg.gdp_o_dim());
+                        let dsa_per = lin_b(((cfg.n_heads + 2 * cfg.n_kv_heads) * cfg.head_dim + cfg.n_heads * cfg.head_dim
                             + cfg.dsa_n_heads * cfg.dsa_head_dim)
                             * cfg.dim)
                             + (cfg.dsa_head_dim + cfg.dsa_n_heads) * cfg.dim * 2;
-                        emb + moe_blocks * moe_per + cfg.num_gdp_blocks() * gdp_per + (cfg.num_dsa_blocks() + cfg.mtp_n_layers) * dsa_per
+                        let mtp_fuse = if cfg.mtp_n_layers > 0 { lin_b(cfg.dim * cfg.dim * 2) } else { 0 };
+                        let wb = emb + moe_blocks * moe_per + dense_blocks * dense_per
+                            + cfg.num_gdp_blocks() * gdp_per + (cfg.num_dsa_blocks() + cfg.mtp_n_layers) * dsa_per + mtp_fuse;
+                        let trunk_fp8 = cfg.dsa_fp8_kv_cache && !kv_bf16;
+                        let t_kv_row = if trunk_fp8 { 2 * cfg.head_dim + 16 } else { 2 * cfg.head_dim * 2 };
+                        let m_kv_row = if cfg.mtp_fp8_kv_cache && !kv_bf16 { 2 * cfg.head_dim + 16 } else { 2 * cfg.head_dim * 2 };
+                        let idx_row = cfg.dsa_head_dim + 4;
+                        let kb = ctx * slots * (cfg.num_dsa_blocks() * (t_kv_row + idx_row)
+                            + cfg.mtp_n_layers * (m_kv_row + idx_row));
+                        let sb = slots * cfg.num_gdp_blocks()
+                            * (cfg.gdp_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim * 4
+                                + cfg.gdp_conv_dim() * (cfg.gdp_conv_kernel - 1) * 2);
+                        let fb = (640usize << 20) + 16 * sb + 128 * ctx * 2;
+                        (wb, kb, sb, fb)
                     };
-                    let kv_bytes = ctx * slots * (cfg.num_dsa_blocks() * (528 + 132)
-                        + cfg.mtp_n_layers * ((if cfg.mtp_fp8_kv_cache { 528 } else { 2 * cfg.head_dim * 2 }) + 132));
-                    let state_bytes = slots * cfg.num_gdp_blocks()
-                        * (cfg.gdp_v_heads * cfg.gdp_v_head_dim * cfg.gdp_qk_head_dim * 4
-                            + cfg.gdp_conv_dim() * 3 * 2);
-                    let ring_bytes = 16 * state_bytes;
-                    let score_strip_bytes = 128 * ctx * 2;
-                    let fixed_bytes = (640usize << 20) + ring_bytes + score_strip_bytes;
                     let gib = |b: usize| b as f64 / (1u64 << 30) as f64;
                     let total_gib = gib(weights_bytes + kv_bytes + state_bytes + fixed_bytes);
                     println!(
@@ -394,6 +423,25 @@ fn main() -> Result<()> {
                     return lunatic_local::asr_http::serve_asr_http(bind_addr, info.name, engine, mode, max_tokens);
                 }
             }
+            #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
+            {
+                let quant_opt = flag_str("--quant");
+                if let Some(info) = lunatic_tts::inspect_model(model_path)? {
+                    let dev_raw = flag_str("--device");
+                    let use_cpu = args.iter().any(|a| a == "--cpu")
+                        || dev_raw.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("cpu"));
+                    let engine = if use_cpu {
+                        lunatic_tts::TtsEngine::load_cpu(model_path)?
+                    } else {
+                        let device = dev_raw
+                            .as_deref()
+                            .map(|s| s.parse::<usize>().with_context(|| format!("invalid --device '{s}'")))
+                            .transpose()?;
+                        lunatic_tts::TtsEngine::load(model_path, quant_opt.as_deref(), device)?
+                    };
+                    return lunatic_local::tts_http::serve_tts_http(bind_addr, info.name, engine);
+                }
+            }
             let default_effort = flag_str("--reasoning-effort");
             let default_ctx = if model_path.is_dir() { 32_768 } else { 2048 };
             let ctx = flag("--ctx", default_ctx);
@@ -483,6 +531,115 @@ fn main() -> Result<()> {
                     tm.audio_s, tm.total_ms, tm.rtfx(), tm.mel_ms, tm.enc_ms, tm.dec_ms, tm.n_tokens
                 );
                 println!("{text}");
+            }
+        }
+        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
+        Some("speak") => {
+            use lunatic_local::tts_http::{run_tts_stdin_jsonl, JsonlDefaults};
+            fn parse_flag<T: std::str::FromStr>(val: Option<String>, name: &str, default: T) -> Result<T> {
+                match val {
+                    None => Ok(default),
+                    Some(s) => s
+                        .parse::<T>()
+                        .map_err(|_| anyhow::anyhow!("invalid value '{s}' for {name}")),
+                }
+            }
+            let model_dir = Path::new(positional.get(1).context("TTS model directory required")?);
+            let lang = flag_str("--lang").unwrap_or_else(|| "auto".into());
+            let voice = flag_str("--voice");
+            let instruct = flag_str("--instruct");
+            let ref_audio_path = flag_str("--ref-audio");
+            let quant_opt = flag_str("--quant");
+            let max_tokens: usize = parse_flag(flag_str("--max-tokens"), "--max-tokens", 320)?;
+            let chunk_frames: usize = parse_flag(flag_str("--chunk-frames"), "--chunk-frames", 4)?;
+            let seed: u64 = parse_flag(flag_str("--seed"), "--seed", 42)?;
+            let temperature: f32 = parse_flag(flag_str("--temp"), "--temp", 0.6)?;
+            let top_k: usize = parse_flag(flag_str("--top-k"), "--top-k", 25)?;
+            let top_p: f32 = parse_flag(flag_str("--top-p"), "--top-p", 0.9)?;
+            let rep_penalty: f32 = parse_flag(flag_str("--rep-penalty"), "--rep-penalty", 1.5)?;
+            let dev_raw = flag_str("--device");
+            let use_cpu = args.iter().any(|a| a == "--cpu")
+                || dev_raw.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("cpu"));
+
+            let mut engine = if use_cpu {
+                lunatic_tts::TtsEngine::load_cpu(model_dir)?
+            } else {
+                let device = dev_raw
+                    .as_deref()
+                    .map(|s| s.parse::<usize>().with_context(|| format!("invalid --device '{s}'")))
+                    .transpose()?;
+                lunatic_tts::TtsEngine::load(model_dir, quant_opt.as_deref(), device)?
+            };
+            let ref_wav_bytes = ref_audio_path
+                .as_deref()
+                .map(|p| std::fs::read(p).with_context(|| format!("read ref-audio {p}")))
+                .transpose()?;
+            if args.iter().any(|a| a == "--stdin-jsonl") {
+                let defaults = JsonlDefaults {
+                    language: &lang,
+                    voice: voice.as_deref(),
+                    instruct: instruct.as_deref(),
+                    ref_wav: ref_wav_bytes.as_deref(),
+                    max_tokens,
+                    chunk_frames,
+                    seed,
+                    temperature,
+                    top_k,
+                    top_p,
+                    repetition_penalty: rep_penalty,
+                };
+                run_tts_stdin_jsonl(&mut engine, &defaults)?;
+            } else {
+                let text = positional.get(2).context("text required (or pass --stdin-jsonl)")?;
+                let out_path = flag_str("--out").unwrap_or_else(|| "out.wav".into());
+                let spk = match &ref_wav_bytes {
+                    Some(bytes) => {
+                        let (pcm24, _) = lunatic_tts::prepare_reference_wav_24k(bytes)?;
+                        Some(engine.encode_speaker(&pcm24)?)
+                    }
+                    None => None,
+                };
+                let (pcm, tm) = engine.synthesize(
+                    text,
+                    &lunatic_tts::SynthesizeOptions {
+                        language: &lang,
+                        voice: voice.as_deref(),
+                        speaker: spk.as_ref(),
+                        instruct: instruct.as_deref(),
+                        max_tokens,
+                        temperature,
+                        top_k,
+                        top_p,
+                        repetition_penalty: rep_penalty,
+                        seed,
+                        streaming_chunk_frames: chunk_frames,
+                        ..Default::default()
+                    },
+                )?;
+                let rms = if pcm.is_empty() {
+                    0.0
+                } else {
+                    (pcm.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / pcm.len() as f64).sqrt()
+                };
+                anyhow::ensure!(
+                    tm.stop_reason == lunatic_tts::StopReason::Eos && !pcm.is_empty() && rms >= 1e-4,
+                    "synthesis did not complete cleanly (stop_reason={}, frames={}, samples={}, rms={rms:.2e}); refusing to write incomplete WAV",
+                    tm.stop_reason.as_str(),
+                    tm.frames,
+                    pcm.len(),
+                );
+                let wav = lunatic_tts::encode_wav_pcm16_24k(&pcm);
+                std::fs::write(&out_path, &wav).with_context(|| format!("write {out_path}"))?;
+                eprintln!(
+                    "synthesized {:.2}s ({} frames) in {:.1} ms (ttfa={:.1}ms rtf={:.3} {:.2}x RT stop={}) -> {out_path}",
+                    tm.audio_s(),
+                    tm.frames,
+                    tm.total_ms,
+                    tm.ttfa_ms,
+                    tm.rtf(),
+                    tm.rtfx(),
+                    tm.stop_reason.as_str(),
+                );
             }
         }
         _ => usage(),

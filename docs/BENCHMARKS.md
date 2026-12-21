@@ -1,12 +1,12 @@
 # lunatic-local — Hardware Benchmarks, Model Notes & Tuning Reference
 
-Detailed per-GPU benchmark tables, Apple Silicon model notes (Hy-MT3-1.8B, Muse Glimmer 1.5), accuracy/perplexity validation against upstream `llama.cpp`, and CUDA/Vulkan environment tuning knobs.
+Detailed per-GPU benchmark tables, Apple Silicon model notes (Hy-MT3-1.8B, Muse Glimmer 1.5, NemoChonk-95B-A7B, Qwen3-TTS-12Hz), accuracy/perplexity validation against upstream `llama.cpp`, and CUDA/Vulkan environment tuning knobs.
 
 > Back to [README.md](../README.md) · Per-model serving guides: [recipes/](../recipes/) · Agent guide: [AGENTS.md](../AGENTS.md)
 
 ---
 
-## Apple Silicon Model Notes (Hy-MT3-1.8B & Muse Glimmer 1.5)
+## Apple Silicon Model Notes (Hy-MT3-1.8B, Muse Glimmer 1.5, NemoChonk-95B-A7B & Qwen3-TTS-12Hz)
 
 ### Hy-MT3-1.8B translation on Apple Silicon
 
@@ -118,6 +118,40 @@ Additional M4 Max feature measurements on official `INT4-Q4_K`:
   - *Cold document prefix* (one-time ~1,500-token prefill included): `Q = 8` yes/no questions dropped from `11,508.7 ms` to `9,230.1 ms` (**1.25x**, max prob delta `1e-6`, `0.0` reverse-order delta); `Q = 16` dropped from `13,571.4 ms` to `10,726.1 ms` (**1.27x**, max delta `1.07e-4`, `0.0` reverse-order delta).
   - *Warm cached prefix* (isolating batched question suffix scoring): `Q = 8` dropped from `1,921.5 ms` to `1,381.2 ms` (**1.39x**, max delta `2e-6`, `0.0` reverse-order delta); `Q = 16` dropped from `3,815.3 ms` to `2,745.7 ms` (**1.39x**, max delta `3.5e-5`, `0.0` reverse-order delta).
 
+### NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano) on Apple Silicon
+
+Native Metal 4 / Metal 3 backend reading Mistral's 7 consolidated safetensors files directly (no conversion step), using MXFP4 routed experts, MXFP8 dense projections, `fp8_ds_mla` sparse KV cache, built-in depth-3 MTP speculative decoding, strip-mined prefill (`chunk=512`), and Metal 4 `RecordedCmd` replay. Requires **`>= 96 GiB`** unified memory. See the [Apple Silicon recipe](../recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-apple-silicon.md) for build and serving instructions.
+
+Measured directly on **Apple M4 Max (128 GiB UMA, macOS 27.2)**, `--chunk 512`, `recorded=true`, `kv=fp8_ds_mla`, `w=mxfp4+mxfp8`:
+
+| Benchmark | Result | Notes |
+|---|---:|---|
+| Model load | **19.60–25.29 s** | `36.08 s` on cold 64K NIAH; `weights=51.93 GiB`, `total_alloc=52.89 GiB` @ 32K ctx / `53.51 GiB` @ 128K ctx (`info`: `53.52 GiB`) |
+| `pp512` prefill | **701.9 tok/s** | median of 3 (`729.33 / 730.62 / 729.48 ms`), 3.45× vs `chunk=128` baseline (`203.4 tok/s`) |
+| `pp2048` prefill | **597.9 tok/s** | median of 3 (`3,425.35 / 3,426.32 / 3,425.42 ms`) |
+| `pp4096` prefill | **535.7 tok/s** | median of 3 (`7,578.52 / 7,646.16 / 7,958.87 ms`, peak `540.5 tok/s`) |
+| `tg256` adaptive MTP | **39.9 tok/s** | median of 3 (`39.9 / 39.9 / 40.2`), `1.74 tok/verify` (`108/197`, `146` rounds), `draft=4.99 ms/rnd`, `verify=38.72 ms/rnd` (+10.2% vs plain) |
+| `tg256` plain `M=1` | **36.2 tok/s** | 100% token-exact 256-token SHA-256 parity (`a10b7f683ca09f96...`) across `recorded`, `plain M=1`, `NO_RECORD=1`, `MPP=0`, and `MPP=1` |
+| Agentic warm TTFT (4K → 64K) | **204.3–217.5 ms** | `99.7–100.0%` prefix-cache hit (`38.1×` @ 4K, `165.3×` @ 16K, `342.1×` @ 32K, `753.3×` @ 64K; cold `402.8 tok/s` / `162.6 s` @ 64K) |
+| NIAH `32,768` / `65,536` tokens | **exact pass** | `"73918426"` recalled verbatim (`71.0 s` TTFT @ 32K, `141.3 s` TTFT @ 64K, `--ctx 131072`) |
+
+Hardware note: Metal 4 MPP paths in `OP 10`/`OP 12` follow the `SUB_M=16, SUB_N=16` and `(N, M)` coordinate conventions for Apple10 (M5 NAX), but M5 hardware has not been benchmarked here.
+
+Configuration notes: the Metal loader validates the checkpoint profile before allocating (`head_dim == 256` when FP8 DSA KV cache is enabled, one MoE MTP layer, FP8 indexer and latent RMSNorm enabled) and honors `moe.shortcut_moe_pos1` and `dsa.fp8_kv_cache` when disabled. `--slots` must be `1` for NemoChonk; `info` honors `--chunk` and reports the full workspace budget (`53.52 GiB` at `--ctx 131072 --chunk 512`, matching the measured `53.51 GiB` runtime allocation).
+
+### Qwen3-TTS-12Hz Text-to-Speech (`0.6B` & `1.7B`) on Apple Silicon
+
+First native Text-to-Speech model family in `lunatic-local` (`crates/lunatic-tts`, `lunatic-local speak`, `lunatic-local serve <tts_dir>` → `POST /v1/audio/speech`, `perf_tts`). Loads standard Hugging Face BF16/F16/F32 safetensors checkpoints (`Qwen/Qwen3-TTS-12Hz-0.6B-Base`, `1.7B-Base`, `0.6B-CustomVoice`, `1.7B-CustomVoice`) with atomic `.ttsc` (`LTTS\x01`) packed weight caching, GPU FP32 text projection (`OP 23`), speaker + language Talker KV prefix caching, single-submit 15-step Code Predictor → Talker embedding chaining (`OP 21` + `OP 7` + `OP 24`), and race-free streaming 12 Hz vocoder convolutions (`SWA=72`, 24 kHz mono output).
+
+Measured on **Apple M4 Max (Metal 4 & Metal 3)**, `Q8_0` Talker/CP + `F16` Vocoder, 3 runs, warm `.ttsc`, `--chunk-frames 4`, verified end-to-end with `cohere-transcribe-2.0-nano` round-trip transcription (`eos=3/3`, `prefix_hit=9.0`):
+
+| Engine / Checkpoint | Median TTFA | `prep` | `prefill` | RTF | Speed (`12.5 Hz` frames/s) | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| `mlx-audio` `0.6B-Base-bf16` *(ref)* | `89.8 ms` | — | — | `0.223` | `56.0 fps` (`4.48× RT`) | 160 tok reference, no EOS stop |
+| **`lunatic-local` `0.6B-Base` (Metal 4)** | **`71.1 ms`** | **`1.2 ms`** | `17.2 ms` | **`0.209`** | **`59.9 fps` (`4.80× RT`)** | Metal 3 (`LUNATIC_METAL4=0`): `70.6 ms` TTFA, `0.207` RTF (`60.3 fps`) |
+| **`lunatic-local` `0.6B-CustomVoice` (`ryan`, Metal 4)** | **`66.6 ms`** | **`0.9 ms`** | `16.1 ms` | **`0.199`** | **`62.7 fps` (`5.02× RT`)** | Metal 3 (`LUNATIC_METAL4=0`): `76.0 ms` TTFA, `0.228` RTF (`54.8 fps`) |
+| **`lunatic-local` `1.7B-Base` (Metal 4)** | **`101.9 ms`** | **`1.1 ms`** | `38.7 ms` | **`0.249`** | **`50.2 fps` (`4.02× RT`)** | Metal 3 (`LUNATIC_METAL4=0`): `107.7 ms` TTFA, `0.264` RTF (`47.4 fps`) |
+
 #### Measure single-stream Glimmer on M5 Max
 
 Use the same target and assistant for all trials. Run on an idle, plugged-in Mac with no other model servers. The script starts and stops each loopback server, warms it up, then measures **prose and counting separately**. It compares plain greedy, adaptive DFlash-2, and an experimental configuration with both matrix acceleration and timed drafting. Pass `--baseline /path/to/v0.5.10/lunatic-local` to use an older binary for the plain run.
@@ -134,7 +168,7 @@ The report shows median time to first visible content and approximate decode rat
 
 To configure experimental options when running `serve`:
 
-- `LUNATIC_ENABLE_NAX=1` requests Metal 4 cooperative matrix operations for prefill and verification on M5+. `LUNATIC_GLIMMER_MPP=0` opts out of Metal Performance Primitives on Metal 4 Macs (MPP is enabled by default on Metal 4, with automatic one-time fallback to SIMD if an MPP pipeline fails to compile); both keep FP32 inputs and accumulation, and different floating-point reduction orders can change close predictions.
+- `LUNATIC_ENABLE_NAX=0` opts out of Metal 4 `mpp::tensor_ops::matmul2d` Neural Accelerator operations on `Apple10+` M5/M6+ Macs (NAX is enabled by default on `Apple10+` with macOS 26+). `LUNATIC_GLIMMER_MPP=0` opts out of Metal Performance Primitives on Metal 4 Macs (MPP is enabled by default on Metal 4, with automatic one-time fallback to SIMD if an MPP pipeline fails to compile); both keep FP32 inputs and accumulation, and different floating-point reduction orders can change close predictions.
 - `LUNATIC_GLIMMER_KV_Q8=1` (or `--kv-q8`) enables `Q8_0` KV cache compression (272 B/head instead of 512 B/head FP16).
 - `LUNATIC_GLIMMER_PROSE=1` with `--draft` and no explicit draft width tries speculation even without repeated text when the output budget is at least 32 tokens. After three greedy steps it measures the cost per emitted token over two rounds, widens profitable fully accepted blocks, and pauses losing drafts for 48–192 greedy steps. Trials can cost more than plain decoding, so this is off by default. `LUNATIC_DFLASH_PROFILE=1` logs round timings.
 
@@ -212,18 +246,30 @@ Measured on both `1× NVIDIA RTX PRO 6000 Blackwell Server Edition` (`97,887 MiB
 
 ## Benchmarks (NVIDIA GeForce RTX 5090 — 32 GB GDDR7, `sm_120a` CUDA: Meta Muse Glimmer 1.5 30B `NVFP4` + `DFlash-2`)
 
-Measured on `1× NVIDIA GeForce RTX 5090` (`32,607 MiB` GDDR7 @ `1,792 GB/s`, CC `12.0` / `sm_120a`, `170` SMs, `550 W` Vast.ai power cap [stock `575 W`], driver `595.112.07`, `CUDA 13.1`, contract destroyed after artifact retrieval) serving `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf` + `dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`). Full tables, A/Bs and saved artifacts in [`docs/superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md`](./superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md), [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json`](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json), and [`recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md`](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md).
+Measured on `1× NVIDIA GeForce RTX 5090` (`32,607 MiB` GDDR7 @ `1,792 GB/s`, CC `12.0` / `sm_120a`, `170` SMs, `600 W` Vast.ai power limit, driver `595.91.07`, `CUDA 13.1`) serving `unsloth/Muse-Glimmer-1.5-30B-GGUF` (`Muse-Glimmer-1.5-30B-NVFP4.gguf` + `dflash/dflash-Muse-Glimmer-1.5-30B-NVFP4.gguf`). [Recipe](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md) · [Measurements and earlier 550 W baseline](./superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md) · [550 W record](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090-2026-12-20.json).
 
-| Workload / Metric (`RTX 5090`, `550 W`, `NVFP4` + `DFlash-2`) | `lunatic-local` CUDA | Notes |
+| Workload / Metric (`RTX 5090`, `600 W`, default 16-node tree) | `lunatic-local` CUDA | Notes |
 |---|---:|---|
-| **`compare_glimmer.py` — `code` (`512` tok, 5-trial median)** | **`498.5 tok/s`** (`1.027 s`, best **`523`**) | Tree-verified DFlash-2; `24/24` identical greedy replies vs `--no-draft` |
-| **`compare_glimmer.py` — `prose` (`512` tok, 5-trial median)** | **`259.8 tok/s`** (`1.971 s`, best **`265`**) | `+33%` vs linear verification |
-| **`compare_glimmer.py` — `copy` (`512` tok, 5-trial median)** | **`726.2 tok/s`** (`0.705 s`, best **`820`**) | Suffix `BurstEdit` + DFlash-2 |
-| **Standard LRU decode (`perf_glimmer`, DFlash-2 tree)** | **`435.3 tok/s`** `n=256` (`6.07 tok/rnd`) · **`521.7 tok/s`** `n=512` (`7.41 tok/rnd`) · plain `M=1` **`85.1 tok/s`** | Tree verification on FP16 KV; `LUNATIC_GLIMMER_TREE=0` linear `382 tok/s` |
-| **RAW `perf_glimmer` prefill (`ctx 135168`, `chunk 4096`)** | **`10,703`** (`512`) · **`12,760`** (`2K`) · **`12,035`** (`8K`) · **`10,288`** (`32K`) · **`6,616 tok/s`** (`128K`, `19.8 s`) | auto FP16 Global KV (`+98%` `128K` vs `Q8`) |
-| **Cold HTTP TTFT & Decode (`serve --ctx 131072`, `max_tokens 128`)** | **`83.9 ms`** `512` · **`196.1 ms`** `2K` · **`694.8 ms`** `8K` · **`3,058 ms`** `32K` (`10,225 tok/s`) · **`18.48 s`** `128K` (`6,751 tok/s`) | `307–404 tok/s` decode |
-| **Warm `32K` Multi-Turn Prefix-Cache (`31,283` cached)** | **`42.5 ms` TTFT** · **`459.6 tok/s` decode** | 4 SWA `PrefixSlot`s |
-| **Full `1M` (`1,048,576`) Active Context** | **`27.94 GiB` VRAM** (auto `Q8_0` Global KV) · `512K` FP16 **`27.54 GiB`** | Fits 32 GB RTX 5090 |
+| **`compare_glimmer.py` — `code` (`512` tok, 5-trial median)** | **`498.8 tok/s`** (`1.027 s`, best **`523`**) | `24/24` short quality replies matched plain greedy, not a guarantee on longer tasks |
+| **`compare_glimmer.py` — `prose` (`512` tok, 5-trial median)** | **`259.7 tok/s`** (`1.971 s`, best **`265`**) | `+32%` vs linear verification |
+| **`compare_glimmer.py` — `copy` (`512` tok, 5-trial median)** | **`726.6 tok/s`** (`0.705 s`, best **`840`**) | Suffix `BurstEdit` + DFlash-2 |
+| **Standard LRU decode (`perf_glimmer`, DFlash-2 tree)** | **`435.3 tok/s`** `n=256` (`6.07 tok/rnd`) · **`521.7 tok/s`** `n=512` (`7.41 tok/rnd`) | Tree verification on FP16 KV; `LUNATIC_GLIMMER_TREE=0` linear `382 tok/s` |
+| **RAW `perf_glimmer` prefill (`ctx 135168`, `chunk 4096`)** | **`11,091`** (`512`) · **`13,152`** (`2K`) · **`12,542`** (`8K`) · **`10,643`** (`32K`) · **`6,739 tok/s`** (`128K`, `19.45 s`) | FP16 Global KV; plain `M=1` decode `86.43` at `512` → `66.73 tok/s` at `128K` |
+| **Cold HTTP TTFT & Decode (`serve --ctx 131072`, `max_tokens 128`)** | **`80.4 ms`** `512` · **`193.0 ms`** `2K` · **`678.3 ms`** `8K` · **`2,988 ms`** `32K` (`10,465 tok/s`) · **`18.23 s`** `128K` (`6,842 tok/s`) | `287–347 tok/s` decode |
+| **Warm `32K` Multi-Turn Prefix-Cache (`31,283` cached)** | **`41.4 ms` TTFT** · **`480 tok/s` decode** | 4 SWA `PrefixSlot`s |
+| **Full `1M` (`1,048,576`) Active Context** | **`27.94 GiB` VRAM** (auto `Q8_0` Global KV) · `512K` FP16 **`27.54 GiB`** | Capacity check on the earlier 550 W card; Q8 disables tree verification |
+
+### RTX 5090: separate 32-node experiment
+
+The [research patch](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5090.md#5-32-node-experiment) is not enabled in normal builds. Direct decode is the median of three fresh processes generating 512 tokens on the LRU prompt. HTTP is the median of five requests per task, including prompt processing. [Trial data](../recipes/muse-glimmer-1.5/rtx5090-tree32/results.json) · [Method and checks](./superpowers/specs/2026-12-20-glimmer-rtx5090-benchmarks.md#7-32-node-experiment).
+
+| Mode (draft predictor scale) | LRU decode (tok/s) | HTTP code / prose / copy (tok/s) | HTTP matches vs plain |
+|---|---:|---:|---:|
+| Fast (1.00) | 701.17 | 624.4 / 299.4 / 912.2 | 0/15 |
+| Fast (1.02, tuned on LRU) | **713.43** | 614.5 / 296.6 / 912.9 | 0/15 |
+| Ordered (1.00) | **582.64** | 598.1 / 284.3 / 754.2 | 15/15 |
+
+Only ordered mode reproduced the tested plain answers. The **762.32 tok/s** run generated 1,024 tokens; the 750 tok/s goal at 512 was not met.
 
 ---
 
@@ -315,19 +361,31 @@ At **520,000 tokens** on a single 32 GB RTX 5090, `llama.cpp` + DSpark runs out 
 
 ## Benchmarks (NVIDIA GeForce RTX 5060 Ti 16GB — 1× 16 GB `TP=1` & 2× 32 GB PCIe `TP=2`, `sm_120a` CUDA)
 
-Measured on `2× NVIDIA GeForce RTX 5060 Ti 16GB` (`16,311 MiB` GDDR7 @ `448 GB/s` each, `sm_120a`, `36 SMs`, `32 MiB L2`, cross-socket `SYS` PCIe x8 `HostMappedPush`, driver `580.126.09`, CUDA `13.0.48`, `GLIBC <= 2.34`, `0` `compute-sanitizer --tool racecheck` hazards, `STACK:0` on `sm_120a + sm_86`) vs clean upstream `llama.cpp` `5e2a182` (`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 -ngl 99 -fa 1 -ctk q8_0 -ctv q8_0`). Full architecture notes & per-quant breakdowns in [`docs/superpowers/specs/2026-12-13-rtx5060ti-16gb-benchmarks.md`](./superpowers/specs/2026-12-13-rtx5060ti-16gb-benchmarks.md) and step-by-step recipes ([Qwen4](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5060ti.md), [Flint v1.1](../recipes/flint-v1.1/flint-v1.1-rtx5060ti.md), [Inkling-2-Mini](../recipes/inkling-2-mini/inkling-2-mini-rtx5060ti.md), [Qwen3.5](../recipes/qwen35-27b/qwen35-27b-rtx5060ti.md)):
+Measured on `2× NVIDIA GeForce RTX 5060 Ti 16GB` (`16,311 MiB` GDDR7 @ `448 GB/s` each, `sm_120a`, `36 SMs`, `32 MiB L2`, cross-socket `SYS` PCIe x8 `HostMappedPush`; first pass driver `580.126.09`, CUDA `13.0.48`, `GLIBC <= 2.34`; Glimmer/Nemotron/Qwen4 silicon-edge pass driver `615.71.09`, CUDA `13.2`) vs clean upstream `llama.cpp` `5e2a182` (`-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 -ngl 99 -fa 1 -ctk q8_0 -ctv q8_0`). Full architecture notes & per-quant breakdowns in [`docs/superpowers/specs/2026-12-13-rtx5060ti-16gb-benchmarks.md`](./superpowers/specs/2026-12-13-rtx5060ti-16gb-benchmarks.md), [`docs/superpowers/specs/2026-12-21-rtx5060ti-glimmer-nemotron-benchmarks.md`](./superpowers/specs/2026-12-21-rtx5060ti-glimmer-nemotron-benchmarks.md), and [`docs/superpowers/specs/2026-12-21-qwen4-tp2-opt-design.md`](./superpowers/specs/2026-12-21-qwen4-tp2-opt-design.md), plus step-by-step recipes ([Qwen4](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5060ti.md), [Flint v1.1](../recipes/flint-v1.1/flint-v1.1-rtx5060ti.md), [Inkling-2-Mini](../recipes/inkling-2-mini/inkling-2-mini-rtx5060ti.md), [Qwen3.5](../recipes/qwen35-27b/qwen35-27b-rtx5060ti.md), [Muse Glimmer 1.5](../recipes/muse-glimmer-1.5/muse-glimmer-1.5-rtx5060ti.md), [Nemotron 3/3.5](../recipes/nemotron-3.5/nemotron-3.5-rtx5060ti.md)):
 
 | Model Family | GPUs | Quant / Checkpoint | `pp512` (t/s) | `pp2048` (t/s) | `tg` Plain | `tg` Spec | `llama.cpp` `tg` | Speedup | Long-Ctx NIAH | VRAM / Card |
 |---|---:|---|---:|---:|---:|---:|---:|---:|---|---:|
 | **Qwen4-35B-A3B** (`56.4B`) | `1×` | `UD-IQ2_M` (2-shard) | **2,979.8** | **2,893.3** | **123.6 t/s** | **201.7 t/s** *(MTP)* | 80.0 t/s | **2.52×** | **60K PASS** (`325×` T2) | 14.3–15.1 GiB |
-| **Qwen4-35B-A3B** (`56.4B`) | `2×` | `UD-IQ3_XXS` / `UD-IQ4_XS` | **3,461** / **3,073** | **4,062** / **3,793** | **166.2** / **142.2** | **234.3** / **219.0** *(MTP)* | 82.4 / 86.9 | **2.84×** / **2.52×** | **125K PASS** (`694×` T2) | 9.3 / 10.7 GiB |
-| **Qwen4-35B-A3B** (`56.4B`) | `2×` | **HF `NVFP4` + `DFlash2`** | **4,012.9** | **4,777.8** | **138.5–140.1** | **220.0** *(code)* / **339.4** *(JSON)* | *N/A* | **Up to 339.4 t/s** | **124K PASS** | 11.3 GiB *(11.9 @ 128K)* |
+| **Qwen4-35B-A3B** (`56.4B`) | `2×` | **`UD-IQ3_XXS` + `DFlash-2`** (`VramSharded` PLE) | **3,461** | **4,062** | **182.2–183.6** | **400.0** *(math)* / **427.0** *(code)* / **488.3** *(JSON)* · `234.3` *(MTP)* | 82.4 t/s | **4.85×–5.93×** | — | 14.7 GiB *(9.3 MTP)* |
+| **Qwen4-35B-A3B** (`56.4B`) | `2×` | **`UD-IQ4_XS` + `DFlash-2`** (`HostPread` PLE) | **3,073** | **3,793** | **153.6–157.4** | **322.7** *(math)* / **328.2** *(code)* / **457.6** *(JSON)* · `219.0` *(MTP)* | 86.9 t/s | **3.71×–5.27×** | **125K PASS** (`694×` T2) | 10.8 GiB *(11.4 @ 128K)* |
+| **Qwen4-35B-A3B** (`56.4B`) | `2×` | **HF `NVFP4` + `DFlash2`** | **4,012.9** | **4,777.8** | **149.6** | **283.0** *(code)* / **363.6** *(JSON)* / **306.0** *(HTTP Burst+Cache)* | *N/A* | **Up to 363.6 t/s** | **124K PASS** | 11.0 / 10.4 GiB *(11.9 @ 128K)* |
 | **Flint v1.1** (`39.8B`) | `1×` | `UD-IQ2_XXS` / `UD-Q2_K_XL` | **3,654** / **3,599** | **3,688** / **3,666** | **179.1** / **170.5** | — | 126.9 / 119.6 | **+41.1%** / **+42.5%** | — | 11.8 / 13.0 GiB |
 | **Flint v1.1** (`39.8B`) | `2×` | **`NVFP4`** | **4,057.5** | **5,116.9** | **221.7 t/s** | — | 117.2 t/s | **1.89×** | **118K PASS** (`10.6×` T2) | 11.0 GiB *(11.6 @ 128K)* |
 | **Inkling-2-Mini** (`26.1B`) | `1×` | GGUF `UD-IQ3_XXS` + `dspark` | **2,105.3** | **2,440.1** | **73.6 t/s** | **123.0 t/s** *(DSpark)* | 66.9 t/s | **1.84×** | — | 14.1 GiB |
 | **Inkling-2-Mini** (`26.1B`) | `2×` | GGUF `UD-IQ4_XS` / **HF + `mtp`** | **2,770** / **3,203** | **3,657** / **4,052** | **111.0** / **111.3** | **217.4** / **251.0** | 34.8 *(OOM spill)* | **6.25×** / **7.21×** | **124K PASS** (`126.1 t/s` @ 121K) | 10.1 / 10.8 GiB |
 | **Qwen3.5** (`9B` / `27B`) | `1×` | `9B Q8_0` / `27B UD-IQ2_XXS..Q3_K_S` | **3,478** / **1,038** | 3,381 / **1,009** | **47.5** / **41.0–33.1** | — | 47.1 / 34.6–30.6 | **+0.9%** / **+8.2%..+18.5%** | — | 8.7 / 9.3–12.8 GiB |
 | **Qwen3.5-27B** (`26.9B`) | `2×` | `IQ4_XS` / `Q4_K_M` / `Q6_K` | **1,439** / **1,301** / **1,057** | 1,534 / 1,382 / 1,122 | **49.0** / **44.3** / **34.6** | — | 26.8 / 24.2 / 18.6 | **1.83×–1.86×** | **114K PASS** (`IQ4_XS`) | 8.3 / 9.1 / 11.6 GiB |
+| **Muse Glimmer 1.5 30B** | `1×` | `UD-IQ2_XS` (+ Q4_K_M DFlash-2) | **1,068.3** | — | **33.2** | **71.5** *(DFlash-2)* | — | — | — | 11.5 / 13.8 GiB |
+| **Muse Glimmer 1.5 30B** | `1×` | `UD-Q3_K_XL` | **1,156.4** | — | **28.0** | — | — | — | — | 13.8 GiB |
+| **Muse Glimmer 1.5 30B** | `2×` | **`INT4-Q4_K` + DFlash-2** | **1,707.3** | — | **50.1–52.6** | **303.5** *(DFlash-2 tree)* | — | — | — | 11.7 / 7.4 GiB |
+| **Muse Glimmer 1.5 30B** | `2×` | **`NVFP4` + NVFP4 DFlash-2** | **2,504.6** | **2,465.8** | **45.4** | **204.3** *(tree)* · **760.0** *(burst)* | — | — | **32K**: `2,037 t/s` pf, `588.6` burst | 10.7 / 7.7 GiB |
+| **Muse Glimmer 1.5 30B** | `2×` | `UD-Q5_K_M` + DFlash-2 | — | — | — | 134.4 *(DFlash-2)* | — | — | — | 12.1 / 9.1 GiB |
+| **Nemotron-3.5-Lightning-30B-A3B** | `2×` | **`Q4_0` + MTP** | **5,511.5** | — | **204.5** | **235.6–269.6** · **344.4** *(tg128)* | — | `128/128×3` exact | `10.0 GiB @ 128K` | 9.6 GiB |
+| **Nemotron-3.5-Lightning-30B-A3B** | `2×` | **`UD-Q4_K_M` (inline MTP)** | **5,174.6** | — | **193.0** | **231.6–268.0** · **341.9** *(tg128)* | — | `128/128×3` exact | — | 12.2 GiB |
+| **Nemotron-3.5-Lightning-30B-A3B** | `2×` | `UD-Q5_K_M` (inline MTP) | **4,983.6** | — | **173.8** | **248.4–292.1** · **393.1** *(tg128)* | — | `128/128×3` exact | — | 14.5 GiB *(tight @ 8K)* |
+| **Nemotron-3-Nano-4B** | `1×` | `Q4_K_M` | **5,859.1** | — | **135.6** | — | — | — | — | 3.4 GiB |
+| **Nemotron-3-Nano-4B** | `2×` | `Q4_K_M` | 4,045.9 | — | 192.2 | — | — | — | — | 2.1 GiB |
+| **Nemotron-3.5-Decision-8B** | `1×` | `Q4_K_M` | — | — | 96 ms `/v1/decisions` | — | — | — | — | 5.1 GiB |
 
 ## Benchmarks (NVIDIA GeForce RTX 3090 — 1× 24 GB `TP=1` & 2× 48 GB PCIe-Only `TP=2`, `sm_86` CUDA)
 
@@ -602,6 +660,26 @@ Radeon 890M warm medians for the 25.68 s English clip `en_us-1852__row_000300.wa
 | Nemotron 3.5 ASR Streaming 0.6B | 222.97 ms | 115.2× |
 | Whisper Large v3 Turbo (full 30 s window) | 442.65 ms | 58.0× |
 | Whisper Large v3 (full 30 s window) | 1,004.90 ms | 25.6× |
+
+### Speech to text on x86_64 CPU (CPU-only build, AVX2/AVX-512)
+
+Cohere Transcribe 2.0 **Nano** (`CohereLabs/cohere-transcribe-2.0-nano`) and **Full** (`CohereLabs/cohere-transcribe-2.0`) run pure-Rust on x86_64 CPUs with no GPU (`cargo build --release --no-default-features --features cpu`). Runtime dispatch selects AVX-512 (`avx512f/bw/dq/vl` + F16C), AVX2/FMA/F16C, or a scalar fallback; threads default to physical cores. The AVX2 integer-dot decoder GEMV (`vpmaddubsw`/`vpmaddwd` on int8-quantized activations) is enabled automatically on AVX2/AVX-512 (`LUNATIC_ASR_ACT_Q8=0` disables it, `auto` follows the SIMD path). `--device cpu` selects the CPU engine explicitly, and auto-selection falls back to CPU for validated Nano/Full checkpoints when no ASR-capable GPU exists. Use `lunatic-local catalog --hardware x86-cpu --type asr` and `lunatic-local probe --type asr` for the static presets and RAM-budgeted rows; probe shows `CPU ASR: avx2 (x86_64, 8 threads, int8-act GEMV)` and JSON `host.cpu_asr.act_q8`. See the [CPU recipe](../recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-cpu.md) for run commands and transcripts.
+
+**AMD Ryzen 7 5800X** (Zen 3, 8C/16T, AVX2/FMA/F16C, no AVX-512), release build, default 8 threads, warm cache, shared host (load average ~20, so single-session medians vary ±15%). JFK is 11.00 s (176,000 samples, 138 encoder frames); the long clip is `tests/audio/en_us-1852__row_000300.wav` (25.68 s, 321 encoder frames). Peak RSS measured with `getrusage(RUSAGE_CHILDREN)` on one warm JFK run including load.
+
+| Model / Quant | JFK total (enc / dec) | JFK RTFx | 25.68 s total (enc / dec) | 25.68 s RTFx | Warm load | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| Nano `q4_1` | 512.0 ms (354.1 / 151.0) | 21.5× | 1170.8 ms (753.2 / 411.5) | 21.9× | ~300 ms | 675 MiB |
+| Nano `hybrid` (F16 enc, Q8_0 dec) | 580.0 ms (327.1 / 248.6) | 19.0× | 1255.0 ms (737.1 / 510.5) | 20.5× | ~720 ms | 1.63 GiB |
+| Nano `q8_0` | 555.7 ms (346.2 / 204.4) | 19.8× | 1289.8 ms (715.3 / 566.4) | 19.9× | ~450 ms | 1.01 GiB |
+| Full `q4_1` | 1911.6 ms (1632.4 / 275.7) | 5.8× | 4323.5 ms (3606.4 / 708.4) | 5.9× | ~1.0 s | 2.67 GiB |
+| Full `f16` | 2181.3 ms (1591.5 / 586.9) | 5.0× | — | — | — | — |
+
+Before the AVX2 optimization pass, Nano `q4_1` measured 1128 ms (929 / 195; 9.8×) on JFK and 2889 ms (2283 / 600; 8.9×) on the 25.68 s clip — the current path is ~2.2–2.5× faster overall. Main changes: direct F16C conversion and unchecked u16 reads in SIMD kernels, per-tile weight dequantization (no full-matrix f32 scratch), hoisted RoPE table + AVX2 encoder/decoder attention kernels, vectorized exp-based softmax/SiLU/GLU/RMSNorm/residual, channel-last vectorized subsampler, reused encoder scratch buffers, spin-then-park worker pool, 4-row blocked GEMV for all formats, and default int8-activation decoder GEMV (decoder ~10–20% faster: interleaved A/B JFK 26 tokens ~139 → ~118 ms, 25.68 s ~415 → ~350 ms; microbench `16384x1024` q4_1 29.6 → 52.9 GB/s at 8 threads).
+
+Validation: on Nano's 28-clip `tests/samples.json`, `f16` verbatim **28/28 exact**, `q4_1` **21/28 exact** with the float GEMV and **20/28 exact** with the default int8-activation GEMV (extra difference: `vi_vn-1675` `"she"` → `"si"`; set `LUNATIC_ASR_ACT_Q8=0` for the float path). Full's 28-clip set: `f16` **27/28 exact**, `q4_1` **21/28 exact**; JFK and 25.68 s transcripts are unchanged across both paths. `cpu_live` (CLI + streaming) passes; `model` 104, `lunatic-asr` 16, and `lunatic-local` 33 tests pass; scalar/SIMD parity tests still pass. All seven formats (`q4_0`, `q4_1`, `q5_0`, `q8_0`, `f16`, `bf16`, `hybrid`) transcribe JFK exactly.
+
+Skipped/unchecked: AVX-512 helper kernels (attention, activations, subsampler, int8 GEMV) dispatch to AVX2 on AVX-512 CPUs — only the GEMM/GEMV AVX-512 paths are 512-bit; SMT (`LUNATIC_ASR_THREADS=16`) was tested and is much slower with the spin-wait pool; Full with HTTP `serve`/streaming/chunking was not exercised.
 
 ### Qwen3.5 / 3.6 / 3.8 on AMD RDNA 3.5 (Vulkan)
 
@@ -937,9 +1015,11 @@ crates/
   vk/         Vulkan (Linux) & native Metal 4 (macOS: MTL4CommandQueue/ArgumentTable/ResidencySet + 27 MSL shaders) runtime
   kernels/    SPIR-V / Metal build script, kernel wrappers, GPU-vs-CPU parity & M4 silicon ceiling benchmarks
   model/      Model configs, CPU reference oracles, XMX/Metal vision encoder (`qwen3vl`, `inkling2v`), GPU decode/prefill graphs (`inkling2_loop`, `qwen4exp`, `qwen35moe`, `qwen35`, `flint`, `dflash_gpu`, `dspark_gpu`)
-  tokenizer/  Byte-level BPE tokenizer with exact llama.cpp parity
-  serve/      Hyper HTTP server (/v1/chat/completions, /v1/messages, /v1/decisions, /v1/systemone, SSE streaming)
-  cli/        `lunatic-local` CLI binary + benchmark/profiling tools
+  tokenizer/    Byte-level BPE, Tekken v15, tiktoken & Qwen2 NFC tokenizers
+  lunatic-asr/  Embeddable Rust Speech-to-Text library (Cohere Transcribe 2.0, Nemotron 3.5 ASR, Whisper Large v3)
+  lunatic-tts/  Embeddable Rust Text-to-Speech library (Qwen3-TTS-12Hz 0.6B/1.7B on Apple Silicon Metal + CPU FP32 oracle)
+  serve/        Hyper HTTP server (/v1/chat/completions, /v1/responses, /v1/messages, /v1/decisions, /v1/systemone, SSE streaming)
+  cli/          `lunatic-local` CLI/HTTP binary (`serve`, `probe`, `catalog`, `info`, `transcribe`, `speak`) + `perf_*` harnesses
 ```
 
 ## Verified Apple Silicon (10-Core Apple M4, 16 GiB UMA, Metal 4) Benchmarks
@@ -1009,9 +1089,21 @@ For a [high-reuse function rename](../recipes/flint-v1.1/flint-v1.1-m4-16gb.md#w
   - **16-Lane/Block `IQ3_S`/`IQ3_XXS`/`IQ2_S/XS/XXS`/`IQ1_S/M` MoE + K-Tiled `Q8_0`/`BF16`/`IQ` & Zero-Table `Q4_K`/`Q5_K`/`Q6_K` GEMVs + Native `qwen4_pf_ops.metal` & `q6kp_screen.metal`:** Eliminates 8-lane SIMD under-utilization on `K = 512` `w_down_exps` via 16-lane/block `sh_af` (`SB_STRIDE = 17`) + `sh_grid` threadgroup SRAM codebook caching and branchless IEEE-754 sign-bit XOR in `gemv_id_misc.metal` (with K-tiled `sh_af` across `M = 4..8`), caches `K = 256..8192` activations in threadgroup SRAM across all `BF16` (`qwen4_ops.metal`) and `Q8_0` (`gemv_q8.metal`) dense projections at `M = 1..8`, eliminates `Q4_K` shared-table bank conflicts and `Q6_K` `4*M` activation sums via 2-op signed two's-complement shift-XOR (`^ 0x80808080u`) + 2× wider `M >= 4` `SH_SB = 256` tiles in `gemv_kq.metal` (`3.905 ms = 106.8 GB/s` zero-copy on full `248K × 2048` `Q6_K` LM head, or `2.985 ms = 1.48×` faster with opt-in planar screened `LUNATIC_Q6KP=1` via `q6kp_screen.metal`), replaces SPIRV-Cross prefill elementwise/sort ops with hand-written `qwen4_pf_ops.metal` (`8.7×` faster lock-free SIMD peer-dedup `PF_OP_MOE_SORT_TILES` + single-read register-cached `PF_OP_MOE_SHEXP_COMBINE`), merges `ffn_gate_shexp + ffn_up_shexp` (`[1024, 2048]`) to save 41 dispatches/step, and accelerates grouped MoE prefill (`qwen4_moe_mm.metal`) via 3-tier `BN ∈ {16, 32, 64}` workgroup sizing, `cnt_pad8` partial-tile culling, and safe `sh_p`/`sh_ksigns` SRAM codebooks.
   - **Unified `blk.40` `MTP + ShadowBurstDrafter + T > 0` Speculative Engine & Bit-Exact Deterministic Sparse QSA:** Routes `k = 1` `blk.40` MTP (inline or external `*mtp*.gguf` / `Strata_mtp-*.gguf`, `49,152`-row draft vocab shortlist by default via `QWEN4_MTP_VOCAB`) through `cmd_m2` and batches accepted rounds' `[d0, bonus]` pre-attention `eh_proj + hc_attn + K/V/idx_k` projections into a single `M = 2` pass (`cmd_mtp_acc_and_draft`), while dynamically switching round-by-round to `M ∈ {4, 8}` `ShadowBurstDrafter` / OpenAI `"prediction"` bursts (`232.0 tok/s` plain -> `364.5–378.2 tok/s` hybrid MTP+Burst, `7.359 ms` `M = 4` verify on 4L M4) and exact `T > 0` Leviathan/Chen rejection sampling (`T = 0.6, top_p = 0.95`), alongside zero-atomic warp-prefix radix top-k + 2048-element bitonic-sorted 4-query union in `qwen4_qsa_idx.metal`.
 - **Native Block-8 `DFlash 2` Speculative Engine (`Qwen4DFlash2Gpu`, auto-discovered from sibling or `MTP/dflash-Qwen4-*.gguf` or `--draft`):**
-  Captures target `attn_hc` taps (`l ∈ [20, 24, 28, 32, 36]`) directly in `F16` during prefill and verify, runs all 5 dynamic-depthwise-conv + sliding-window GQA draft layers in a single pre-recorded Metal 4 command buffer against a `49,152`-row dynamic UMA `lm_head` shortlist (`5×` less draft LM-head traffic), and selects the optimal 8-token joint chain via `< 15 µs` host-resident predecessor/successor Markov codebooks (`0 MB` wired GPU memory; also skips loading 1-token MTP to save `~1 GiB` UMA).
-- **Single-Slot FP16 `ReplaySSM` + Shape-Routed `M ∈ {1, 2, 4, 8}` Verify + `BurstEdit` & `T > 0` Rejection Sampling:**
-  Halves 30-layer GDN recurrent state storage (`60 -> 30 MiB/slot`, finite-clamped FP16 storage with FP32 register math and bit-exact per-token FP16 state rounding across `M = 1..8`, `cos = 0.999933–0.999973`) and replaces the 9-slot speculative state ring with zero-write read-only verify + `< 0.3 ms` in-place `ReplaySSM` commit (**`-382 MiB` UMA RAM** across live + 3 `PrefixSlot`s, including `100 µs` `DFlash 2` KV-ring prefix snapshots), combined with `ShadowBurstDrafter` / OpenAI `"prediction"` and exact `accept_or_resample_f32` sampling.
+  Captures target `attn_hc` taps (`l ∈ [20, 24, 28, 32, 36]`) directly in `F16` during prefill and verify, runs all 5 dynamic-depthwise-conv + 128-WG `SPLIT_RING` sliding-window GQA draft layers (`32×8` `simdgroup_matrix` on M1–M4, `64×8` Metal 4 `matmul2d` NAX on M5/M6+) + 2-stage partitioned `Q4_OP_DF2_TOPK16` in a single pre-recorded Metal 4 command buffer against either a `98,304`-row ranked UMA shortlist (`< 64 GiB` heap, seeded with prompt `observe_tokens`) or the full `248,320`-vocab zero-copy `output.weight` (`>= 64 GiB` heap via `pipe_q8_m_mma` / `pipe_q4_mm`), selects the globally optimal 8-token chain via exact 7-step Viterbi dynamic programming over host-resident `256`-rank Markov codebooks (`0 MB` wired GPU memory), and dynamically gates verify width (`M ∈ {2, 4, 8}`, `LUNATIC_VERIFY_ROWS=all` to disable) via online-calibrated expected-tok/s cost curves.
+- **Single-Slot FP16 `ReplaySSM` + Hardware-Matrix `M ∈ {2, 4, 8}` Verify + `M = 32..192` Wide `BurstEdit` & 3-Tier PLE Streaming (`M1..M6+`, `Base / Pro / Max / Ultra`):**
+  Routes all `Q4_K`/`Q5_K`/`Q6_K` dense projections (`>= 256×256`) and LM heads at `M ∈ {4, 8}` through `(q8, sa)` `pipe_q4_mm_q8` (`32×8` `BK=64` on M1–M4, `64×8` NAX on M5/M6+ for `rows >= 2048`), `Q8_0` dense/LM heads through `pipe_q8_m_mma`, and all `IQ1_S/M`, `IQ2_S/XS/XXS`, `IQ4_XS`, `Q4_K`, `Q5_K`, `Q6_K` experts through unrolled 2-row `gemv_id_misc.metal` across `M = 1..8`; deduplicates `MTLComputePipelineState`s across all 40 layers via 128-bit content hashing + startup GPU warmup; snapshots `i_res_end` per `PrefixSlot` with 6 compact `512`-row history banks + 12 recurrent anchors under `--slots 1`; bridges 1-token prompt/prediction edits at distance 0 before escalating to `M = 32 → 96 → 192` wide prefill verification; and dynamically selects `pread + F_NOCACHE + 168 MiB` (2.1M-row) 2-way PLE caching on tight UMA (`16–36 GiB`), demand-paged `mmap` on `48 GiB`, or 4-thread `MADV_WILLNEED` pre-warmed `mmap` + `2 GiB` `f32` cache on `>= 64 GiB` Max/Ultra.
+
+### Qwen4-35B-A3B (`UD-IQ1_M` + `DFlash-2`) on 16 GiB Apple M4 — Live HTTP Benchmark vs. Splash 1.9.0
+
+Measured on a **10-core Apple M4 (16.0 GiB UMA, `11.84 GiB` Metal working set, macOS 26.6.2, Metal 4)** serving 40-layer `unsloth/Qwen4-35B-A3B-GGUF:UD-IQ1_M` (`9.81 GiB` wired GPU trunk + `10.73 GiB` `IQ4_NL` PLE shard 2 via uncached `pread` `F_NOCACHE`) + `Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf` over streaming `/v1/chat/completions` (`temperature: 0.0`, `reasoning_effort: "none"`, `--ctx 16384 --slots 1`, no `"prediction"` field). Splash 1.9.0 uses `int8` KV/cached states, a `58%`-resident (`4.7 GiB`) paged expert window, and `BF16` `incoai/Qwen4-35B-A3B-DFlash2`; `lunatic-local` keeps **100% of `9.81 GiB` trunk & expert weights wired** with **`FP16` KV & GDN states**. Full kernel profile and M1–M6+ scaling notes in [`recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-16gb.md`](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-16gb.md).
+
+| Workload | Splash 1.9.0 TTFT | `lunatic-local` TTFT | Splash 1.9.0 Decode | `lunatic-local` Decode |
+|---|---:|---:|---:|---:|
+| **Cold — Prose / Rust / Python** *(79–83 tok)* | `1,578.6 / 810.9 / 934.3 ms` | **`517.7 / 441.9 / 438.0 ms`** | `45.5 / 50.6 / 69.9 tok/s` | `34.9` / **`50.1`** / `53.9 tok/s` |
+| **Cold — 1-Val JSON Edit / Code Bugfix Edit** *(389 / 339 tok)* | `1,589.4 / 1,495.6 ms` | **`1,284.1 / 1,123.9 ms`** | `82.8 / 94.0 tok/s` | **`147.3 / 131.2 tok/s`** |
+| **Rotated 3-Prompt Repeat (`Prose → Rust → Python`)** | `1,158.0 / 964.2 / 998.1 ms` *(0% hit)* | **`3.74 / 4.39 / 3.72 ms`** *(100% hit)* | `39.8 / 49.1 / 71.5 tok/s` | `35.6` / **`51.2`** / `55.4 tok/s` |
+| **Warm — 1-Val JSON Edit / Code Bugfix Edit** | `89.79 / 167.21 ms` | **`3.16 / 2.96 ms`** *(100% hit)* | `122.0 / 124.2 tok/s` | **`151.2 / 134.3 tok/s`** |
+| **Multi-Turn Agentic (`Turn 1` → `Turn 2 Cont.`)** | `1,052.40 → 423.34 ms` *(224/278)* | **`3.76 → 276.75 ms`** *(238/278)* | `66.4 → 77.4 tok/s` | `56.9 → 52.0 tok/s` |
 - **Multi-Chunk Prefill & UMA Oversubscription Optimizations:**
   Skips unread final-layer (`blk.39`) `Q`/FA2/256-expert MoE work on middle prefill chunks, deduplicates repeated per-chunk Layer-1 PLE n-gram rows in L1 with overlapped next-chunk `MADV_WILLNEED` / NVMe prefetch (plus automatic `exFAT` random-read filesystem warning), and slices oversized `.qsc` sidecars into `256 MiB` decayed-hotness `MTLResidencySet` windows on 16–36 GiB Macs.
 
