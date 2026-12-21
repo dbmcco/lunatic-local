@@ -46,6 +46,14 @@ pub fn steps_aside(writer_batch: bool, waiters: &[Waiter]) -> bool {
 /// stepped aside rejoins at the back, so the first ready index is the longest waiter and writers rotate.
 /// `None` when the top class has nobody ready: the queue's existing order then decides.
 pub fn pick_ready(batch: &[bool], uncached: &[usize]) -> Option<usize> {
+    pick_held_or_ready(batch, uncached, &[])
+}
+
+/// `pick_ready`, after any request the engine could not park (`hold`): that one runs at once, whatever its class.
+pub fn pick_held_or_ready(batch: &[bool], uncached: &[usize], hold: &[bool]) -> Option<usize> {
+    if let Some(i) = hold.iter().position(|h| *h) {
+        return Some(i);
+    }
     let top_is_interactive = batch.iter().any(|b| !b);
     batch
         .iter()
@@ -62,6 +70,9 @@ pub struct SliceCarry {
     pub first_ms: Option<u128>,
     pub written: usize,
     pub slices: u32,
+    /// The engine could not park the last segment (no acknowledged save): the request goes straight back on, while
+    /// its live state is still in place, and writes to the end without stepping aside again.
+    pub hold: bool,
 }
 
 #[cfg(test)]
@@ -146,6 +157,12 @@ mod tests {
         assert_eq!(pick_ready(&[true, false], &[1, 13_000]), None);
         assert_eq!(pick_ready(&[true, true], &[5_000, 9_000]), None);
         assert_eq!(pick_ready(&[], &[]), None);
+    }
+
+    #[test]
+    fn a_request_the_engine_could_not_park_runs_at_once() {
+        assert_eq!(pick_held_or_ready(&[false, true, false], &[1, 1, 1], &[false, true, false]), Some(1));
+        assert_eq!(pick_held_or_ready(&[false, false], &[20, 1], &[false, false]), Some(0));
     }
 
     #[test]

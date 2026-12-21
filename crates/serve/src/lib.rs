@@ -2790,10 +2790,18 @@ fn pop_next(
     if slice::slice_tokens() > 0 {
         // Under decode slices the ready request that has waited longest goes next, so writers rotate; and the
         // writer learns here which waiters cannot speak soon, so it does not step aside for them again.
-        let uncached: Vec<usize> =
-            q.iter().map(|r| if r.mm.is_some() { usize::MAX } else { eng.uncached_tokens(&r.ids) }).collect();
+        // A writer that stepped aside is owed its turn: it is ready by construction (its answer so far is parked).
+        let uncached: Vec<usize> = q
+            .iter()
+            .map(|r| match (&r.slice, &r.mm) {
+                (Some(_), _) => 0,
+                (None, Some(_)) => usize::MAX,
+                (None, None) => eng.uncached_tokens(&r.ids),
+            })
+            .collect();
         let batch: Vec<bool> = q.iter().map(|r| r.batch).collect();
-        let pick = slice::pick_ready(&batch, &uncached);
+        let hold: Vec<bool> = q.iter().map(|r| r.slice.is_some_and(|c| c.hold)).collect();
+        let pick = slice::pick_held_or_ready(&batch, &uncached, &hold);
         *cold.lock().unwrap() = q
             .iter()
             .zip(&uncached)
@@ -2962,7 +2970,29 @@ pub fn drain_generation_queue(
             break;
         }
         if front_is_mm || max_slots <= 1 || (q_len == 1 && !front_is_sampled_cuda) {
+            // A request that left while parked gives its pin back, like one that runs now (below).
+            #[cfg(feature = "vulkan")]
+            if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+                for r in queue.lock().unwrap().iter() {
+                    if (r.slice.is_some() || r.first_cached.is_some())
+                        && (r.tx.is_closed() || r.cancel.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        q4.release_park(&r.ids);
+                    }
+                }
+            }
             let Some(mut item) = pop_next(&eng, queue, queue_policy_sjf() && !front_is_mm, &slice_cold) else { continue };
+            // A parked request runs (or is dropped) now: its yield point may go. Only a Qwen4 engine with room to
+            // park one more can let this request step aside.
+            #[cfg(feature = "vulkan")]
+            let can_park = if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+                q4.release_park(&item.ids);
+                q4.can_park()
+            } else {
+                false
+            };
+            #[cfg(not(feature = "vulkan"))]
+            let can_park = false;
             if item.tx.is_closed() || item.cancel.load(std::sync::atomic::Ordering::Acquire) {
                 eprintln!("{}", dropped_line(unix_ms(), &item.agent, item.ids.len()));
                 continue;
@@ -3003,6 +3033,11 @@ pub fn drain_generation_queue(
             }
             if item.first_cached.is_none() {
                 item.first_cached = Some(item.ids.len().saturating_sub(eng.uncached_tokens(&item.ids)));
+            }
+            if std::env::var("LUNATIC_SLICE_DEBUG").is_ok() {
+                if let Some(c) = &item.slice {
+                    eprintln!("slice-debug: resume agent={} slice={} ids={} uncached={} written={}", item.agent, c.slices, item.ids.len(), eng.uncached_tokens(&item.ids), c.written);
+                }
             }
             let sample_ref = item.sample.as_ref().map(|(c, s)| (c, *s));
             let stops = item.stops.clone();
@@ -3071,7 +3106,7 @@ pub fn drain_generation_queue(
             let mut n_gen = 0usize;
             // Decode slices: once this segment has written a slice, step aside for a waiter that can speak soon.
             // The tokens written so far join the prompt and the request rejoins the queue (below).
-            let slice_q = slice::slice_tokens();
+            let slice_q = if can_park && !item.slice.is_some_and(|c| c.hold) { slice::slice_tokens() } else { 0 };
             let (seg_max, writer_batch) = (item.max_new, item.batch);
             let mut seg: Vec<u32> = Vec::new();
             let mut stepped_aside = false;
@@ -3139,16 +3174,30 @@ pub fn drain_generation_queue(
             };
             if stepped_aside && res.is_ok() && !gone {
                 let prompt_len = item.ids.len();
+                // Park it: the engine pins the answer so far. Without that acknowledgement the request goes straight
+                // back on while its live state is still in place.
+                #[cfg(feature = "vulkan")]
+                let parked = match &mut eng.backend {
+                    Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } => q4.park_turn_end().is_some(),
+                    _ => false,
+                };
+                #[cfg(not(feature = "vulkan"))]
+                let parked = false;
                 let carry = item.slice.get_or_insert(slice::SliceCarry {
                     prompt_len,
                     started: t_run,
                     first_ms: None,
                     written: 0,
                     slices: 0,
+                    hold: false,
                 });
                 carry.first_ms = seg_first(carry);
                 carry.written += n_gen;
                 carry.slices += 1;
+                carry.hold = !parked;
+                if std::env::var("LUNATIC_SLICE_DEBUG").is_ok() {
+                    eprintln!("slice-debug: aside agent={} seg={} n_gen={} cached={} parked={}", item.agent, seg.len(), n_gen, res.as_ref().map(|(_, c)| *c).unwrap_or(0), !item.slice.is_some_and(|c| c.hold));
+                }
                 item.ids.extend_from_slice(&seg);
                 item.max_new -= seg.len();
                 // A sampled answer resumes on a fresh stream of draws, not a replay of the segment before.
