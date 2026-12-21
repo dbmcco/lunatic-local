@@ -966,25 +966,22 @@ fn anchor_thinning() -> bool {
 /// Periodic prefill anchors at every chunk end by default (`QWEN4_ANCHOR_STRIDE` overrides): prefill already splits
 /// there, so an anchor costs one recurrent-state copy and never changes the floating-point path. A second agent
 /// sharing a long system prefix then resumes within one chunk of where the prefixes part.
-fn prefill_targets(
-    hints: &prefix_cache::PromptHints, points: &[usize], pos: usize, end: usize, stride: usize,
-) -> Vec<(usize, prefix_cache::AnchorKind)> {
-    let mut hints = hints.clone();
-    // Extra local cuts require a full Metal tile. Explicit upstream boundaries
-    // remain exact (the backend also supports single-token steps).
-    hints.breakpoints.extend(points.iter().copied().filter(|&p| p.saturating_sub(pos) >= 8));
-    hints.plan_prefill_anchors(end, pos, 1, stride.min(2048), 0)
+/// The next prefill chunk's length at absolute position `pos` with `rem` tokens left: `chunk_cap`, cut short to end
+/// at the first anchor point inside it (`set_anchor_points`) so an anchor can be saved exactly there. A point closer
+/// than 8 tokens is skipped (chunked prefill needs 8 rows).
+fn split_chunk(pos: usize, rem: usize, chunk_cap: usize, points: &[usize]) -> usize {
+    let n = rem.min(chunk_cap);
+    points.iter().find(|&&b| b >= pos + 8 && b < pos + n).map(|&b| b - pos).unwrap_or(n)
 }
 
 #[cfg(test)]
 #[test]
 fn chunks_end_at_anchor_points() {
-    // Exercise the targets used by the actual prefill loop, including a near boundary.
-    let split_chunk = |pos: usize, rem: usize, cap: usize, points: &[usize]| {
-        prefill_targets(&Default::default(), points, pos, pos + rem, cap)
-            .first().map_or(rem, |&(p, _)| p - pos).min(cap).min(rem)
-    };
     assert_eq!(split_chunk(0, 10_000, 2048, &[]), 2048);
+    // The leading scaffold is a real chunk boundary even though 13 rows cannot be
+    // cached. Its adjacent 16-row common prefix cannot start a second Metal tile.
+    assert_eq!(split_chunk(0, 24_000, 2048, &[13, 16]), 13);
+    assert_eq!(split_chunk(13, 23_987, 2048, &[13, 16]), 2048);
     assert_eq!(split_chunk(8192, 2233, 2048, &[10_001]), 1809); // the fixed opening ends inside this chunk
     assert_eq!(split_chunk(10_001, 424, 2048, &[10_001, 10_380]), 379); // a point at pos itself is behind us
     assert_eq!(split_chunk(100, 500, 2048, &[104]), 500); // closer than 8: no split
@@ -5054,7 +5051,7 @@ impl Qwen4Gpu {
         // (`anchor_stride(chunk_cap)`) owns the periodic anchors so prefill never splits a chunk
         // at an arbitrary offset (which would change the floating-point path vs a cold run).
         let anchor_targets = if save_mid_anchors {
-            prefill_targets(&self.prompt_hints, &self.anchor_points, pos, total_end, periodic_stride)
+            self.prompt_hints.plan_prefill_anchors(total_end, pos, 1, periodic_stride.min(2048), 0)
         } else {
             Vec::new()
         };
@@ -5107,7 +5104,10 @@ impl Qwen4Gpu {
                 continue;
             }
 
-            let chunk_n = safe_idx_ring_chunk(pos, eff_rem.min(chunk_cap));
+            // Structural hints bound this step, but a local tile boundary is not
+            // necessarily a cacheable anchor. Compute it from the actual cursor:
+            // filtering by MIN_ANCHOR_LEN here would change the numerical path.
+            let chunk_n = safe_idx_ring_chunk(pos, split_chunk(pos, eff_rem, chunk_cap, &self.anchor_points));
             let slice = &prompt[off..off + chunk_n];
             let is_middle_chunk = off + chunk_n < prompt.len();
 
@@ -5139,7 +5139,7 @@ impl Qwen4Gpu {
                 if is_middle_chunk {
                     let next_off = off + chunk_n;
                     let next_rem = prompt.len() - next_off;
-                    let next_n = next_rem.min(chunk_cap);
+                    let next_n = split_chunk(pos + chunk_n, next_rem, chunk_cap, &self.anchor_points);
                     let next_slice = &prompt[next_off..next_off + next_n];
                     let mut pf_hist: Vec<u32> = tmp_hist[tmp_hist.len().saturating_sub(2)..].to_vec();
                     let mut next_rows = Vec::with_capacity(next_n * self.cfg.ple_n_heads as usize);
@@ -5198,14 +5198,17 @@ impl Qwen4Gpu {
                     break;
                 }
             }
-            if save_mid_anchors && !saved_here && is_middle_chunk && pos.saturating_sub(last_periodic_pos) >= periodic_stride {
+            let at_point = self.anchor_points.contains(&pos);
+            if save_mid_anchors && !saved_here && is_middle_chunk
+                && (at_point || pos.saturating_sub(last_periodic_pos) >= periodic_stride)
+            {
                 if with_mtp && self.has_mtp {
                     self.mtp_kv_len = pos as u32;
                 }
                 let _ = self.save_mid_prefill_anchor(
                     gpu,
                     with_mtp && self.has_mtp,
-                    prefix_cache::AnchorKind::Periodic,
+                    if at_point { prefix_cache::AnchorKind::Structural } else { prefix_cache::AnchorKind::Periodic },
                 );
                 last_periodic_pos = pos;
             }
