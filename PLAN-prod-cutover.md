@@ -318,3 +318,11 @@ blocked until then. Anything that restarts the lane before that resets it again,
 free GPU on 20 Dec; most of that window had image-eval or a batch caller in front of it, so it measures nothing. A
 quiet-window decode measurement is the next number worth taking, not a prune.
 
+
+**21 Dec 08:25 ET (UTC-05:00), further restarts on Braydon's word ("restart services as you need to").** Two trial
+starts from `.worktrees/v060` at about 08:00 and 08:02 (the gemv_kq single-block path on; then the same with the
+DFlash-2 drafter `models/qwen4_draft/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf`), back to `prod` at about 08:12, and `prod`
+again after the rebuild. Prod now also has the gemv_kq single-block path on, as upstream ships it (3b90778): parity
+test 3 of 3, answers byte-identical, identity gate 8 of 8. **The soak clock for this binary starts at the last of
+these restarts.** Drafter result: identical text to MTP in 5 of 5 kinds; faster on JSON (90.6 against 73.1 tok/s) and
+file edits (131.6 against 124.6), slower on prose (56.2 against 72.0) and chat (50.5 against 72.0). Prod stays on MTP.
