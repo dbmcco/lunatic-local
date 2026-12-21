@@ -397,3 +397,32 @@ port defect: with the GPU free the same class of binary reads 850. What is still
 decode slices contribute, because there is no old-binary measurement at 12:07 to compare against, and taking one means
 another restart. Not worth it while the soak is clean.
 
+
+## 23. 21 Dec 14:07 ET (UTC-05:00) - clean until 14:07:02, then a restart after a 51.6k prompt outlived its caller
+
+Wake check for 12:07-14:07: 262 requests, 230 done, 26 `gone=1` (25 of them `python-httpx`, one unnamed; `tessera-card`
+had 66 requests and **none** abandoned), 3 requeues, 32 dropped, **0 panics, 0 divergence**. Decode median **71.3**,
+prefill median **818** - the second clean window in a row on speed.
+
+**The lane restarted at 14:07:02 from the primary tree.** Not mine, and no panic or divergence line precedes it. What
+precedes it is worth more than the restart:
+
+```
+lunatic: request 1797879663287 agent=python-httpx/0.28.1
+lunatic: generation failed: generation cancelled during prefill
+lunatic: done 1797879723945 agent=python-httpx/0.28.1 prompt=51580 cached=627 first_ms=- gen=0 total_ms=60644 gone=1
+```
+
+A **51,580-token cold prompt**, cancelled during prefill at 60.6 s because the caller left. The arithmetic is not
+subtle: at the 850 tok/s this lane now reads, 51.6k tokens is **61 seconds of prefill alone**, before a single token is
+generated. Any caller whose own budget is 60 s will abandon that prompt every time, and it will look like an engine
+failure while being nothing but a timeout that cannot fit. Either that caller's budget goes up or its prompt gets
+trimmed; a faster engine cannot fix a request that is larger than its window.
+
+**This is now the sixth start today** (08:02, 08:07, 08:10, 08:19, 08:31, 14:07). Every one resets the soak, and the
+gate is **14:07 ET on 22 Dec**. No prune, no `STOP`, no cron edit.
+
+**The next question for Braydon, not for me to decide:** who is restarting the lane at 14:07 and why. If it is his own
+hand, fine and the clock is his. If it is an agent that thinks it owns production, that is the thing to fix before any
+worktree is pruned, because a prune under a live restart loop is how a working lane disappears.
+
