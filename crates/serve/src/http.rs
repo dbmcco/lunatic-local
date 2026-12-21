@@ -196,6 +196,7 @@ struct SrvCtx {
     extra_stops: Vec<u32>,
     default_effort: Option<String>,
     queue: Mutex<VecDeque<QueuedGenReq>>,
+    queue_decisions: bool,
     worker_active: AtomicBool,
     /// Set if the generation worker unwinds. The engine mutex is poisoned by then and
     /// the server can never recover without a restart, so `/health` must report failure.
@@ -214,8 +215,8 @@ fn queued_prompts(ctx: Arc<SrvCtx>) -> model::qwen4::YieldProbe {
             .lock()
             .unwrap()
             .iter()
-            .filter(|r| r.mm.is_none())
-            .map(|r| r.ids.clone())
+            .filter(|r| r.mm.is_none() && r.live())
+            .map(|r| (r.ids.clone(), r.branch_tokens()))
             .collect()
     })
 }
@@ -227,15 +228,15 @@ fn queued_interactive(ctx: Arc<SrvCtx>) -> model::qwen4::YieldProbe {
             .lock()
             .unwrap()
             .iter()
-            .filter(|r| r.mm.is_none() && !r.batch)
-            .map(|r| r.ids.clone())
+            .filter(|r| r.mm.is_none() && !r.batch && r.live())
+            .map(|r| (r.ids.clone(), r.branch_tokens()))
             .collect()
     })
 }
 
 impl SrvCtx {
     fn new(engine: SharedEngine, default_effort: Option<String>) -> Arc<Self> {
-        let (tok, model_name, max_model_len, dialect, supports_vision, decision_only, is_qwen4, extra_stops) = {
+        let (tok, model_name, max_model_len, dialect, supports_vision, decision_only, is_qwen4, extra_stops, queue_decisions) = {
             let eng = engine.lock().unwrap_or_else(|p| p.into_inner());
             (
                 eng.tok.clone(),
@@ -246,6 +247,12 @@ impl SrvCtx {
                 eng.is_decision_only(),
                 eng.is_qwen4(),
                 eng.extra_stops.clone(),
+                match &eng.backend {
+                    #[cfg(feature = "vulkan")]
+                    crate::Backend::Vulkan { graph: crate::ModelGraph::Qwen4(..), .. } => true,
+                    #[allow(unreachable_patterns)]
+                    _ => false,
+                },
             )
         };
         Arc::new(Self {
@@ -261,6 +268,7 @@ impl SrvCtx {
             extra_stops,
             default_effort,
             queue: Mutex::new(VecDeque::new()),
+            queue_decisions,
             worker_active: AtomicBool::new(false),
             worker_panicked: AtomicBool::new(false),
             started_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
@@ -1712,16 +1720,22 @@ fn enqueue_prepared(
         error_out: Some(error),
         cancel,
         enqueued_at: std::time::Instant::now(),
+        progress_at: None,
         max_new,
         sample,
         stops: prepared.stops,
-        tx,
+        tx: crate::QueueReply::Tokens(tx),
         agent: REQUEST_AGENT.try_with(|a| a.clone()).unwrap_or_else(|_| "-".into()),
         batch: REQUEST_BATCH.try_with(|b| *b).unwrap_or(false),
         first_cached: None,
         slice: None,
     });
     drop(pending);
+    start_worker(&ctx);
+    Ok((job, rx))
+}
+
+fn start_worker(ctx: &Arc<SrvCtx>) {
     if ctx
         .worker_active
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1761,7 +1775,6 @@ fn enqueue_prepared(
             }
         });
     }
-    Ok((job, rx))
 }
 
 fn rand_id() -> String {
@@ -4381,6 +4394,65 @@ fn decision_err_resp(e: DecisionErr) -> Response<Body> {
         .unwrap()
 }
 
+async fn dispatch_decision(
+    ctx: Arc<SrvCtx>, input: crate::decisions::DecisionInput,
+    questions: Vec<crate::decisions::DecisionQuestion>, systemone: bool,
+) -> anyhow::Result<crate::decisions::DecisionResult> {
+    if !ctx.queue_decisions || ctx.dialect != ModelDialect::Qwen || !input.images.is_empty() {
+        return Ok(tokio::task::spawn_blocking(move || {
+            evaluate_decisions(&ctx.engine, &input, &questions, systemone).map(|m| (questions, m, None))
+        }).await?);
+    }
+
+    let unavailable = || if systemone {
+        DecisionErr::systemone_bad(StatusCode::SERVICE_UNAVAILABLE, UNHEALTHY_MSG)
+    } else {
+        DecisionErr::openai(StatusCode::SERVICE_UNAVAILABLE, UNHEALTHY_MSG)
+    };
+    if ctx.is_unhealthy() { return Ok(Err(unavailable())); }
+    let (reply, outcome) = tokio::sync::oneshot::channel();
+    let tok = ctx.tok.clone();
+    let work = match tokio::task::spawn_blocking(move || {
+        crate::decisions::DecisionWork::prepare(&tok, input, questions, systemone, reply)
+    }).await? {
+        Ok(work) => work,
+        Err(e) => return Ok(Err(e)),
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut guard = CancelOnDrop::new(cancel.clone());
+    let request = QueuedGenReq {
+        #[cfg(feature = "vulkan")]
+        trial: None,
+        #[cfg(feature = "vulkan")]
+        park: None,
+        ids: work.prepared.work_ids(),
+        mm: None,
+        prediction_tokens: None,
+        shadow_views: Vec::new(),
+        prompt_hints: Default::default(),
+        cached_out: None,
+        prompt_tokens_out: None,
+        prefix_report_out: None,
+        error_out: None,
+        cancel,
+        enqueued_at: std::time::Instant::now(),
+        progress_at: None,
+        max_new: 0,
+        sample: None,
+        stops: Vec::new(),
+        tx: crate::QueueReply::Decision(Box::new(work)),
+        agent: REQUEST_AGENT.try_with(|a| a.clone()).unwrap_or_else(|_| "-".into()),
+        batch: REQUEST_BATCH.try_with(|b| *b).unwrap_or(false),
+        first_cached: None,
+        slice: None,
+    };
+    ctx.queue.lock().unwrap().push_back(request);
+    start_worker(&ctx);
+    let result = outcome.await.unwrap_or_else(|_| Err(unavailable()));
+    guard.disarm();
+    Ok(result)
+}
+
 async fn decisions_openai(
     ctx: Arc<SrvCtx>,
     danger_zone_images: bool,
@@ -4390,16 +4462,13 @@ async fn decisions_openai(
         Ok(p) => p,
         Err(e) => return Ok(decision_err_resp(e)),
     };
-    let engine = ctx.engine.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        evaluate_decisions(&engine, &parsed.input, &parsed.questions, false).map(|m| (parsed, m))
-    })
-    .await?;
+    let res = dispatch_decision(ctx, parsed.input, parsed.questions, false).await?;
     match res {
-        Ok((parsed, m)) => {
+        Ok((questions, m, wait_ms)) => {
+            let wait_ms = wait_ms.map_or_else(String::new, |ms| format!(", queue;dur={ms:.1}"));
             let payload = format_openai_response(
                 &m.model_name,
-                &parsed.questions,
+                &questions,
                 &m.answers,
                 m.input_tokens,
                 m.cached_tokens,
@@ -4408,7 +4477,7 @@ async fn decisions_openai(
                 .header("content-type", "application/json")
                 .header("x-openjev-model", &m.model_name)
                 .header("x-openjev-cached-tokens", m.cached_tokens.to_string())
-                .header("server-timing", format!("inference;dur={:.1}", m.inference_ms))
+                .header("server-timing", format!("inference;dur={:.1}{wait_ms}", m.inference_ms))
                 .body(full_body(Bytes::from(payload.to_string())))
                 .unwrap())
         }
@@ -4427,17 +4496,14 @@ async fn decisions_systemone(
         Ok(p) => p,
         Err(e) => return Ok(decision_err_resp(e)),
     };
-    let engine = ctx.engine.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        evaluate_decisions(&engine, &parsed.input, &parsed.questions, true).map(|m| (parsed, m))
-    })
-    .await?;
+    let res = dispatch_decision(ctx, parsed.input, parsed.questions, true).await?;
     let total_ms = t_req.elapsed().as_secs_f64() * 1e3;
     match res {
-        Ok((parsed, m)) => {
+        Ok((questions, m, wait_ms)) => {
+            let wait_ms = wait_ms.map_or_else(String::new, |ms| format!(", queue;dur={ms:.1}"));
             let payload = format_systemone_response(
                 &m.model_name,
-                &parsed.questions,
+                &questions,
                 &m.answers,
                 m.input_tokens,
                 0,
@@ -4450,7 +4516,7 @@ async fn decisions_systemone(
                 .header("x-openjev-processing-ms", format!("{total_ms:.1}"))
                 .header(
                     "server-timing",
-                    format!("inference;dur={:.1}, total;dur={total_ms:.1}", m.inference_ms),
+                    format!("inference;dur={:.1}, total;dur={total_ms:.1}{wait_ms}", m.inference_ms),
                 )
                 .body(full_body(Bytes::from(payload.to_string())))
                 .unwrap())
@@ -4460,11 +4526,11 @@ async fn decisions_systemone(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Real byte-level tokenizer with the Qwen3.5 special set, built via `from_hf_dir`.
-    fn test_tokenizer(model_type: &str) -> tokenizer::Tokenizer {
+    pub(crate) fn test_tokenizer(model_type: &str) -> tokenizer::Tokenizer {
         let dir = tempfile::tempdir().unwrap();
         let mut vocab = serde_json::Map::new();
         let mut extra_idx = 0u32;

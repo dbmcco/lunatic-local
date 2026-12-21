@@ -5395,7 +5395,9 @@ impl Qwen4Gpu {
             return !probe().is_empty();
         }
         let margin = yield_margin();
-        probe().iter().any(|p| p.len() - self.reusable_prefix_len(p).min(p.len()) + margin < own_remaining)
+        probe().iter().any(|(ids, branches)| {
+            ids.len() - self.reusable_prefix_len(ids).min(ids.len()) + branches + margin < own_remaining
+        })
     }
 
     /// Save the live prefix to a bank for a yield, with a lease only if an anchor now

@@ -9,7 +9,8 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 /// Lists the prompts waiting in the server's queue (multimodal ones left out); consulted at prefill chunk ends.
-pub type YieldProbe = std::sync::Arc<dyn Fn() -> Vec<Vec<u32>> + Send + Sync>;
+/// Each entry is a cacheable sequence and the extra tokens in independent scoring branches.
+pub type YieldProbe = std::sync::Arc<dyn Fn() -> Vec<(Vec<u32>, usize)> + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub struct Qwen4Config {
