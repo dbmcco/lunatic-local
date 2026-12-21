@@ -3997,6 +3997,27 @@ impl Qwen4Gpu {
         }
     }
 
+    /// Room to park one more request, by the rule a prefill yield uses: parked + running + one free <= banks.
+    pub fn can_park(&self) -> bool {
+        self.banked() && self.pinned_bank_count() + 2 < self.attn_banks.len()
+    }
+
+    /// Park the generation that just ended (a decode slice): pin its turn-end anchor, so neither it nor its bank is
+    /// evicted before the request resumes. `Some(len)` is the hard acknowledgement a prefill yield also needs: an
+    /// anchor in a bank holds exactly `tok_hist`, with MTP state when MTP is in use. `release_park` unpins it.
+    pub fn park_turn_end(&mut self) -> Option<usize> {
+        let len = self.tok_hist.len();
+        let need_mtp = self.has_mtp;
+        let i = self.prefix_slots.iter().position(|a| {
+            matches!(a.bank, AnchorBank::Bank(_))
+                && a.tokens.len() == len
+                && a.tokens[..] == self.tok_hist[..len]
+                && (!need_mtp || a.has_mtp)
+        })?;
+        self.prefix_slots[i].pinned = true;
+        Some(len)
+    }
+
     /// Every bank as eviction sees it, protection marked.
     fn bank_views(&self) -> Vec<BankView> {
         let mut v: Vec<BankView> = (0..self.attn_banks.len())

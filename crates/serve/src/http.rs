@@ -1398,6 +1398,7 @@ fn enqueue_prepared(
         agent: REQUEST_AGENT.try_with(|a| a.clone()).unwrap_or_else(|_| "-".into()),
         batch: REQUEST_BATCH.try_with(|b| *b).unwrap_or(false),
         first_cached: None,
+        slice: None,
     });
     if ctx
         .worker_active
