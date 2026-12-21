@@ -373,3 +373,27 @@ lane (prod pid and binary unchanged):
   (uncommitted work from an earlier session), `up-main` (open upstream PR #141).
 - **S6d is closed by this; there is nothing left for a wake to prune.** Do not prune the five that remain.
 - What to build next and the current state are in `design/caller-identity/HANDOFF.md`.
+
+## 22. 21 Dec 12:07 ET (UTC-05:00) - the first clean window: decode 77.5, prefill 850, no restart in 3 h 36 m
+
+Wake check for 10:07-12:07: 327 requests, 312 done, 32 `gone=1`, 15 requeues, 16 dropped, **0 panics, 0 divergence
+lines**, health ok.
+
+**Decode median 77.5 tok/s. Prefill median 850 tok/s.** Both at or above the 15-18 Dec baseline (60-80 and 776-831),
+and the best pair this lane has recorded since the 19 Dec cutover. The lane has not restarted since 08:31:26 - three
+hours thirty-six minutes, the longest quiet stretch today.
+
+The callers are real work, not a harness: `python-httpx/0.28.1` 152, `tessera-card` 131, `pi/1.10.0` 27.
+
+`gone=1` is not a lane symptom. All 32 are `python-httpx/0.28.1`, and that is 32 of its own 152 requests; `tessera-card`
+(131) and `pi` (27) had **zero** abandons. One caller hanging up on itself a fifth of the time is that caller's budget,
+not the engine's behaviour.
+
+**Gate: 08:31 ET on 22 Dec**, twenty-four quiet hours from the current process. Nothing to prune before then, and
+nothing to roll back - the lane is the best it has measured.
+
+**What this settles and what it does not.** The 322-391 tok/s readings in sections 16-18 were the GPU being busy, not a
+port defect: with the GPU free the same class of binary reads 850. What is still unproven is how much v0.6.0 and the
+decode slices contribute, because there is no old-binary measurement at 12:07 to compare against, and taking one means
+another restart. Not worth it while the soak is clean.
+
