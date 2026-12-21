@@ -3164,11 +3164,17 @@ fn pop_next_by(
                         None
                     }
                 })
-                // A parked batch writer can have yielded to a cold interactive
-                // reader. Its synthetic zero cost must not win back that turn.
-                .or_else(|| (0..q.len())
-                    .filter(|&i| state[i] == slice::Queued::New)
-                    .min_by_key(|&i| (uncached[i], batch[i])))
+                // With no ready foreground turn, compare readers by remaining
+                // work, not a parked writer's synthetic zero. The writer yields
+                // to the reader ahead of it. Once that reader advances and
+                // rejoins at the back, return the turn to the waiting writer.
+                .or_else(|| {
+                    let reader = (0..q.len())
+                        .filter(|&i| state[i] == slice::Queued::New)
+                        .min_by_key(|&i| (uncached[i], batch[i]))?;
+                    let writer = state[..reader].iter().position(|s| *s == slice::Queued::Parked);
+                    Some(writer.unwrap_or(reader))
+                })
         } else {
             slice::pick_ready(&batch, &uncached, &state)
         };
@@ -4050,6 +4056,30 @@ mod queue_order_tests {
         });
         let (edit, _e) = req("edit", 1113);
         assert_eq!(dispatch(&mut [edit, writer].into(), true, true), "edit");
+    }
+
+    #[test]
+    fn a_reader_that_advanced_a_chunk_returns_the_turn_to_a_parked_writer() {
+        // Metal replay: the cold reader yielded at 16397, the batch edit
+        // wrote four tokens, then let the reader advance to 18445.
+        let (mut writer, _w) = req("writer", 1117);
+        writer.batch = true;
+        writer.slice = Some(super::slice::SliceCarry {
+            prompt_len: 1113, started: writer.enqueued_at, first_ms: Some(1), written: 4, slices: 1, hold: false,
+        });
+        let (mut reader, _r) = req("reader", 35441 - 16397);
+        reader.first_cached = Some(0);
+        let mut q = std::collections::VecDeque::from([reader, writer]);
+        let mut advanced = super::pop_next_by(
+            &mut q, &std::sync::Mutex::default(), true, true, true, None, |ids| ids.len(),
+        ).unwrap();
+        assert_eq!(advanced.agent, "reader");
+        advanced.ids.truncate(35441 - 18445);
+        let waiting = std::sync::Mutex::new(q);
+        super::requeue_progress(&waiting, advanced, true);
+        let mut q = waiting.into_inner().unwrap();
+        assert_eq!(dispatch(&mut q, true, true), "writer");
+        assert_eq!(dispatch(&mut q, true, true), "reader");
     }
 
     #[test]
