@@ -453,3 +453,18 @@ One 4,204-token request was logged dropped during warm-up at 15:09:22.095. No cl
 about callers unable to connect while stopped. No new binary, policy or cron deployed.
 Earliest continuous 24 hours: **22 Dec 2026 15:09:00.065 ET (UTC-05:00)**, subject
 to the other S6c checks. This supersedes section 24. Evidence on design/mixed-lane.
+
+## 26. 21 Dec 2026 — requested live rotation measurement
+
+All times ET (UTC-05:00). Drained and saved openings, stopped the normal server (PID 43844)
+at 15:35:52 for the GPU measurement on 18099. Original main launched 15:43:39 per server.log;
+health start **15:43:47.784**, PID 65081. Prod warm-up completed 15:44:14; guard 65499,
+health OK, no 18099 listener. The synthetic check contained Tokyo, not just one word.
+No regular-server dropped lines from drain through warm-up; this cannot count failed connections
+during downtime. No crash, launch configuration change, rollout, cron change or prune.
+Earliest uninterrupted 24 hours: **22 Dec 2026 15:43:47.784 ET (UTC-05:00)** if the
+other S6c checks pass. Supersedes section 25.
+
+Evidence: design/mixed-lane bb5a0a8. Before/after timing and phase trace preceded a second GPU
+client. The subsequent plain-output control saw one extra request during its reader, no matching
+terminal line. All fixture responses were checked independently. Not isolated timing evidence.
