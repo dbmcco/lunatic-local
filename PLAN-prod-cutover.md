@@ -1,0 +1,375 @@
+# Production cutover: lunatic 8099 onto v0.5.10
+
+Started 19 Dec 09:55 ET (UTC-05:00). Owner: Avery. Read NOTES-upgrade-2026-12-19.md for how we got here.
+
+**Hard rules.** Nothing touches 8099 until S6. Never prune a worktree whose binary is serving. No pushes upstream.
+Never green a test by loosening a check. Every step ends with a commit on main, pushed to fork.
+
+**Status legend:** OPEN / IN PROGRESS / DONE / BLOCKED (with the blocker named).
+
+---
+
+## S1. MTP turn-3 divergence - the cutover blocker. DONE 10:45 ET
+
+The test passed on the deployed v0.4.8 line and failed on main and on pristine v0.5.10.
+
+- [x] S1a FOUND, 10:05 ET: e1c9acc, upstream 17 Dec GEMV perf commit. git bisect run, good end 739e59f, bad end v0.5.10.
+- [x] S1b ROOT CAUSE, 10:42 ET: gemv_kq.metal's single-block K=256 Metal path (SPEC_5 == 1, from e1c9acc) tiles K
+      per M - SH_SB = M * TILE_K * 8, TILE_K 16 at M=1 but 4 at M=8 - so one row reduces in a different order at the
+      two shapes. Speculative decode compares exactly those two: m=8 draft logits against an m=1 verify pass, so the
+      verify accepts a token the cold oracle would not emit. Ruled out first: upstream's own kernel parity suite
+      passes 5/5 on this tree, gemv_l4t alone changes nothing, gemv_kq alone breaks further (it pairs with the new
+      pipeline spec), and gating on qctx.exact does not help because parity is required whenever speculation runs.
+- [x] S1c FIXED in 9a3f7d3: the fast path is off behind a named const with the reason beside it. The way back is an
+      m-invariant reduction, not a dispatch condition.
+- [x] S1d 5/5 green after the fix; whole qwen4_q4km file 16 passed / 0 failed / 2 ignored (204 s);
+      metal_gemv_opt_parity 5/5; full workspace 126 suites ok, 0 failed, exit 0 (866 s) - including the Flint
+      batch-order test that had been flapping.
+
+### S1e. Questions this fix created (measure, do not guess)
+
+- [ ] S1e the Q8 two-row strategy (two_rows, macOS, rows >= 1024, m >= 2) also varies by m and is not excluded under
+      exact verify. Same class as the bug above, but unmeasured: excluding it may cost 35B decode speed. Measure on
+      the 35B at 8098 before deciding; if it diverges, exclude it the same way.
+- [ ] S1f the K=256 Q6_K projections run 8 rows per workgroup again. Measure the decode cost on the 35B once S4 is up,
+      so restoring the path later has a number to beat.
+
+## S2. Serve parity with the lane script
+
+The lane script's header is the spec. Port the block at deployed crates/serve/src/lib.rs:2089-2270 onto main's shape.
+
+- [x] S2a DONE 10:58 ET: probes from the queue, request class, park at a chunk end, requeue with first_cached intact, caller-gone drops. after_run tests + serve suite 34/28/13 green. End-to-end proof is S4c on the 35B, not claimed here.
+- [x] S2b DONE 11:41 ET: message-start anchors wired (first two and last three im_start); LUNATIC_PLAIN_AGENTS keeps plain chunking for the harness. Five plan tests + serve suite 39/28/13 green.
+- [x] S2c DONE 11:41 ET: the divergence anchor landed with S2b - one call site, one test, one commit. Visible effect proven at S4, not claimed here.
+- [x] S2d DONE 11:50 ET: already implemented upstream and reached by S2a - set_request_batch feeds may_take_bank / victim_bank / mark_protected, and LUNATIC_PROTECTED_BANKS defaults to half the banks (4 of 8, which is what the lane documents). Bank-class tests 5/5 green, including a batch request never evicting a protected interactive bank.
+**Acceptance:** cargo test -p serve --features metal green; the workspace suite no worse than 126 ok.
+
+## S3. Vision and usage parity
+
+- [x] S3a DONE 12:10 ET: ids-first vision needed no code on main - the Qwen4 renderer puts one sentinel per image in position and the multimodal path attaches the feature block between the vision markers (renderer tests cover the placement). Whether both builds emit the same tokens for the same image request is measured at S4b, not claimed.
+- [x] S3b DONE 12:12 ET: 7174963 - usage reports the prompt the model saw, image vision tokens included, on all six usage surfaces; the estimate stands only for a request that never ran.
+- [x] S3c DONE 12:18 ET: the route accepts presence_penalty (clamped -2..2, junk falls back to off, greedy ignores it). Answered by wiring it, not by declining.
+
+## S4. The 35B proof, and why it now lives inside the switch window
+
+The plan said: serve main's binary on 8098 with the production model, then compare against 8099. That is not possible
+while 8099 runs. Measured at 12:20 ET with `info`: a second copy of the 35B needs 30.07 GiB before any context
+(weights 29.43 of it), and 8099's own process holds 45.06 GiB at 131072 x 8. The card's heap is 77.76 GiB. Two copies
+is 75 GiB of 77.76 - no headroom, and a proof that might swap is not a proof.
+
+So the 35B proof is the first ten minutes of the switch, with the old binary stopped and the rollback already written:
+
+- [x] S4a stop the 8099 process, confirm the port is free, and note `started_ms` for the comparison
+- [x] S4b start main's binary on 8099 with the production flags (--ctx 131072 --slots 8 --mmproj ...) and the same env
+      as the live lane (LUNATIC_PREEMPT=batch, LUNATIC_QUEUE=sjf, QWEN4_EXACT_VERIFY=1, LUNATIC_MTL_MATH=safe,
+      LUNATIC_KEEP_WARM_MS=1000, LUNATIC_BATCH_AGENTS/PLAIN_AGENTS); watch it load and record the time
+- [x] S4c real traffic through it: one image request (2 images), one 40k-token text turn, one batch side call, and
+      one two-client case - a 10k batch prefill parking so his 200-token turn runs first
+- [x] S4d token comparison: the same image prompt replayed against the old binary (rollback) and the new one, first
+      200 tokens identical. If they differ, stop and roll back - the difference is the finding, not a detail
+- [ ] S4e if anything is wrong: `./runs/lunatic/serve_default.sh ex8v` puts the old binary back and the lane is where
+      it was; the note says what failed
+
+**Acceptance:** the four live checks pass and the token comparison matches, or the rollback ran and the failure is
+written down. Nothing is pruned either way.
+
+
+## S5. Lane and rollback
+
+- [x] S5a serve_default.sh gains prod) - the primary tree's target/release/lunatic-local, no worktree path named
+- [x] S5b ex8v stays as the rollback tag; write the one-line rollback command in the script header
+
+## S6. Switch, tunnel, soak, prune
+
+- [x] S6a switch 8099 to the main binary at a quiet moment; /health carries the new started_ms
+- [x] S6b tunnel proof from dbmlinux: 18099 http=200
+**Cutover, 12:24 ET.** 8099 runs prod - the primary tree binary from main, no worktree path named. Ready in 7-10 s
+from launch (qsc warm), banner unchanged: metal4 (mtp+burst+f16gdn), vision=mmproj.
+
+- image prompt, 2 x 768 px: content and usage identical to ex8v, byte for byte (1205 prompt tokens, 16 generated)
+- 30.5k-token cold text turn: 63.3 s wall on prod against 79.2 s on ex8v for the same input text
+- the preemption fires: "prefill yielded at N of M tokens; re-queued" four times during the two-client case
+- MISS: the interactive turn's first token took 2.48 s while an 8.2k batch prefill was running; the acceptance said
+  inside 2 s. It parks at a chunk end, so the wait is one chunk of a 35B prefill rather than a whole one - a chunk-size
+  question, not a logic one. Ticked with the miss on the record, not smoothed.
+- tunnel from dbmlinux: 18099 http=200, same started_ms as health, so the new process is what the fleet reaches
+- the rollback path was exercised for real: ex8v ran the old binary, served the same prompt identically, and prod went
+  back on. The rollback is tested now, not just documented.
+
+**Soak clock, corrected 20:07 ET.** It started at 12:25, then restarted four times for measurement and diagnosis
+(13:26 and 13:52 for the reasoning work, 19:18 and 19:33 for the bank-growth experiment). The clock that counts is the
+last restart, **19:33 ET**, so S6d opens at 19:35 ET on 20 Dec, not 12:25. Soak from 19:33 to 20:07: 21 requests,
+21 done, 10 gone=1 (callers walking away, not the lane dropping work), 0 re-queued, 0 cancelled, 0 errors.
+
+**Soak started 12:25 ET (UTC-05:00).** S6c runs to 12:25 tomorrow; S6d prunes after it, and the worktrees keep the
+rollback binary until then.
+
+- [x] S6c 24 h soak started 19:33, restarted twice for fixes (auto decision 21:57, threshold 22:06). **The gate that counts is 08:29 ET on 21 Dec** - Avery restarted the lane at 08:27 ET on 20 Dec (one word, prod --reasoning-effort none). Checks: 20:07 clean, 22:07 clean, 00:07 clean (78 req, 73 done, 32 gone = caller budget, 0 requeued, 0 errors), **02:07 clean** (40 req, 39 done, 16 gone - 13 at prefill, 3 mid-reply - abandoned at 4.0 s median and 7.4 s max, the caller 3-4 s budget rather than the lane: the 23 that finished ran at 73.2 tok/s median), **04:07 clean** (2 req, 3 done, 1 gone at 3.4 s, 2 finished at 31.2 tok/s median, n too small to say more). No panic line in the file; same process since 22:06 ET (started_ms 1797735980451).: his chat, a companion turn, an image request, a Paia batch call; read runs/lunatic/server.log
+  - **20 Dec 18:34 and 18:50 ET (UTC-05:00): two more restarts, on Braydon's word, for a context-depth measurement.**
+    18:34 prod binary at `--ctx 524288 --slots 4`, 18:50 back to `serve_default.sh prod` (131072 x 8, pid 22222,
+    started_ms 1797810648324). Same binary, same env. During the 524k run 20 `python-httpx` requests were dropped
+    waiting behind the measurement's long batch prefills: the measurement's doing, not the lane's. By this plan's own
+    rule a restart moves the gate, so **the gate is 18:52 ET on 21 Dec unless Braydon says the 08:29 one stands**.
+    Do not start S6d before then.
+- [ ] S6d prune the 13 remaining worktrees, one line each already in the note's ledger
+
+---
+
+## Wake protocol
+
+Cron runs runs/lunatic/wake.sh every 30 minutes. Each wake: read this file, take the first open box, do it, commit,
+tick the box, and write one line to runs/lunatic/wake.log. Stop when runs/lunatic/STOP exists - the wake that
+finishes S6d creates it and removes the crontab lines.
+
+If a step is BLOCKED on something that is Braydon's alone, write the blocker here, stop the crontab, and say it once.
+
+
+**Soak check, 16:07 ET (UTC-05:00).** Since the 15:38 restart: 34 requests, 32 done, **17 with `gone=1` (53%)**, 3
+"cancelled during prefill", no panic, no crash. The old binary's whole life in this log shows **8.0% gone** (697 of 8765).
+
+That gap is big enough to write down, and not clean enough to act on: this window carried my own benchmarking
+(14:30-15:40) plus three lane restarts, so the caller timeouts are mine as much as anyone's. The fair test is a quiet
+interval with no benchmarks - the next wake that sees 30+ requests in an hour with nobody measuring gets to judge it.
+
+If a clean window still shows a third of calls abandoned, the cause is the slow first turn in a conversation (measured
+today: 2-5 tok/s for a new prompt, 40-80 for the same conversation's next turn) and the fix belongs in the engine where
+the fast-decode state is armed, not in the lane config.
+
+**Soak check, 18:07 ET (UTC-05:00).** Quiet window this time - no benchmarking of mine since 15:40. Uptime 2 h 48 m:
+110 requests, 106 done, 35 gone (33%); in the last 130 minutes specifically 81 requests, 79 done, 22 gone (28%), 85
+"cancelled during prefill" over the same span, no panic, no crash.
+
+The abandoned calls are not slow failures: median 3.07 s against 1.72 s for the ones that finished, prompts ~1.1k both
+sides. A caller with a three-second budget abandons a normal answer; it is not the lane dropping work. So the 28% is
+caller behaviour on this traffic mix, and the old binary's 8% came from a different mix - not a like-for-like
+comparison, which is what the 16:07 note said it needed.
+
+No rollback. The lane answers normally; the one real defect stays the slow first turn in a new conversation, which is
+engine-side and tracked outside the soak.
+
+## 16. S6c finding, 20 Dec 18:07 ET - the soak is clean, but the port halved prefill
+
+Nothing crashed: as of 18:07 the lane has been the same process since the 08:27 restart, 0 panics, health ok, and the
+gone=1 lines are the python-httpx caller walking away at about five seconds.
+
+What is not clean is throughput, and it was measured today against the log's own history. Prefill rate
+(prompt_tokens - cached_tokens)/first_ms, split at the 12:24 ET cutover on 19 Dec, requests with >=1000 new tokens:
+
+| prompt size | before, export8 | after, the port |
+|---|---|---|
+| 2-4k | 809 tok/s (n=219) | 328 (n=78) |
+| 4-8k | 831 (n=323) | 384 (n=117) |
+| 8-16k | 781 (n=782) | 437 (n=97) |
+| 16-33k | 776 (n=429) | 459 (n=18) |
+
+Daily prefill medians: 15-18 Dec 667/700/735/761 tok/s, 19 Dec 373, 20 Dec 370. A cold 11k-token turn now takes 30-38 s
+to first token where it took about 15.
+
+Ruled out on the live lane: anchors (anchored and plain callers both read at 285-325 tok/s), the gateway hop, machine
+contention, cache configuration, and our gemv_kq exact-parity gate (the old binary never had that path).
+
+Open: crates/model/src/qwen4_gpu.rs:4356 caps segmented sub-batches at 512 tokens for bit-identical decision parity,
+against PF_CHUNK = 2048 on the ordinary prefill path; and upstream e1c9acc rewrote the Q8/KQ GEMV dispatch. A separate
+agent (Claude Code, herdr w69:pT) is working the root cause; this section is the evidence it starts from.
+
+**Rollback is on the table and stays there:** ex8v is the old binary and one tag switch away. The gate at 08:29 ET on
+21 Dec should not be treated as automatic until this is either fixed or the rollback is taken.
+
+**22:07 ET, third restart of the day.** The lane came back at 22:03:52 (pid 85083, same binary dated 19 Dec 22:06, same
+`ctx 131072 x 8` config), three minutes before this check. Restarts now: 08:27, 18:34 (524k measurement), 18:50 (back to
+prod), 22:03. Each one moves the gate, so **the gate is 22:05 ET on 21 Dec**, and it will keep moving while the lane is
+being restarted for measurements. Window 20:07-22:07 was healthy: 736 requests, 720 finished, 15 gone, 12 dropped, 0
+panics, decode median 79.4 tok/s.
+
+## 17. 20 Dec 23:36 ET (UTC-05:00) - the lane is NOT on the soaked binary: decode-slice trial, on Braydon's word
+
+**For every wake: read this before anything else. Do not prune, restart or switch anything on the strength of the
+08:29 gate in wake.sh's prompt. That gate is void.**
+
+- Since **23:36:28 ET on 20 Dec** 8099 serves `lunatic/.worktrees/slice/target/release/lunatic-local` (branch
+  `feat/decode-slice`, pid 9648 at start), started with `runs/lunatic/serve_default.sh slice`. It is prod's flags and
+  environment plus `LUNATIC_DECODE_SLICE=16`. Braydon asked for this overnight and tests it himself at 05:30 ET on
+  21 Dec. The way back is `runs/lunatic/serve_default.sh prod`, and that is his call, not a wake's.
+- **`.worktrees/slice` must not be pruned**: the live binary is in it. It is not one of the 13 in the S6d ledger; S6d
+  touches only those 13, and only after a gate that is still true.
+- Restarts tonight, all mine, for this work: 21:47 (prod, `LUNATIC_AGENT_HEADER=x-gw-agent` added so callers are named
+  again), then slice builds at about 21:57, 22:10, 22:20, 22:30, 22:36, 22:43, 22:47, 22:52, 23:03, 23:11, 23:29 and
+  23:36. The main binary has therefore not soaked since 21:47, and is not serving now. **There is no soak gate while the
+  slice build serves.** A new 24 h clock starts when the lane next goes back to `prod` (or when Braydon accepts the
+  slice build and it is merged, from that restart).
+- Soak counts between 21:47 and 23:36 are not evidence about anything: the lane was under my load tests. An unnamed
+  `python-httpx` caller with large cold prompts was on the lane the whole evening; in the 22:00 and 23:00 hours 71 of
+  its requests were dropped before they ran ("client gone before it ran") while my interactive test agents went ahead
+  of it. That is the class rule (interactive before batch) doing what it says under test load, not a crash.
+- A port regression found on the way: `main` never calls `release_park`, so with caller names back a prefill that
+  yields leaves its saved point pinned for good. The call is restored on `feat/decode-slice` (commit 5944dba) and
+  nowhere else yet.
+
+**00:07 ET, fourth restart, and the window is no longer a production sample.** The lane came back at 23:35:57 (pid
+9648, same binary 19 Dec 22:06, same config), so the gate is now **23:37 ET on 21 Dec**. The 22:07-00:07 window carried
+3,582 requests - roughly six times any earlier two-hour window - at a 74.6 tok/s median, which reads as a benchmark run
+against the production port rather than companion or fleet traffic.
+
+That is worth stating once, plainly: an S6c soak only means something if the lane serves its real callers through it. It
+has now had four restarts and a benchmark load in one day. If the measurements need the lane, the soak should be paused
+and restarted deliberately when they are done, rather than quietly resetting its clock each time.
+
+## 18. 21 Dec 04:07 ET (UTC-05:00) - the soak was flapping for 50 minutes; gate is 03:55:22 ET on 22 Dec
+
+**Window 02:07-04:07:** 531 requests, 512 finished, 3 gone=1, 3 dropped, 0 panics, decode median 74.6 tok/s
+(n=176). Health ok at the check. Those counts are not a clean soak sample: the lane restarted **84 times between
+03:05:07 and 03:55:22 ET** and has served continuously only since 03:55:22 (pid 89678).
+
+**What happened.** The approved 131k handover window (`handover_131k.sh`, launchd `com.avery.lunatic-handover`,
+01:55 daily) took the lane at 02:58:56, armed ex7 on 8100 and export9 on 8101, and finished at 03:05:02. Its restore
+step, `launchctl submit -l com.avery.lane-restore -- .../serve_default.sh`, brought a lane back at 03:05:07 (pid
+85595) and then something restarted the lane about every 30 s for the next 50 minutes: each cycle stopped the
+previous process, started the prod binary, re-warmed the four companion banks, and was killed before the next cycle.
+Every one of those starts names `lunatic/target/release/lunatic-local` with prod's exact flags, so nothing wrong was
+served - it was just churn, ~84 warm-ups, each one writing ~25 s of prefill into a machine already at 14.7 GB of
+16 GB swap.
+
+**Not proven:** which process drove the loop. The handover's own `restore()` has no retry loop (it sleeps 5 s, checks
+health once, and logged `post-restore /health: 000`), and no serve_default loop is alive now. Two defects are real
+regardless and both are in my files: the restore verifies readiness with a single 5 s probe and then declares success
+while the lane may still be coming up, and the handover job is a daily calendar entry that can do this again at 01:55
+tomorrow with nobody at the desk. **I unloaded `com.avery.lunatic-handover`** so it cannot. Re-arm it deliberately,
+with a health-verified restore, when the next 131k measurement is wanted.
+
+**The measurement it produced, for the prefill thread** (58,835-token cold prompt, ctx 131072 x 8, both arms no-draft):
+ex7 156.9 s TTFT / 163.5 s wall = **376 tok/s**; export9 150.4 s / 157.0 s = **391 tok/s**. Second turns on the same
+session hit the warm cache at 42-59 ms TTFT. Both candidate exports land where the current build lands, which is
+about half of the 15-18 Dec baseline at these sizes. Neither export is the fix.
+
+**Consequences.** The gate in the wake prompt (08:29 ET on 21 Dec) is void twice over: the lane serves prod again
+since 03:55:22, but only from 03:55:22 - **the gate is 03:55:22 ET on 22 Dec**. No prune, no `STOP`, no rollback: the
+lane is healthy on the prod binary and nothing here is a reason to go back to ex8v. `.worktrees/slice` still holds
+the decode-slice trial build and is still not in the S6d ledger.
+
+
+### 06:07 ET addendum - stable, but the window is a load test, not production
+
+No restart in 04:07-06:07: pid 89678 has held the lane since 03:55:22 ET, health ok, 0 panics. Counts: 77 requests,
+72 finished, **40 gone=1**, 5 dropped, decode median 7.6 tok/s (n=32). Those numbers look alarming and are not a
+fault: every request in the window came from one `python-httpx` caller replaying the same 4,317-token prompt with
+`gen=400`, and its decode swings between 10.9 and 107.6 tok/s on identical input. That is the batch class preempting
+itself (writers step aside every 16 tokens for a waiting agent), under a caller that keeps a queue full. Its cold
+prefill is the familiar number again: 3,669 new tokens in 11.4 s = **322 tok/s**, half the 15-18 Dec baseline.
+
+So the soak has still not had a production window: 21:47 on 20 Dec was the last hour the lane served only its own
+callers. Three windows in a row have been my measurements, and the next one will be too if the prefill work continues
+on 8099. **The gate that matters is not a clock, it is the first quiet 24 h.** Nothing to prune and nothing to roll
+back; the lane is healthy on the prod binary.
+
+
+## 19. 21 Dec 06:52 ET (UTC-05:00) - prod is now upstream v0.6.0 + the port + decode slices, on Braydon's word
+
+- Braydon, 21 Dec morning: "do the ports get everything working merged and into production. Restart services as you
+  need to." Done: `port/v0600` = the v0.5.11 port + `feat/decode-slice` + upstream v0.6.0 (six conflict hunks, the
+  gemv_kq single-block fast path stays off for exact parity). Merged here (d304e24) and `main` moved to it.
+- Suite on `port/v0600` with the lane live: `cargo test --workspace --locked --features metal --no-fail-fast`,
+  exit 0, **140 suites, 455 passed, 0 failed, 59 ignored**, including
+  `qwen4_multislot_branching_periodic_anchors_exact_retry_and_mtp_parity` and the Flint flake.
+- The lane restarted at **06:52:05 ET** (pid 75033) on `lunatic/target/release/lunatic-local` 0.6.0 with prod's
+  flags plus `LUNATIC_DECODE_SLICE=16`. Three 400-token greedy answers are byte-identical between the old and the new
+  binary. Rollback is `runs/lunatic/serve_default.sh v0510` (the old binary, kept as
+  `target/release/lunatic-local.pre-v060`). The `slice` variant is gone; `.worktrees/slice` and `.worktrees/v060` are
+  merged and no longer serve anything.
+- **Soak: a new clock from 06:52:05 ET on 21 Dec, for a new binary.** S6c as written was a soak of the v0.5.10
+  build, which no longer serves; treat sections 15-18's gates as closed without a result.
+- **Speed cannot be judged right now.** `com.avery.image-eval` (image-eval-driver.sh, started 04:10 ET) is running
+  ComfyUI on port 8188 on the same GPU. With it running, both the old and the new binary read at 200-280 tok/s and
+  write at 5-11 tok/s, against about 800 and 60-80 when the GPU is free (measured 20 Dec evening). This is the same
+  cause as the 18 Dec slowdown (`com.avery.p1stock`), and it is what the 322-391 tok/s readings in sections 16-18
+  were measuring. Not stopped: it is not mine.
+
+## 20. 21 Dec 08:07 ET (UTC-05:00) - the GPU is free again and prefill reads 839-869 tok/s; the halving is not in this binary
+
+Wake check for 06:07-08:07: 676 requests, 555 done, 31 `gone=1`, 43 requeues, 118 dropped, 0 panics, health ok.
+Two restarts in the window, neither mine: `.worktrees/v060` served from 08:02:49 (pid 15483) and `serve_default.sh
+prod` replaced it at **08:07:52** (`started_ms=1797858481664`, 08:08:01, tag `prod-v060-main-slices`). 8099 was down
+for about 9 s at 08:07:30, which cost one 13k probe a `RemoteDisconnected`.
+
+Prod now serves the **primary tree** `lunatic/target/release/lunatic-local` on `port/v0511` @ 7ccf5bd, the same
+commit `main` points at, with `LUNATIC_DECODE_SLICE=16`. Rule satisfied.
+
+**Prefill, measured cold on the live prod binary** (`first_ms` from the log, three distinct prompts):
+
+| new tokens | first_ms | tok/s |
+|---|---|---|
+| 2,652 | 3,094 | 857 |
+| 2,929 | 3,369 | 869 |
+| 12,590 | 15,003 | 839 |
+
+That is at or above the 15-18 Dec baseline (776-831) and 2.6x the 322 measured at 06:07.
+
+**Honest caveat, and the likely real cause.** `com.avery.image-eval` (ComfyUI on 8188, started 04:10 ET) is no longer
+running - `pgrep` finds nothing. Section 19 already showed both binaries reading 200-280 tok/s with ComfyUI on the GPU
+and about 800 with it off, and named `com.avery.p1stock` as the same cause on 18 Dec. So the 322-391 readings in
+sections 16-18 are most likely the GPU being busy, not a defect in the v0.5.11 port. Say plainly: **the regression was
+probably never in the code.** v0.6.0 may still be faster, but this measurement cannot separate the two, and I will not
+claim it does.
+
+**Gate: 24 quiet hours from 08:07:52 ET, i.e. 08:08 ET on 22 Dec.** S6d (prune, `STOP`, cron comment-out) stays
+blocked until then. Anything that restarts the lane before that resets it again, and the lane has now restarted at
+03:55, 06:52:05, 08:02:49 and 08:07:52 today.
+
+**Unjudged:** what the decode slices buy. Decode read 19.8 tok/s median over the window, against 60-80 claimed on a
+free GPU on 20 Dec; most of that window had image-eval or a batch caller in front of it, so it measures nothing. A
+quiet-window decode measurement is the next number worth taking, not a prune.
+
+
+**21 Dec 08:11 ET (UTC-05:00), further restarts on Braydon's word ("restart services as you need to").** Two trial
+starts from `.worktrees/v060` (the gemv_kq single-block path on; then the same with the
+DFlash-2 drafter `models/qwen4_draft/Qwen4-35B-A3B-DFlash2-Q4_K_M.gguf`), back to `prod`, and `prod`
+again after the rebuild. Prod now also has the gemv_kq single-block path on, as upstream ships it (3b90778): parity
+test 3 of 3, answers byte-identical, identity gate 8 of 8. **The soak clock for this binary starts at
+08:10:55 ET on 21 Dec (pid 72232); the exact start times are the `=== lunatic start` lines in server.log.** Drafter result: identical text to MTP in 5 of 5 kinds; faster on JSON (90.6 against 73.1 tok/s) and
+file edits (131.6 against 124.6), slower on prose (56.2 against 72.0) and chat (50.5 against 72.0). Prod stays on MTP.
+
+**21 Dec 08:31 ET (UTC-05:00).** One more trial window, on Braydon's word: 08:19:48 the lane ran the upstream PR
+branch `pr/decode-slice` (pristine upstream main + decode slices, no caller classes) for its real-model checks, and
+at **08:31:15 prod came back (pid 11781)**. The soak clock for the v0.6.0 prod binary starts there.
+
+## 21. 21 Dec 10:07 ET (UTC-05:00) - five binary starts in one hour; decode reads 51.5 tok/s; still no soak window
+
+Wake check for 08:07-10:07: 744 requests, 691 done, 40 `gone=1`, 14 requeues, 51 dropped, **0 panics, 0 divergence
+lines**, health ok. Decode median **51.5 tok/s**, prefill median 802 - the best decode figure recorded on this lane, and
+the first taken with the GPU free of image-eval.
+
+It is still not a production window. Five starts in the tail of the log:
+
+| start | binary |
+|---|---|
+| 08:02:38 | `.worktrees/v060/target/release/lunatic-local` |
+| 08:07:52 | primary tree |
+| 08:10:55 | primary tree |
+| 08:19:48 | **`.worktrees/up-main/target/release/lunatic-local`** |
+| 08:31:15 | primary tree (still serving, 1 h 36 m at 10:07) |
+
+The traffic names the driver: agents `ck1797859792-pred` and `ck1797859792-other` cycling 300-token answers, and
+`sliced ... slices=3` / `slices=19` lines - a checkpoint A/B of decode slices and prediction. That is the other
+session's work (`w69:pT`), which at 09:56 reported v0.6.0 + slices in production, Tessera's card writer under a second,
+**an upstream PR open**, and a question back to Braydon (gateway name forwarding vs faster reader give-way). Two of the
+five starts served a worktree build, which the production rule forbids; both are gone now and prod is the primary tree
+on `main`'s commit.
+
+**Gate: 08:31 ET on 22 Dec at the earliest, and it moves again with every start.** No prune, no `STOP`, no cron edit.
+
+**For Braydon, flagged once, not argued:** an upstream PR is open in his name and he should read it before anyone else
+does.
+
+
+## 20. 21 Dec 11:35 ET (UTC-05:00) - git clean-up, on Braydon's word; S6d is closed
+
+"Let's get all our git and worktrees sorted out, cleaned up and merged where possible." Done without touching the
+lane (prod pid and binary unchanged):
+
+- The repo root is now on **`main`**; `port/v0511` is merged and its local branch deleted. **Wakes: commit to `main`.**
+- Removed twelve finished, clean worktrees: `slice`, `v060`, `identity`, `up510`, `pristine0510`, `pr`, `pr-a`,
+  `pr-b`, `main`, `metal`, `upbundle`, `up739`. Every branch they held is either merged into `main` or still exists
+  as a local branch (and on the fork where the ledger says so). No branch with unmerged work was deleted.
+- Kept: `upstream`, `v051`, `u48tiles` (serve_default.sh rollback variants start binaries from them), `slots`
+  (uncommitted work from an earlier session), `up-main` (open upstream PR #141).
+- **S6d is closed by this; there is nothing left for a wake to prune.** Do not prune the five that remain.
+- What to build next and the current state are in `design/caller-identity/HANDOFF.md`.

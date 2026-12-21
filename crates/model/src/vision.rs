@@ -235,6 +235,18 @@ impl VisionConfig {
     }
 }
 
+/// The merged vision grid for an image already resized to (w, h): patches divided by the 2x2 merger. Pure, so the
+/// token count an image expands to can be asserted without a GPU or a model file.
+pub fn merged_grid(cfg: &VisionConfig, w: usize, h: usize) -> (usize, usize) {
+    ((w / cfg.patch_size) / cfg.n_merge, (h / cfg.patch_size) / cfg.n_merge)
+}
+
+/// How many LLM tokens one image expands to: nx * ny. A 768-square image at patch 16 and merge 2 is 24x24 = 576.
+pub fn image_token_count(cfg: &VisionConfig, w: usize, h: usize) -> usize {
+    let (nx, ny) = merged_grid(cfg, w, h);
+    nx * ny
+}
+
 fn tensor_by_name<'a>(g: &'a Gguf, name: &str) -> Result<&'a gguf::TensorInfo> {
     g.tensors
         .iter()
@@ -705,8 +717,10 @@ pub struct VisionEncoder {
     p_mm1_bias: Option<usize>,
     // Scratch buffer indices
     i_h: usize,
+    i_sub: usize,
     i_xn_f16: usize,
     i_pos_2d: usize,
+    c_patch: usize,
     i_mm_out: usize,
 }
 
@@ -1003,7 +1017,7 @@ impl VisionEncoder {
             cfg, max_pos, k_patch_pad, has_patch_bias, pos_embd, pos_side, cls_embd,
             keep, pipes, pi_patch, p_patch_add, layers, p_pre_ln, p_attn, p_post_ln, p_merge,
             pi_mm0, p_mm0_gelu, pi_mm1, p_mm1_bias,
-            i_h, i_xn_f16, i_pos_2d, i_mm_out,
+            i_h, i_sub, i_xn_f16, i_pos_2d, c_patch, i_mm_out,
         })
     }
 
@@ -1017,8 +1031,7 @@ impl VisionEncoder {
         let pre_ms = t_pre.elapsed().as_secs_f64() * 1e3;
         let nx_p = w / self.cfg.patch_size;
         let ny_p = h / self.cfg.patch_size;
-        let nx = nx_p / self.cfg.n_merge;
-        let ny = ny_p / self.cfg.n_merge;
+        let (nx, ny) = merged_grid(&self.cfg, w, h);
         let n_patches = nx_p * ny_p;
         let has_cls = self.cls_embd.is_some();
         let n_pos = n_patches + usize::from(has_cls);
@@ -1070,6 +1083,8 @@ impl VisionEncoder {
         }
 
         let is_inkling = self.cfg.arch == VisionArch::Inkling2v;
+        let mark_patch = meta.len();
+        let mut mark_blk0 = 0usize;
         let attn_scale = 1.0 / (self.cfg.d_head as f32).sqrt();
         for lyr in &self.layers {
             add2(&mut pushes, &mut meta, lyr.p_ln1, q4_op_push(VIT_OP_LAYERNORM_F16, e, 0, 0, 0, 0, eps, 0.0), 1, n32, true);
@@ -1095,6 +1110,9 @@ impl VisionEncoder {
             add2(&mut pushes, &mut meta, lyr.p_gelu, q4_op_push(VIT_OP_BIAS_GELU_F16, ff_pad, 1, use_erf, 0, 0, 0.0, 0.0), (ff_pad / 2).div_ceil(256), n32, true);
             add_mm(&mut pushes, &mut meta, lyr.pi_dn, e, n32, ff_pad, true);
             add2(&mut pushes, &mut meta, lyr.p_post_ffn, q4_op_push(VIT_OP_BIAS_LS_RES_LN_F16, e, 1, u32::from(lyr.has_ls2), 0, 0, eps, 0.0), 1, n32, true);
+            if mark_blk0 == 0 {
+                mark_blk0 = meta.len();
+            }
         }
 
         if let Some(p_pln) = self.p_post_ln {
@@ -1134,6 +1152,33 @@ impl VisionEncoder {
                 }
             }
             eprintln!("  [layer 0 x {}L] {s}", self.layers.len());
+        }
+
+        // Stage readback for a numeric hunt (off by default): LUNATIC_VIT_DUMP=1 prints the statistics at three
+        // boundaries, LUNATIC_VIT_DUMP_X=<dir> also writes the packed patches, the patch weights and the GEMM output.
+        // 16 Dec: this is how the all-NaN embeddings were traced to the first dispatch (tests/vision_metal_probe.rs).
+        if std::env::var_os("LUNATIC_VIT_DUMP").is_some() || std::env::var_os("LUNATIC_VIT_DUMP_X").is_some() {
+            let dir = std::env::var("LUNATIC_VIT_DUMP_X").ok();
+            let marks: [(&str, usize); 4] = [("gemm", 1), ("patch+pos", mark_patch), ("block0", mark_blk0), ("all", items.len())];
+            for (label, k) in marks {
+                gpu.run_items(&items[..k.min(items.len())], 1)?;
+                let mut f = vec![0.0f32; n_pos * self.cfg.n_embd];
+                gpu.read_buf(&self.keep[self.i_h], bytemuck::cast_slice_mut(&mut f))?;
+                let finite = f.iter().filter(|v| v.is_finite()).count();
+                let rms = if finite > 0 { (f.iter().filter(|v| v.is_finite()).map(|v| (v * v) as f64).sum::<f64>() / finite as f64).sqrt() } else { f64::NAN };
+                let mx = f.iter().filter(|v| v.is_finite()).fold(f32::NEG_INFINITY, |a, b| a.max(*b));
+                eprintln!("  [vit dump] {label} k={k} n={} finite={finite} max={mx:.4} rms={rms:.4} first4={:?}", f.len(), &f[..4.min(f.len())]);
+                if let Some(d) = &dir {
+                    use std::io::Write;
+                    let mut g = vec![0.0f32; n_pos * self.cfg.n_embd];
+                    gpu.read_buf(&self.keep[self.i_sub], bytemuck::cast_slice_mut(&mut g))?;
+                    let mut w = vec![0u8; e as usize * self.k_patch_pad * 2];
+                    gpu.read_buf(&self.keep[self.c_patch], &mut w)?;
+                    let _ = std::fs::File::create(std::path::Path::new(d).join(format!("gemm_at_{}.f32", label.replace('+', "_"))))
+                        .and_then(|mut fh| fh.write_all(bytemuck::cast_slice(&g)));
+                    let _ = std::fs::File::create(std::path::Path::new(d).join("patch_w.f16")).and_then(|mut fh| fh.write_all(&w));
+                }
+            }
         }
 
         let mut embds = vec![0.0f32; n_merged as usize * self.cfg.proj_dim];
@@ -1594,5 +1639,56 @@ mod contract_tests {
         });
         ink_tensors.push(("mm.1.weight", vec![128, 128], 0));
         validate(&ink_kvs, &ink_tensors).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod image_token_tests {
+    use super::*;
+
+    fn cfg_768() -> VisionConfig {
+        VisionConfig {
+            arch: VisionArch::Qwen3Vl,
+            n_layer: 27,
+            n_embd: 1152,
+            n_head: 16,
+            d_head: 72,
+            n_ff: 4304,
+            n_ff_pad: 4304,
+            proj_dim: 2048,
+            patch_size: 16,
+            image_size: 768,
+            n_merge: 2,
+            eps: 1e-5,
+            rope_base: 10000.0,
+            use_erf: true,
+            image_mean: [0.5, 0.5, 0.5],
+            image_std: [0.5, 0.5, 0.5],
+            max_pixels: 28 * 28 * 32 * 32,
+            min_pixels: 4 * 28 * 28,
+        }
+    }
+
+    /// The trial's bar: one synthetic 768-square image is 576 LLM tokens, not zero and not 576 of nothing.
+    #[test]
+    fn a_768_square_image_expands_to_576_tokens() {
+        let cfg = cfg_768();
+        assert_eq!(merged_grid(&cfg, 768, 768), (24, 24));
+        assert_eq!(image_token_count(&cfg, 768, 768), 576);
+    }
+
+    /// A 640x488 photo is 300 tokens, which is the number the Arc B390 recipe reports for the same image.
+    #[test]
+    fn a_640_by_488_photo_expands_to_300_tokens() {
+        assert_eq!(image_token_count(&cfg_768(), 640, 488), 300);
+    }
+
+    /// Landscape costs what the grid says, and the two axes are not transposed.
+    #[test]
+    fn a_landscape_image_counts_by_width_first() {
+        let cfg = cfg_768();
+        assert_eq!(merged_grid(&cfg, 1280, 960), (40, 30));
+        assert_eq!(image_token_count(&cfg, 1280, 960), 1200);
+        assert_eq!(merged_grid(&cfg, 960, 1280), (30, 40));
     }
 }

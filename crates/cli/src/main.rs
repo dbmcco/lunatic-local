@@ -467,6 +467,10 @@ fn main() -> Result<()> {
             let mmproj = flag_str("--mmproj");
             let no_mmproj = args.iter().any(|a| a == "--no-mmproj");
             let n_draft_opt = flag_opt("--n-draft").map(|v| v as usize);
+            // usize::MAX is the "as deep as the batch allows" sentinel. It is a sentinel, not arithmetic: the CUDA
+            // open path used to compute (n_draft + 1), which wraps to 0 in a release build and left the MTP head
+            // loaded with drafting dead. Fixed there with saturating_add; the Metal path maps it explicitly in
+            // serve/lib.rs. The measured-best depth is still under examination (load 12 on the box muddied it).
             let n_draft = if no_draft { 0 } else { n_draft_opt.unwrap_or(usize::MAX) };
             let engine = {
                 if !model_path.is_dir() {

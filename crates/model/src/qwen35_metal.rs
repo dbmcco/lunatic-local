@@ -1224,7 +1224,7 @@ impl Qwen35MetalEngine {
             Some((c, s)) => (c.clone(), s),
             None => (SampleCfg::greedy(), 1),
         };
-        let greedy = scfg.temp <= 0.0;
+        let greedy = scfg.is_greedy();
         let mut rng = Rng::new(seed);
         self.governor.reset_for_request();
 

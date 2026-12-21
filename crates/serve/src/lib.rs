@@ -3318,6 +3318,11 @@ fn exit_if_device_lost(e: &anyhow::Error) {
 }
 
 pub struct QueuedGenReq {
+    #[cfg(feature = "vulkan")]
+    pub trial: Option<model::qwen4_gpu::TrialTrace>,
+    /// One claim on the checkpoint until this turn runs or leaves the queue.
+    #[cfg(feature = "vulkan")]
+    pub park: Option<model::qwen4_gpu::ParkLease>,
     pub ids: Vec<u32>,
     /// Optional multimodal prompt: `(rendered_prompt_with_sentinels, raw_image_bytes_list)`.
     pub mm: Option<(String, Vec<Vec<u8>>)>,
@@ -3339,8 +3344,43 @@ pub struct QueuedGenReq {
     pub tx: tokio::sync::mpsc::UnboundedSender<u32>,
     /// The caller (user-agent, or the `LUNATIC_AGENT_HEADER` header), for the `done` line.
     pub agent: String,
+    /// Batch by class (LUNATIC_BATCH_AGENTS): a side call, an eval, a harness check. Batch never evicts an
+    /// interactive conversation anchor. Relative prefill can still run a short batch read first.
+    pub batch: bool,
+    /// The prompt tokens already cached when this turn first ran. Kept across a prefill yield, so the done
+    /// line reports the first segment rather than the resume restore.
+    pub first_cached: Option<usize>,
     /// Set once the request has stepped aside mid-answer (`LUNATIC_DECODE_SLICE`): what its earlier segments did.
     pub slice: Option<slice::SliceCarry>,
+}
+
+impl QueuedGenReq {
+    #[cfg(any(feature = "vulkan", test))]
+    fn apply_plain_chunking(&mut self, plain: bool) {
+        if plain {
+            self.prompt_hints.base_end = None;
+            self.prompt_hints.breakpoints.clear();
+        }
+    }
+
+
+    fn drop_report(&self, now: u128) -> String {
+        let agent = &self.agent;
+        let prompt = self.ids.len();
+        if let Some(c) = &self.slice {
+            format!("lunatic: dropped {now} agent={agent} prompt={} (client gone after {} generated tokens)", c.prompt_len, c.written)
+        } else if self.first_cached.is_some() {
+            // A saved prefill has run even if its entry cache hit was zero.
+            format!("lunatic: dropped {now} agent={agent} prompt={prompt} (client gone after prefill progress)")
+        } else {
+            dropped_line(now, agent, prompt)
+        }
+    }
+
+    /// Count only tokens restored at entry, never work resumed within this request.
+    fn cache_usage(&mut self, segment: usize) -> usize {
+        *self.first_cached.get_or_insert(segment)
+    }
 }
 
 /// Reserve complete KV ranges before dequeueing. Never skip an incompatible
@@ -3826,41 +3866,26 @@ pub fn pick_next_aged(
     pick_next(uncached)
 }
 
-/// Remove queued requests whose client left (disconnected, or its handler was dropped); returns each one's caller,
-/// own prompt length and slices written so far for the `sliced` / `dropped` log lines. A sliced request's `ids` has
-/// grown by the tokens it wrote, so its prompt length comes from `SliceCarry`.
-fn prune_gone(q: &mut std::collections::VecDeque<QueuedGenReq>) -> Vec<(String, usize, u32)> {
+/// Report each departure before dropping its progress and checkpoint claim.
+fn prune_gone_lines(q: &mut std::collections::VecDeque<QueuedGenReq>, now_ms: u128) -> Vec<String> {
     let mut gone = Vec::new();
     q.retain(|r| {
         let live = !r.tx.is_closed() && !r.cancel.load(std::sync::atomic::Ordering::Acquire);
         if !live {
-            gone.push((r.agent.clone(), r.slice.map_or(r.ids.len(), |c| c.prompt_len), r.slice.map_or(0, |c| c.slices)));
+            #[cfg(feature = "vulkan")]
+            if let Some(t) = r.trial { t.emit("cancel", format_args!("queued=true")); }
+            if let Some(c) = r.slice {
+                gone.push(format!("lunatic: sliced {now_ms} agent={} slices={}", r.agent, c.slices));
+            }
+            gone.push(r.drop_report(now_ms));
         }
         live
     });
     gone
 }
 
-/// Prune disconnected/cancelled entries from `q` and format their `sliced` (when `slices > 0`) and `dropped` log lines.
-fn prune_gone_lines(q: &mut std::collections::VecDeque<QueuedGenReq>, now_ms: u128) -> Vec<String> {
-    let mut out = Vec::new();
-    for (agent, prompt, slices) in prune_gone(q) {
-        if slices > 0 {
-            out.push(format!("lunatic: sliced {now_ms} agent={agent} slices={slices}"));
-        }
-        out.push(dropped_line(now_ms, &agent, prompt));
-    }
-    out
-}
-
-/// Log a queued request whose client left: a sliced one first reports its segments, then the `dropped` line like
-/// any other, with its own prompt length rather than the prompt plus tokens it had written.
-fn dropped_logs(agent: &str, prompt: usize, slices: u32) {
-    let now = unix_ms();
-    if slices > 0 {
-        eprintln!("lunatic: sliced {} agent={} slices={}", now, agent, slices);
-    }
-    eprintln!("{}", dropped_line(now, agent, prompt));
+fn prune_gone(q: &mut std::collections::VecDeque<QueuedGenReq>) -> Vec<String> {
+    prune_gone_lines(q, unix_ms())
 }
 
 #[cfg(feature = "vulkan")]
@@ -3920,45 +3945,78 @@ fn waiter_key(r: &QueuedGenReq) -> usize {
     Arc::as_ptr(&r.cancel) as usize
 }
 
-/// The queue as a writer sees it at a slice boundary (`LUNATIC_DECODE_SLICE`).
-fn slice_waiters(
+/// The queue as a writer sees it at a slice boundary.
+fn writer_should_yield(
     queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>,
     cold: &Mutex<std::collections::HashSet<usize>>,
-) -> Vec<slice::Waiter> {
-    // Same lock order as `pop_next` (`queue` before `cold`): the two must never take them the other way round.
-    let q = queue.lock().unwrap();
+    by_work: bool,
+    writer_batch: bool,
+    written: usize,
+    slice_q: usize,
+) -> bool {
+    let queue = queue.lock().unwrap();
     let cold = cold.lock().unwrap();
-    q.iter()
-        .filter(|r| !r.tx.is_closed() && !r.cancel.load(std::sync::atomic::Ordering::Acquire))
-        .map(|r| slice::Waiter { image: r.mm.is_some(), cold: cold.contains(&waiter_key(r)), spoken: r.slice.is_some() })
-        .collect()
+    queue.iter().any(|r| {
+        if r.tx.is_closed() || r.cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let waiter = slice::Waiter {
+            batch: r.batch,
+            image: r.mm.is_some(),
+            cold: cold.contains(&waiter_key(r)),
+            spoken: r.slice.is_some(),
+        };
+        #[cfg(feature = "vulkan")]
+        let saved = r.park.is_some();
+        #[cfg(not(feature = "vulkan"))]
+        let saved = false;
+        waiter.needs_turn(writer_batch, written, slice_q, by_work && saved)
+    })
 }
 
 /// Pop the next live request: drops already-cancelled/disconnected entries first (one `dropped` line each), then pops the front (FIFO)
 /// or under `sjf` the one with the least uncached prefill (honoring `LUNATIC_QUEUE_MAX_WAIT_SECS` if set).
 /// Multimodal requests keep FIFO order when at the front and rank last behind text requests otherwise.
 fn pop_next(
-    eng: &Engine,
+    eng: &mut Engine,
     queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>,
     sjf: bool,
+    by_work: bool,
     cold: &Mutex<std::collections::HashSet<usize>>,
 ) -> Option<QueuedGenReq> {
     let mut q = queue.lock().unwrap();
-    for line in prune_gone_lines(&mut q, unix_ms()) {
+    // Dropping a departed turn releases only its own checkpoint claim.
+    for line in prune_gone(&mut q) {
         eprintln!("{line}");
     }
-    if slice::slice_tokens() > 0 {
-        // Under decode slices a ready request that has not spoken goes first, then the ready request that has
-        // waited longest, so writers rotate. The writer learns here which waiters cannot speak soon, so it does
-        // not step aside for them. A writer that stepped aside is ready by construction: its answer is parked.
+    pop_next_by(&mut q, cold, sjf, slice::slice_tokens() > 0, by_work, queue_max_wait(), |ids| eng.uncached_tokens(ids))
+}
+
+fn pop_next_by(
+    q: &mut std::collections::VecDeque<QueuedGenReq>,
+    cold: &Mutex<std::collections::HashSet<usize>>,
+    sjf: bool,
+    sliced: bool,
+    relative: bool,
+    max_wait: Option<std::time::Duration>,
+    remaining: impl Fn(&[u32]) -> usize,
+) -> Option<QueuedGenReq> {
+    // A relative prefill can park for *any* shorter read. Let the same work
+    // comparison decide who runs, or class priority can undo the yield.
+    let by_work = relative && sjf && q.front().is_some_and(|r| r.mm.is_none());
+    if sliced || by_work {
+        // Under decode slices the ready request that has waited longest goes next, so writers rotate; and the
+        // writer learns here which waiters cannot speak soon, so it does not step aside for them again.
+        // A writer that stepped aside is owed its turn: it is ready by construction (its answer so far is parked).
         let uncached: Vec<usize> = q
             .iter()
             .map(|r| match (&r.slice, &r.mm) {
                 (Some(_), _) => 0,
                 (None, Some(_)) => usize::MAX,
-                (None, None) => eng.uncached_tokens(&r.ids),
+                (None, None) => remaining(&r.ids),
             })
             .collect();
+        let batch: Vec<bool> = q.iter().map(|r| r.batch).collect();
         let state: Vec<slice::Queued> = q
             .iter()
             .map(|r| match &r.slice {
@@ -3967,11 +4025,32 @@ fn pop_next(
                 Some(_) => slice::Queued::Parked,
             })
             .collect();
-        let overdue: Vec<bool> = match queue_max_wait() {
-            Some(mw) => q.iter().map(|r| r.enqueued_at.elapsed() >= mw).collect(),
-            None => vec![false; q.len()],
+        let urgent = slice::urgent(&state, |i| max_wait.is_some_and(|limit| q[i].enqueued_at.elapsed() >= limit));
+        let pick = if by_work {
+            // A failed park leaves live state that must be consumed first.
+            // Preserve writer rotation; among readers class breaks ties only.
+            urgent
+                .or_else(|| {
+                    if state.contains(&slice::Queued::Parked) {
+                        slice::pick_classed(&batch, &uncached, &state)
+                    } else {
+                        None
+                    }
+                })
+                // With no ready foreground turn, compare readers by remaining
+                // work, not a parked writer's synthetic zero. The writer yields
+                // to the reader ahead of it. Once that reader advances and
+                // rejoins at the back, return the turn to the waiting writer.
+                .or_else(|| {
+                    let reader = (0..q.len())
+                        .filter(|&i| state[i] == slice::Queued::New)
+                        .min_by_key(|&i| (uncached[i], batch[i]))?;
+                    let writer = state[..reader].iter().position(|s| *s == slice::Queued::Parked);
+                    Some(writer.unwrap_or(reader))
+                })
+        } else {
+            urgent.or_else(|| slice::pick_classed(&batch, &uncached, &state))
         };
-        let pick = slice::pick_ready(&uncached, &state, &overdue);
         *cold.lock().unwrap() = q
             .iter()
             .zip(&uncached)
@@ -3983,20 +4062,43 @@ fn pop_next(
             return q.remove(i);
         }
     }
-    if !sjf || q.len() < 2 {
+    if q.len() < 2 {
+        return q.pop_front();
+    }
+    // Class first: an interactive request (his chat, a companion's reply) goes before any batch one (an eval,
+    // a harness check, a companion's side call), however small the batch prompt is. Then the prefill order
+    // already in place decides inside the class.
+    let batch: Vec<bool> = q.iter().map(|r| r.batch).collect();
+    if let Some(i) = first_interactive(&batch) {
+        return q.remove(i);
+    }
+    if !sjf {
         return q.pop_front();
     }
     let now = std::time::Instant::now();
     let uncached: Vec<usize> = q
         .iter()
-        .map(|r| if r.mm.is_some() { usize::MAX } else { eng.uncached_tokens(&r.ids) })
+        .map(|r| if r.mm.is_some() { usize::MAX } else { remaining(&r.ids) })
         .collect();
     let waited: Vec<std::time::Duration> = q
         .iter()
         .map(|r| now.saturating_duration_since(r.enqueued_at))
         .collect();
-    let i = pick_next_aged(&uncached, &waited, queue_max_wait())?;
+    let i = pick_next_aged(&uncached, &waited, max_wait)?;
     q.remove(i)
+}
+
+fn requeue_progress(
+    queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>,
+    mut item: QueuedGenReq,
+    relative: bool,
+) {
+    // Promotion measures waiting since the last real chunk or slice, not
+    // request latency (measured at HTTP intake). Never reset on a mere pick.
+    if relative {
+        item.enqueued_at = std::time::Instant::now();
+    }
+    queue.lock().unwrap().push_back(item);
 }
 
 /// Drain `queue` continuously:
@@ -4006,6 +4108,8 @@ fn pop_next(
 pub fn drain_generation_queue(
     engine: &SharedEngine,
     queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>,
+    #[allow(unused_variables)] yield_probe: Option<model::qwen4::YieldProbe>,
+    #[allow(unused_variables)] interactive_probe: Option<model::qwen4::YieldProbe>,
 ) {
     // Waiters the last pick found far from ready (`LUNATIC_DECODE_SLICE`): a writer does not step aside for them.
     let slice_cold = Mutex::new(std::collections::HashSet::new());
@@ -4157,23 +4261,21 @@ pub fn drain_generation_queue(
             break;
         }
         if has_queued_mm || max_slots <= 1 || front_is_sampled_inkling || (q_len == 1 && !front_is_sampled_cuda) {
-            // A request whose caller left while its answer was parked gives its pin back, like one that runs now.
+            let sjf = queue_policy_sjf() && !has_queued_mm;
             #[cfg(feature = "vulkan")]
-            if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
-                for r in queue.lock().unwrap().iter() {
-                    if r.slice.is_some() && (r.tx.is_closed() || r.cancel.load(std::sync::atomic::Ordering::Acquire)) {
-                        q4.release_park(&r.ids);
-                    }
-                }
+            let by_work = sjf && preempt_prefill() && matches!(&eng.backend, Backend::Vulkan { graph: ModelGraph::Qwen4(..), .. });
+            #[cfg(not(feature = "vulkan"))]
+            let by_work = false;
+            let Some(mut item) = pop_next(&mut eng, queue, sjf, by_work, &slice_cold) else { continue };
+            #[cfg(feature = "vulkan")]
+            if let Some(t) = item.trial {
+                t.emit("pick", format_args!("batch={} remaining={}", item.batch, eng.uncached_tokens(&item.ids)));
             }
-            let Some(mut item) = pop_next(&eng, queue, queue_policy_sjf() && !has_queued_mm, &slice_cold) else { continue };
-            // A parked request runs (or is dropped) now: its pin may go. Only a Qwen4 engine with room to park one
-            // more answer lets this request step aside (`LUNATIC_DECODE_SLICE`).
+            // A parked request runs (or is dropped) now: its yield point may go. Only a Qwen4 engine with room to
+            // park one more can let this request step aside.
             #[cfg(feature = "vulkan")]
             let can_park = if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
-                if item.slice.is_some() {
-                    q4.release_park(&item.ids);
-                }
+                item.park = None;
                 q4.can_park()
             } else {
                 false
@@ -4181,16 +4283,54 @@ pub fn drain_generation_queue(
             #[cfg(not(feature = "vulkan"))]
             let can_park = false;
             if item.tx.is_closed() || item.cancel.load(std::sync::atomic::Ordering::Acquire) {
-                let prompt = item.slice.map_or(item.ids.len(), |c| c.prompt_len);
-                dropped_logs(&item.agent, prompt, item.slice.map_or(0, |c| c.slices));
+                #[cfg(feature = "vulkan")]
+                if let Some(t) = item.trial { t.emit("cancel", format_args!("before_segment=true")); }
+                if let Some(c) = item.slice {
+                    eprintln!("lunatic: sliced {} agent={} slices={}", unix_ms(), item.agent, c.slices);
+                }
+                eprintln!("{}", item.drop_report(unix_ms()));
                 continue;
             }
             // The engine mutex admits one request at a time, so the active cancel token describes
             // the engine holder; the multi-slot batcher below tracks per-slot cancels separately.
             let _cancel_scope = cancel::scope(item.cancel.clone());
             #[cfg(feature = "vulkan")]
+            let anchor_pts: Vec<usize> = if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &eng.backend {
+                let tok = &eng.tok;
+                let plain = is_batch_agent(Some(&item.agent), &plain_agents());
+                item.apply_plain_chunking(plain);
+                qwen4_anchor_plan(
+                    &item.ids,
+                    tok.special_id(crate::qwen4_chat::IM_START),
+                    q4.best_prefix_len(&item.ids),
+                    plain,
+                    &|t| tok.decode(&[t]).map(|x| x.ends_with('\n')).unwrap_or(false),
+                )
+            } else {
+                Vec::new()
+            };
+            #[cfg(not(feature = "vulkan"))]
+            let anchor_pts: Vec<usize> = Vec::new();
+
+            #[cfg(feature = "vulkan")]
             if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+                q4.trial = item.trial;
                 q4.set_cancel_flag(Some(item.cancel.clone()));
+                q4.set_request_batch(item.batch);
+                q4.set_request_agent(&item.agent);
+                // A batch prefill (a side call, an eval, a harness check) parks at a prefill chunk end when one of
+                // his turns is waiting; a plain prefill only parks for a strictly smaller queued prompt. Multimodal
+                // prompts are excluded: an image prefill cannot resume as cheaply as its token count suggests.
+                let batch_yields = preempt_batch() && item.batch && item.mm.is_none();
+                q4.set_yield_probe(if batch_yields {
+                    interactive_probe.clone()
+                } else if preempt_prefill() && item.mm.is_none() {
+                    yield_probe.clone()
+                } else {
+                    None
+                });
+                q4.set_yield_any(batch_yields);
+                q4.set_anchor_points(anchor_pts);
             }
             let sample = item.sample.clone();
             let sample_ref = sample.as_ref().map(|(c, s)| (c, *s));
@@ -4246,6 +4386,17 @@ pub fn drain_generation_queue(
                         true
                     })
                 })();
+                #[cfg(feature = "vulkan")]
+                if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+                    q4.set_resumed_prompt_len(None);
+                    q4.trial = None;
+                    q4.set_request_agent("");
+                    q4.set_yield_probe(None);
+                    q4.set_yield_any(false);
+                    q4.set_request_batch(false);
+                    q4.set_anchor_points(Vec::new());
+                    q4.set_cancel_flag(None);
+                }
                 let gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
                 eprintln!(
                     "{}",
@@ -4277,10 +4428,16 @@ pub fn drain_generation_queue(
             // Decode slices: once this segment has written a slice, step aside for a waiter that can start soon.
             // The tokens written so far join the prompt and the request rejoins the queue (below).
             let slice_q = if can_park && !item.slice.is_some_and(|c| c.hold) { slice::slice_tokens() } else { 0 };
-            let seg_max = item.max_new;
+            let (seg_max, writer_batch) = (item.max_new, item.batch);
+            #[cfg(feature = "vulkan")]
+            let trace = item.trial;
+            #[cfg(feature = "vulkan")]
+            if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+                q4.set_resumed_prompt_len(item.slice.map(|c| c.prompt_len));
+            }
             let mut seg: Vec<u32> = Vec::new();
             let mut stepped_aside = false;
-            let first_seg_cached_out = if item.slice.is_none() {
+            let first_seg_cached_out = if item.first_cached.is_none() {
                 item.cached_out.as_deref()
             } else {
                 None
@@ -4296,7 +4453,11 @@ pub fn drain_generation_queue(
                     if stops.contains(&t) || cancel.load(std::sync::atomic::Ordering::Acquire) {
                         return false;
                     }
-                    first_tok.get_or_insert_with(|| t_run.elapsed().as_millis());
+                    first_tok.get_or_insert_with(|| {
+                        #[cfg(feature = "vulkan")]
+                        if let Some(t) = trace { t.emit("segment_token", format_args!("first=true")); }
+                        t_run.elapsed().as_millis()
+                    });
                     n_gen += 1;
                     if tx.send(t).is_err() {
                         cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -4306,7 +4467,7 @@ pub fn drain_generation_queue(
                         seg.push(t);
                         if seg.len() < seg_max
                             && seg.len() >= slice::first_words_after(slice_q)
-                            && slice::steps_aside(seg.len(), slice_q, &slice_waiters(queue, &slice_cold))
+                            && writer_should_yield(queue, &slice_cold, by_work, writer_batch, seg.len(), slice_q)
                         {
                             stepped_aside = true;
                             return false;
@@ -4315,29 +4476,77 @@ pub fn drain_generation_queue(
                     true
                 },
             );
-            let gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
-            let cached = res.as_ref().map(|(_, c)| *c).unwrap_or(0);
+            #[cfg(feature = "vulkan")]
+            if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+                q4.set_resumed_prompt_len(None);
+                q4.trial = None;
+                q4.set_request_agent("");
+                q4.set_yield_probe(None);
+                q4.set_yield_any(false);
+                q4.set_request_batch(false);
+                q4.set_anchor_points(Vec::new());
+                q4.set_cancel_flag(None);
+            }
+            // A resume restores our own work. Publish the actual entry restore once, even when
+            // the first segment only read a chunk and did not yet produce a token.
+            #[cfg(feature = "vulkan")]
+            let yielded = res.as_ref().err().and_then(|e| e.downcast_ref::<model::qwen4_gpu::Yielded>());
+            #[cfg(feature = "vulkan")]
+            let progressed = res.is_ok() || yielded.is_some();
+            #[cfg(not(feature = "vulkan"))]
+            let progressed = res.is_ok();
+            if progressed && item.first_cached.is_none() {
+                publish_prefix_report(&eng.tok, eng.last_prefix_report(item.ids.len()), &item.prefix_report_out);
+            }
+            let been_gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
+            #[cfg(feature = "vulkan")]
+            if let Some(y) = yielded {
+                eprintln!(
+                    "lunatic: prefill yielded at {} of {} tokens{}",
+                    y.pos,
+                    item.ids.len(),
+                    if been_gone { ", caller gone" } else { "; re-queued" }
+                );
+                // A yield carries no generation result. Record the actual
+                // entry restore even if the client left during the save.
+                if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &eng.backend {
+                    let hit = item.cache_usage(q4.last_prefix_hit);
+                    publish_cached_out(item.cached_out.as_deref(), hit);
+                }
+                if been_gone {
+                    if let Some(t) = trace { t.emit("cancel", format_args!("after_save=true")); }
+                    if let Some(c) = item.slice {
+                    eprintln!("lunatic: sliced {} agent={} slices={}", unix_ms(), item.agent, c.slices);
+                }
+                eprintln!("{}", item.drop_report(unix_ms()));
+                } else {
+                    item.park = Some(y.lease.clone());
+                    requeue_progress(queue, item, preempt_prefill());
+                }
+                continue;
+            }
+            let gone = been_gone;
             // This segment's place in the whole request: a first-token time counted from the first segment's start.
             let seg_first = |carry: &slice::SliceCarry| {
                 carry.first_ms.or(first_tok.map(|ms| ms + t_run.saturating_duration_since(carry.started).as_millis()))
             };
+            let cached = item.cache_usage(res.as_ref().map(|(_, c)| *c).unwrap_or(0));
             if stepped_aside && res.is_ok() && !gone {
-                // Park it: the engine pins the answer so far. Without that acknowledgement the request runs next,
-                // while the state it left is still in place.
+                let prompt_len = item.ids.len();
+                // Park it: the engine pins the answer so far. Without that acknowledgement the request goes straight
+                // back on while its live state is still in place.
                 #[cfg(feature = "vulkan")]
                 let parked = match &mut eng.backend {
                     Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } => {
-                        q4.set_cancel_flag(None);
-                        q4.park_turn_end().is_some()
+                        item.park = q4.park_turn_end();
+                        item.park.is_some()
                     }
                     _ => false,
                 };
                 #[cfg(not(feature = "vulkan"))]
                 let parked = false;
-                let prompt_len = item.ids.len();
                 let carry = item.slice.get_or_insert(slice::SliceCarry {
                     prompt_len,
-                    cached,
                     started: t_run,
                     first_ms: None,
                     written: 0,
@@ -4348,20 +4557,22 @@ pub fn drain_generation_queue(
                 carry.written += n_gen;
                 carry.slices += 1;
                 carry.hold = !parked;
+                #[cfg(feature = "vulkan")]
+                if let Some(t) = trace { t.emit("slice", format_args!("ack={parked} written={}", carry.written)); }
                 item.ids.extend_from_slice(&seg);
                 item.max_new -= seg.len();
                 // A sampled answer resumes on a fresh stream of draws, not a replay of the segment before.
                 if let Some((_, seed)) = item.sample.as_mut() {
                     *seed = seed.wrapping_add(1);
                 }
-                queue.lock().unwrap().push_back(item);
+                requeue_progress(queue, item, preempt_prefill());
                 continue;
             }
             // A sliced request reports as one: its own prompt, its first segment's cache hit and first token, and
             // everything it wrote, over the wall time from its first segment's start.
-            let (prompt_len, cached, first_ms, written, total_ms) = match &item.slice {
-                Some(c) => (c.prompt_len, c.cached, seg_first(c), c.written + n_gen, c.started.elapsed().as_millis()),
-                None => (item.ids.len(), cached, first_tok, n_gen, t_run.elapsed().as_millis()),
+            let (prompt_len, first_ms, written, total_ms) = match &item.slice {
+                Some(c) => (c.prompt_len, seg_first(c), c.written + n_gen, c.started.elapsed().as_millis()),
+                None => (item.ids.len(), first_tok, n_gen, t_run.elapsed().as_millis()),
             };
             if let Err(ref e) = res {
                 if !gone {
@@ -4373,21 +4584,17 @@ pub fn drain_generation_queue(
             if let Some(c) = &item.slice {
                 eprintln!("lunatic: sliced {} agent={} slices={}", unix_ms(), item.agent, c.slices);
             }
+            if let Some(p) = &item.prompt_tokens_out {
+                p.store(prompt_len, std::sync::atomic::Ordering::Release);
+            }
+            #[cfg(feature = "vulkan")]
+            if let Some(t) = trace {
+                t.emit(if gone { "cancel" } else { "end" }, format_args!("ok={} written={written}", res.is_ok()));
+            }
             eprintln!("{}", done_line(unix_ms(), &item.agent, prompt_len, cached, first_ms, written, total_ms, gone));
             if res.is_ok() {
                 if let Some(ref c_out) = item.cached_out {
                     c_out.store(cached, std::sync::atomic::Ordering::Release);
-                }
-                let report = eng.last_prefix_report(prompt_len);
-                if log_prefix_enabled() {
-                    let tok = &eng.tok;
-                    eprintln!(
-                        "{}",
-                        report.format_log_line(|ids| tok.decode(ids).unwrap_or_default())
-                    );
-                }
-                if let Some(ref rep_out) = item.prefix_report_out {
-                    *rep_out.lock().unwrap() = Some(report);
                 }
             }
             continue;
@@ -4801,6 +5008,10 @@ mod queue_order_tests {
     fn req(agent: &str, n: usize) -> (QueuedGenReq, tokio::sync::mpsc::UnboundedReceiver<u32>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let r = QueuedGenReq {
+            #[cfg(feature = "vulkan")]
+            trial: None,
+            #[cfg(feature = "vulkan")]
+            park: None,
             ids: vec![1; n],
             mm: None,
             prediction_tokens: None,
@@ -4817,6 +5028,8 @@ mod queue_order_tests {
             stops: Vec::new(),
             tx,
             agent: agent.into(),
+            batch: false,
+            first_cached: None,
             slice: None,
         };
         (r, rx)
@@ -4841,6 +5054,38 @@ mod queue_order_tests {
     }
 
     #[test]
+    fn plain_chunking_suppresses_structural_splits_without_losing_session_affinity() {
+        let (mut r, _rx) = req("harness", 5000);
+        r.prompt_hints.base_end = Some(1000);
+        r.prompt_hints.breakpoints = vec![2000, 3000];
+        r.prompt_hints.session_key = Some(42);
+        r.apply_plain_chunking(false);
+        assert_eq!(r.prompt_hints.plan_prefill_anchors(5000, 0, 1, 2048, 0).len(), 3);
+        r.apply_plain_chunking(true);
+        assert!(r.prompt_hints.plan_prefill_anchors(5000, 0, 1, 2048, 0).is_empty());
+        assert_eq!(r.prompt_hints.session_key, Some(42));
+    }
+
+    #[test]
+    fn cancellation_after_progress_is_not_a_never_started_request() {
+        // A cold prefill can save work even though it had no entry cache hit.
+        let (mut reader, r) = req("sibling", 8000);
+        reader.cache_usage(0);
+        let (mut writer, w) = req("writer", 1117);
+        writer.slice = Some(super::slice::SliceCarry {
+            prompt_len: 1113, started: writer.enqueued_at, first_ms: Some(1), written: 4, slices: 1, hold: false,
+        });
+        drop((r, w));
+        let mut q = [reader, writer].into();
+        let lines = prune_gone(&mut q);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[1].ends_with("agent=writer slices=1"));
+        assert!(lines[0].ends_with("agent=sibling prompt=8000 (client gone after prefill progress)"), "{}", lines[0]);
+        assert!(lines[2].ends_with("agent=writer prompt=1113 (client gone after 4 generated tokens)"), "{}", lines[2]);
+        assert!(q.is_empty());
+    }
+
+    #[test]
     fn pruning_reports_each_request_whose_client_left() {
         let (a, _ra) = req("chat-a", 10);
         let (b, rb) = req("summarizer", 900);
@@ -4848,12 +5093,284 @@ mod queue_order_tests {
         drop(rb); // b's client disconnected
         c.cancel.store(true, std::sync::atomic::Ordering::Release); // c's handler was dropped
         let mut q: std::collections::VecDeque<QueuedGenReq> = [a, b, c].into_iter().collect();
-        assert_eq!(
-            prune_gone(&mut q),
-            vec![("summarizer".to_string(), 900, 0), ("checker".to_string(), 30, 0)]
-        );
+        let lines = prune_gone(&mut q);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with("agent=summarizer prompt=900 (client gone before it ran)"));
+        assert!(lines[1].ends_with("agent=checker prompt=30 (client gone before it ran)"));
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].agent, "chat-a");
+    }
+
+    // CPU-only replay of the real dispatch path. The shorter job is in front
+    // of a reader which just saved its progress and went to the back.
+    fn dispatch(q: &mut std::collections::VecDeque<QueuedGenReq>, sliced: bool, relative: bool) -> String {
+        prune_gone(q);
+        super::pop_next_by(
+            q, &std::sync::Mutex::default(), true, sliced, relative, Some(Duration::from_secs(180)),
+            |ids| ids.len(),
+        ).unwrap().agent
+    }
+
+    #[test]
+    fn prompt_usage_does_not_count_a_readers_own_checkpoint_as_a_cache_hit() {
+        for initial in [0, 151] {
+            let (mut reader, _rx) = req("reader", 35441);
+            assert_eq!(reader.cache_usage(initial), initial);
+            // Live row 2: the old server advertised a 32,781-token hit
+            // for a cold read, while the done line correctly reported zero.
+            for restored in [16397, 18445, 32781] {
+                assert_eq!(reader.cache_usage(restored), initial);
+            }
+        }
+    }
+
+    #[test]
+    fn relative_prefill_does_not_immediately_reselect_the_yielding_reader() {
+        for n in [1109, 1113, 1121, 1112, 15] {
+            for (short_batch, long_batch) in [(true, false), (false, true), (true, true), (false, false)] {
+                for sliced in [true, false] {
+                    let (mut short, _s) = req("edit", n);
+                    let (mut long, _l) = req("reader", 20_000);
+                    long.first_cached = Some(0);
+                    short.batch = short_batch;
+                    long.batch = long_batch;
+                    let mut q = [short, long].into();
+                    assert_eq!(dispatch(&mut q, sliced, true), "edit", "n={n}, sliced={sliced}");
+                    assert_eq!(dispatch(&mut q, sliced, true), "reader");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn class_first_remains_the_default_and_breaks_equal_work_ties_in_relative_mode() {
+        for (relative, n) in [(false, 20_000), (true, 15)] {
+            let (mut short, _s) = req("batch", 15);
+            short.batch = true;
+            let (long, _l) = req("interactive", n);
+            assert_eq!(dispatch(&mut [short, long].into(), true, relative), "interactive");
+        }
+    }
+
+    #[test]
+    fn an_overdue_reader_gets_a_turn_even_when_a_new_prompt_is_ready() {
+        let (short, _s) = req("edit", 15);
+        let (mut long, _l) = req("reader", 20_000);
+        long.enqueued_at -= Duration::from_secs(181);
+        long.batch = true;
+        assert_eq!(dispatch(&mut [short, long].into(), true, true), "reader");
+    }
+
+    #[test]
+    fn a_cancelled_short_turn_cannot_win_a_saved_readers_turn() {
+        let (short, s) = req("gone", 15);
+        let (long, _l) = req("reader", 20_000);
+        drop(s);
+        assert_eq!(dispatch(&mut [short, long].into(), true, true), "reader");
+    }
+
+    #[test]
+    fn a_live_writer_that_could_not_be_parked_beats_even_an_overdue_read() {
+        let (mut writer, _w) = req("writer", 5);
+        writer.slice = Some(super::slice::SliceCarry {
+            prompt_len: 3, started: writer.enqueued_at, first_ms: Some(1), written: 2, slices: 1, hold: true,
+        });
+        let (mut reader, _r) = req("reader", 20_000);
+        reader.enqueued_at -= Duration::from_secs(181);
+        assert_eq!(dispatch(&mut [reader, writer].into(), true, true), "writer");
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn mixed1_a_short_answer_can_finish_before_another_long_read_chunk() {
+        // Trace: input, compatible prefix, reader save, visible answer length.
+        // The engine must still discover the stop after the last visible token.
+        for (prompt, hit, saved, output) in [(1400, 1361, 2061, 6), (1445, 1400, 6157, 4), (1490, 1449, 10253, 4)] {
+            let (mut reader, _r) = req("reader", 24000);
+            reader.park = Some(Arc::new(()));
+            reader.cache_usage(0);
+            let (mut writer, _w) = req("writer", prompt);
+            writer.batch = true;
+            let mut q = [writer, reader].into();
+            let cold = std::sync::Mutex::default();
+            let picked = super::pop_next_by(&mut q, &cold, true, true, true, None, |ids| {
+                ids.len() - if ids.len() == prompt { hit } else { saved }
+            }).unwrap();
+            assert_eq!(picked.agent, "writer");
+            let queue = std::sync::Mutex::new(q);
+            let yields = |n| super::writer_should_yield(&queue, &cold, true, picked.batch, n, 16);
+            let early = (1..=output).find(|&n| yields(n));
+            assert_eq!(early, None, "prompt {prompt}, reader already at {saved}");
+            assert!(!yields(15));
+            assert!(yields(16), "a longer writer still owes the reader a turn");
+            assert_eq!(dispatch(&mut queue.lock().unwrap(), true, true), "reader");
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn early_handoff_stays_available_to_new_or_ready_waiters() {
+        let (mut reader, _r) = req("reader", 24000);
+        reader.park = Some(Arc::new(()));
+        let key = super::waiter_key(&reader);
+        let queue = std::sync::Mutex::new([reader].into());
+        let cold = std::sync::Mutex::new(std::collections::HashSet::from([key]));
+        let early = |relative| super::writer_should_yield(&queue, &cold, relative, true, 4, 16);
+        assert!(early(false), "legacy policy");
+        assert!(!early(true), "a cold parked read alone");
+        let (chat, rx) = req("arrival", 10);
+        queue.lock().unwrap().push_back(chat);
+        assert!(early(true), "new arrival beside a parked read");
+        drop(rx);
+        assert!(!early(true), "departed arrival");
+        cold.lock().unwrap().clear();
+        assert!(early(true), "saved reader now near first content");
+        cold.lock().unwrap().insert(key);
+        queue.lock().unwrap()[0].park = None;
+        assert!(early(true), "unserved interactive waiter, even when cold");
+    }
+
+    #[test]
+    fn a_batch_writer_cannot_win_back_every_slice_from_a_cold_interactive_waiter() {
+        // steps_aside explicitly yields here, even though the edit is not ready.
+        let (mut writer, _w) = req("writer", 4096);
+        writer.batch = true;
+        writer.slice = Some(super::slice::SliceCarry {
+            prompt_len: 4092, started: writer.enqueued_at, first_ms: Some(1), written: 4, slices: 1, hold: false,
+        });
+        let (edit, _e) = req("edit", 1113);
+        assert_eq!(dispatch(&mut [edit, writer].into(), true, true), "edit");
+    }
+
+    #[test]
+    fn a_reader_that_advanced_a_chunk_returns_the_turn_to_a_parked_writer() {
+        // Metal replay: the cold reader yielded at 16397, the batch edit
+        // wrote four tokens, then let the reader advance to 18445.
+        let (mut writer, _w) = req("writer", 1117);
+        writer.batch = true;
+        writer.slice = Some(super::slice::SliceCarry {
+            prompt_len: 1113, started: writer.enqueued_at, first_ms: Some(1), written: 4, slices: 1, hold: false,
+        });
+        let (mut reader, _r) = req("reader", 35441 - 16397);
+        reader.first_cached = Some(0);
+        let mut q = std::collections::VecDeque::from([reader, writer]);
+        let mut advanced = super::pop_next_by(
+            &mut q, &std::sync::Mutex::default(), true, true, true, None, |ids| ids.len(),
+        ).unwrap();
+        assert_eq!(advanced.agent, "reader");
+        advanced.ids.truncate(35441 - 18445);
+        let waiting = std::sync::Mutex::new(q);
+        super::requeue_progress(&waiting, advanced, true);
+        let mut q = waiting.into_inner().unwrap();
+        assert_eq!(dispatch(&mut q, true, true), "writer");
+        assert_eq!(dispatch(&mut q, true, true), "reader");
+    }
+
+    #[test]
+    fn five_specialists_share_the_queue_and_a_parked_writer_gets_a_turn() {
+        let (mut reader, _r) = req("reader", 20_000);
+        let (mut edit, _e) = req("edit", 1113);
+        let (a, _a) = req("a", 5);
+        let (b, _b) = req("b", 7);
+        let (mut c, _c) = req("c", 4000);
+        reader.first_cached = Some(0);
+        edit.batch = true;
+        c.slice = Some(super::slice::SliceCarry {
+            prompt_len: 3984, started: c.enqueued_at, first_ms: Some(1), written: 16, slices: 1, hold: false,
+        });
+        let mut q = [a, b, c, edit, reader].into();
+        let order: Vec<_> = (0..5).map(|_| dispatch(&mut q, true, true)).collect();
+        assert_eq!(order, ["a", "b", "c", "edit", "reader"]);
+    }
+
+    #[test]
+    fn a_later_image_cannot_cancel_a_text_handoff() {
+        let (mut edit, _e) = req("edit", 1113);
+        let (mut image, _i) = req("image", 1);
+        let (reader, _r) = req("reader", 20_000);
+        edit.batch = true;
+        image.mm = Some(("image".into(), vec![]));
+        assert_eq!(dispatch(&mut [edit, reader, image].into(), true, true), "edit");
+    }
+
+    #[test]
+    fn recheck_restorable_work_not_original_prompt_length() {
+        let (mut edit, _e) = req("edit", 1113);
+        let (reader, _r) = req("reader", 35_441);
+        edit.batch = true;
+        let mut q = [edit, reader].into();
+        let winner = super::pop_next_by(
+            &mut q, &std::sync::Mutex::default(), true, true, true, None,
+            |ids| if ids.len() == 35_441 { 42 } else { ids.len() },
+        ).unwrap();
+        assert_eq!(winner.agent, "reader");
+    }
+
+    #[test]
+    fn a_reader_that_just_made_progress_is_not_still_overdue() {
+        let (mut edit, _e) = req("edit", 1113);
+        let (mut reader, _r) = req("reader", 20_000);
+        edit.batch = true;
+        reader.enqueued_at -= Duration::from_secs(181);
+        let queue = std::sync::Mutex::new([edit].into());
+        super::requeue_progress(&queue, reader, true);
+        assert_eq!(dispatch(&mut queue.into_inner().unwrap(), true, true), "edit");
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn pruning_releases_only_parked_departures_in_the_same_pass() {
+        let (mut parked, parked_rx) = req("parked", 20);
+        let (fresh, fresh_rx) = req("fresh", 10);
+        let (mut live, _live_rx) = req("live", 30);
+        parked.park = Some(Arc::new(()));
+        live.park = Some(Arc::new(()));
+        let departing = Arc::downgrade(parked.park.as_ref().unwrap());
+        let waiting = Arc::downgrade(live.park.as_ref().unwrap());
+        drop((parked_rx, fresh_rx));
+        let mut q = [parked, fresh, live].into();
+        assert_eq!(prune_gone(&mut q).len(), 2);
+        assert_eq!(q[0].agent, "live");
+        assert_eq!(departing.strong_count(), 0);
+        assert_eq!(waiting.strong_count(), 1);
+        drop(q);
+        assert_eq!(waiting.strong_count(), 0);
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn cancellation_of_a_shared_prompt_drops_just_one_checkpoint_claim() {
+        let (mut a, _a) = req("a", 30);
+        let (mut b, _b) = req("b", 30);
+        let shared = Arc::new(());
+        let pin = Arc::downgrade(&shared);
+        a.park = Some(shared.clone());
+        b.park = Some(shared);
+        a.cancel.store(true, std::sync::atomic::Ordering::Release);
+        let mut q = [a, b].into();
+        assert_eq!(prune_gone(&mut q).len(), 1);
+        assert_eq!(pin.strong_count(), 1);
+        assert_eq!(dispatch(&mut q, true, true), "b");
+        assert_eq!(pin.strong_count(), 0);
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn trial_trace_is_opt_in_and_follows_resumes_without_logging_inputs() {
+        use model::qwen4_gpu::TrialTrace;
+        assert!(TrialTrace::start(false).is_none());
+        let (mut item, _rx) = req("never-print-this-caller", 1113);
+        item.trial = TrialTrace::start(true);
+        let before = item.trial.unwrap();
+        let q = std::sync::Mutex::default();
+        super::requeue_progress(&q, item, true);
+        let after = q.lock().unwrap().pop_front().unwrap().trial.unwrap();
+        assert_eq!(before.id(), after.id());
+        assert_ne!(after.id(), TrialTrace::start(true).unwrap().id());
+        let line = after.line("pick", format_args!("remaining={}", 1113));
+        assert!(line.starts_with(&format!("lunatic: trial seq={} us=", before.id())));
+        assert!(line.ends_with(" pick remaining=1113"));
+        assert!(!line.contains("never-print-this-caller"));
     }
 
     #[test]
@@ -4861,9 +5378,9 @@ mod queue_order_tests {
         let (a, ra) = req("writer", 100);
         let (mut b, rb) = req("sliced", 132);
         // A request that stepped aside twice has written 32 tokens into its `ids`.
+        b.first_cached = Some(80);
         b.slice = Some(crate::slice::SliceCarry {
             prompt_len: 100,
-            cached: 80,
             started: std::time::Instant::now(),
             first_ms: Some(120),
             written: 32,
@@ -4873,7 +5390,12 @@ mod queue_order_tests {
         drop(ra);
         drop(rb);
         let mut q: std::collections::VecDeque<QueuedGenReq> = [a, b].into_iter().collect();
-        assert_eq!(prune_gone(&mut q), vec![("writer".to_string(), 100, 0), ("sliced".to_string(), 100, 2)]);
+        let lines = super::prune_gone_lines(&mut q, 999);
+        assert_eq!(lines, [
+            "lunatic: dropped 999 agent=writer prompt=100 (client gone before it ran)",
+            "lunatic: sliced 999 agent=sliced slices=2",
+            "lunatic: dropped 999 agent=sliced prompt=100 (client gone after 32 generated tokens)",
+        ]);
         assert!(q.is_empty());
     }
 
@@ -5038,5 +5560,297 @@ mod queue_order_tests {
         let cached_out = AtomicUsize::new(0);
         publish_cached_out(Some(&cached_out), 64);
         assert_eq!(cached_out.load(Ordering::Acquire), 64);
+    }
+}
+
+// ---- keep-warm ----
+//
+// On Apple Silicon an idle GPU drops to a deep power state within about 2 s, and the next request's first GPU work
+// pays to come back (measured on this M3 Max: a short turn's first token ~1.6 s after a pause vs ~0.25 s warm).
+// While idle, a small GPU copy every interval keeps it out of that state. 0 is off (the default).
+
+/// Whether a keep-warm tick is due: on, idle, and at least one interval since the last tick.
+pub fn keep_warm_due(interval_ms: u64, busy: bool, since_last_ms: u64) -> bool {
+    interval_ms > 0 && !busy && since_last_ms >= interval_ms
+}
+
+/// Body for POST /v1/internal/keep_warm: {"ms": N}, 0 (off) or 100..=600_000 ms.
+pub fn keep_warm_ms_from(body: &[u8]) -> Option<u64> {
+    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let ms = v.get("ms")?.as_u64()?;
+    (ms == 0 || (100..=600_000).contains(&ms)).then_some(ms)
+}
+
+/// Bytes copied per keep-warm tick: real GPU work, but well under a millisecond.
+pub const KEEP_WARM_BYTES: u64 = 16 << 20;
+
+/// One keep-warm tick: a 16 MiB GPU copy between two buffers the caller keeps (allocated on the first tick).
+#[cfg(feature = "vulkan")]
+#[allow(irrefutable_let_patterns)] // Metal-only builds have one backend
+pub fn keep_warm_tick(eng: &Engine, bufs: &mut Option<(vk::Buf, vk::Buf)>) -> anyhow::Result<()> {
+    if let Backend::Vulkan { gpu, .. } = &eng.backend {
+        if bufs.is_none() {
+            *bufs = Some((gpu.alloc(KEEP_WARM_BYTES)?, gpu.alloc(KEEP_WARM_BYTES)?));
+        }
+        if let Some((a, b)) = bufs.as_ref() {
+            gpu.copy(a, b, KEEP_WARM_BYTES)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod keep_warm_tests {
+    use super::{keep_warm_due, keep_warm_ms_from};
+
+    #[test]
+    fn ticks_only_when_on_idle_and_an_interval_has_passed() {
+        assert!(keep_warm_due(1_000, false, 1_000));
+        assert!(!keep_warm_due(1_000, false, 999));
+        assert!(!keep_warm_due(1_000, true, 5_000)); // a request is running or queued: it keeps the GPU busy itself
+        assert!(!keep_warm_due(0, false, 60_000)); // off
+    }
+
+    #[test]
+    fn the_interval_is_set_in_ms_off_at_zero_and_bounded() {
+        assert_eq!(keep_warm_ms_from(br#"{"ms": 1000}"#), Some(1_000));
+        assert_eq!(keep_warm_ms_from(br#"{"ms": 0}"#), Some(0));
+        assert_eq!(keep_warm_ms_from(br#"{"ms": 50}"#), None); // under 100 ms would keep the GPU near busy
+        assert_eq!(keep_warm_ms_from(br#"{"ms": 600001}"#), None);
+        assert_eq!(keep_warm_ms_from(b"1000"), None);
+        assert_eq!(keep_warm_ms_from(br#"{"ms": "1000"}"#), None);
+    }
+}
+
+/// Is this caller batch? `list` is comma-separated names (`LUNATIC_BATCH_AGENTS`); one `*` in an entry matches any
+/// run of characters (`curl/*`, `companion-*-check`). `request_is_batch` applies it to a request's `x-gw-agent`.
+/// Empty list: every caller is interactive.
+pub fn is_batch_agent(agent: Option<&str>, list: &str) -> bool {
+    let Some(a) = agent else { return false };
+    list.split(',').map(str::trim).filter(|e| !e.is_empty()).any(|e| match e.split_once('*') {
+        Some((pre, suf)) => a.len() >= pre.len() + suf.len() && a.starts_with(pre) && a.ends_with(suf),
+        None => a == e,
+    })
+}
+
+/// Message starts (`<|im_start|>` positions) where an interactive prompt's prefill saves a recurrent anchor: the first
+/// two (in a Qwen4 prompt, the reasoning-effort line, then the system prompt and tools: so the second is where the
+/// fixed opening ends) and the last three (her last reply's end, the context message, his newest message). A follow-up
+/// turn or a new chat with the same opening then resumes exactly there instead of at the last 2,048-token chunk end.
+/// Where a Qwen4 request should be allowed to anchor: the first two and last three message starts, plus the point
+/// where it parts from the closest cached conversation (and the last line break before that, when there is one in
+/// the previous 256 tokens). A harness caller (LUNATIC_PLAIN_AGENTS) gets none, so its prompt keeps the plain
+/// chunking and its numbers stay comparable between runs.
+pub fn qwen4_anchor_plan(
+    ids: &[u32],
+    im_start: Option<u32>,
+    lcp: usize,
+    plain: bool,
+    ends_line: &dyn Fn(u32) -> bool,
+) -> Vec<usize> {
+    if plain {
+        return Vec::new();
+    }
+    let mut pts = match im_start {
+        Some(s) => anchor_points(ids, s),
+        None => Vec::new(),
+    };
+    pts.extend(divergence_points(ids, lcp, ends_line));
+    pts.sort_unstable();
+    pts.dedup();
+    pts
+}
+
+
+pub fn anchor_points(ids: &[u32], im_start: u32) -> Vec<usize> {
+    let starts: Vec<usize> = ids.iter().enumerate().filter(|&(i, &t)| i > 0 && t == im_start).map(|(i, _)| i).collect();
+    let mut pts: Vec<usize> = starts.iter().take(2).chain(starts.iter().rev().take(3)).copied().collect();
+    pts.sort_unstable();
+    pts.dedup();
+    pts
+}
+
+/// Where a new prompt stops matching the cached conversation it most resembles (`lcp`, its longest shared prefix):
+/// anchor there, and at the last line end within 256 tokens before it. Two new chats that open with the same fixed
+/// block (a skill preamble inside the first user message) part a few tokens into his text; the line end is where the
+/// block ends, so the next new chat resumes there whatever he writes. Nothing if nothing is shared or all of it is.
+pub fn divergence_points(ids: &[u32], lcp: usize, ends_line: impl Fn(u32) -> bool) -> Vec<usize> {
+    if lcp == 0 || lcp >= ids.len() {
+        return Vec::new();
+    }
+    let mut pts = vec![lcp];
+    if let Some(i) = (lcp.saturating_sub(256).max(1)..=lcp).rev().find(|&i| ends_line(ids[i - 1])) {
+        if i < lcp {
+            pts.push(i);
+        }
+    }
+    pts.sort_unstable();
+    pts
+}
+
+/// One line per finished request, counts and milliseconds only (no text): where a request's time went.
+/// `first_ms` is to the first generated token (prefill, restore and bank growth included); `None` if none came.
+/// `decode_ms` is from the first to the last generated token, so `total_ms - first_ms - decode_ms` is the work after
+/// the last token (saving the turn's history and anchors). `gone`: nobody was reading any more (a router timeout, a caller giving up, or the handler matched a text stop), so the
+/// run stopped at its next prefill chunk
+/// or token.
+/// Split token ids on sep, returning sep-free chunks: one more chunk than separators, so an image can sit
+/// between them. Qwen4 renders vision ids-first (its chat template emits the image_pad token itself), so this
+/// is how its images reach the model, exactly as split_prompt_with_images does for the string-rendered dialects.
+pub fn split_ids_on_token(ids: &[u32], sep: u32) -> Vec<Vec<u32>> {
+    let mut out: Vec<Vec<u32>> = vec![Vec::new()];
+    for &t in ids {
+        if t == sep {
+            out.push(Vec::new());
+        } else {
+            out.last_mut().expect("always one chunk").push(t);
+        }
+    }
+    out
+}
+
+/// Is this request batch? A caller that names itself (`x-gw-agent`) is matched against `list` (`is_batch_agent`);
+/// one that doesn't is batch whenever there is a list, whatever its user-agent: interactive priority is for the
+/// router's named callers only. An empty list switches batch off, and every caller is served alike.
+pub fn request_is_batch(gw_agent: Option<&str>, user_agent: Option<&str>, list: &str) -> bool {
+    let _ = user_agent; // names the caller in the log only; it never earns interactive priority
+    match gw_agent {
+        Some(a) => is_batch_agent(Some(a), list),
+        None => list.split(',').any(|e| !e.trim().is_empty()),
+    }
+}
+
+pub fn batch_agents() -> String {
+    std::env::var("LUNATIC_BATCH_AGENTS").unwrap_or_default()
+}
+
+/// Prefill yields (`LUNATIC_PREEMPT=prefill`): a running prefill parks at a chunk end when a queued request needs less
+/// uncached prefill, and resumes later from its saved point. Off by default (`off`) until measured.
+pub fn preempt_prefill() -> bool {
+    std::env::var("LUNATIC_PREEMPT").map(|v| v == "prefill").unwrap_or(false)
+}
+
+/// A prefill yield re-queues the request (unless its client has gone); anything else finishes it.
+pub fn after_run(yielded: bool, client_gone: bool) -> AfterRun {
+    if yielded && !client_gone {
+        AfterRun::Requeue
+    } else {
+        AfterRun::Done
+    }
+}
+
+/// `sjf` with classes: an interactive request (his chat) goes before any batch one (eval, replay, a companion's side
+/// call), then least uncached prefill, then arrival.
+pub fn pick_next_classed(uncached: &[usize], batch: &[bool]) -> Option<usize> {
+    uncached.iter().enumerate().min_by_key(|(i, u)| (batch[*i], **u, *i)).map(|(i, _)| i)
+}
+
+/// FIFO with classes: the earliest interactive request, if any.
+pub fn first_interactive(batch: &[bool]) -> Option<usize> {
+    batch.iter().position(|b| !b)
+}
+
+/// `LUNATIC_PREEMPT=batch`: a running batch request's prefill yields at a chunk end whenever an interactive request
+/// is waiting, then resumes from where it stopped.
+pub fn preempt_batch() -> bool {
+    std::env::var("LUNATIC_PREEMPT").map(|v| v == "batch").unwrap_or(false)
+}
+
+/// Prompts from these callers (`LUNATIC_PLAIN_AGENTS`, same patterns as `LUNATIC_BATCH_AGENTS`) keep the plain
+/// 2,048-token chunking: no message-start anchors, so a harness's numerics stay comparable with earlier runs.
+pub fn plain_agents() -> String {
+    std::env::var("LUNATIC_PLAIN_AGENTS").unwrap_or_default()
+}
+
+#[cfg(test)]
+mod after_run_tests {
+    use super::{after_run, AfterRun};
+
+    #[test]
+    fn a_parked_prefill_is_requeued_when_its_caller_is_still_there() {
+        assert_eq!(after_run(true, false), AfterRun::Requeue);
+    }
+
+    #[test]
+    fn a_parked_prefill_whose_caller_left_is_dropped() {
+        assert_eq!(after_run(true, true), AfterRun::Done);
+    }
+
+    #[test]
+    fn a_finished_run_is_never_requeued() {
+        assert_eq!(after_run(false, false), AfterRun::Done);
+        assert_eq!(after_run(false, true), AfterRun::Done);
+    }
+}
+
+
+#[cfg(test)]
+mod anchor_plan_tests {
+    use super::qwen4_anchor_plan;
+
+    const IM_START: u32 = 7;
+
+    fn no_newlines(_: u32) -> bool {
+        false
+    }
+
+    #[test]
+    fn a_harness_prompt_gets_no_anchors_so_it_keeps_plain_chunking() {
+        let ids: Vec<u32> = vec![IM_START, 1, 2, IM_START, 3];
+        assert!(qwen4_anchor_plan(&ids, Some(IM_START), 3, true, &no_newlines).is_empty());
+    }
+
+    #[test]
+    fn his_turns_anchor_at_the_message_starts_not_only_the_chunk_ends() {
+        // starts at 0, 4 and 9: the first one is the preamble, the rest are turns
+        let ids: Vec<u32> = vec![IM_START, 1, 2, 3, IM_START, 5, 6, 8, 9, IM_START, 10];
+        assert_eq!(qwen4_anchor_plan(&ids, Some(IM_START), 0, false, &no_newlines), vec![4, 9]);
+    }
+
+    #[test]
+    fn a_new_chat_anchors_where_it_parts_from_the_closest_cached_conversation() {
+        let ids: Vec<u32> = (0..40u32).collect();
+        let plan = qwen4_anchor_plan(&ids, None, 20, false, &no_newlines);
+        assert_eq!(plan, vec![20]);
+    }
+
+    #[test]
+    fn the_divergence_anchor_prefers_the_last_line_break_before_it() {
+        let mut ids: Vec<u32> = (0..40u32).collect();
+        ids[16] = 99; // a line break inside the 256 tokens before the divergence
+        let ends = |t: u32| t == 99;
+        assert_eq!(qwen4_anchor_plan(&ids, None, 20, false, &ends), vec![17, 20]);
+    }
+
+    #[test]
+    fn a_prompt_that_is_entirely_cached_anchors_only_at_its_message_starts() {
+        let ids: Vec<u32> = vec![IM_START, 1, 2, IM_START, 3];
+        let plan = qwen4_anchor_plan(&ids, Some(IM_START), ids.len(), false, &no_newlines);
+        assert_eq!(plan, vec![3]);
+    }
+}
+
+
+/// What the drain loop does with a request after it ran.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AfterRun {
+    Done,
+    Requeue,
+}
+
+
+#[cfg(test)]
+mod queue_class_tests {
+    use super::{first_interactive, pick_next_classed};
+
+    #[test]
+    fn an_interactive_request_goes_before_a_batch_one_whatever_its_size() {
+        // A 20k-token companion turn waits behind nothing batch, even a 300-token check.
+        assert_eq!(pick_next_classed(&[300, 20_000, 500], &[true, false, true]), Some(1));
+        assert_eq!(first_interactive(&[true, false, true]), Some(1));
+        assert_eq!(first_interactive(&[true, true]), None);
+        // Inside one class the least uncached prefill still wins, then arrival order.
+        assert_eq!(pick_next_classed(&[20_000, 300, 500], &[false, true, true]), Some(0));
+        assert_eq!(pick_next_classed(&[4_000, 300, 300], &[true, true, true]), Some(1)); // both batch: least uncached
     }
 }

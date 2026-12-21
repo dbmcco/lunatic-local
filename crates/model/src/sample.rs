@@ -33,6 +33,11 @@ impl Default for SampleCfg {
 
 impl SampleCfg {
     pub fn greedy() -> Self { Self { temp: 0.0, top_k: 0, top_p: 1.0, min_p: 0.0 } }
+
+    /// Deterministic argmax: no temperature. Callers use this to pick the exact-verify path.
+    pub fn is_greedy(&self) -> bool {
+        self.temp <= 0.0
+    }
 }
 
 /// Sample one token id from `logits` (len = vocab). temp 0 -> argmax.

@@ -202,6 +202,35 @@ struct SrvCtx {
     worker_panicked: AtomicBool,
     /// When this server started serving (unix ms), reported by `/health`.
     started_ms: u128,
+    /// Keep-warm interval in ms (0 off): LUNATIC_KEEP_WARM_MS at start, POST /v1/internal/keep_warm to change.
+    keep_warm_ms: std::sync::atomic::AtomicU64,
+}
+
+/// The waiting prompts (not multimodal): a running prefill parks when one of these would start sooner than the
+/// rest of its own prompt.
+fn queued_prompts(ctx: Arc<SrvCtx>) -> model::qwen4::YieldProbe {
+    Arc::new(move || {
+        ctx.queue
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.mm.is_none())
+            .map(|r| r.ids.clone())
+            .collect()
+    })
+}
+
+/// The waiting interactive prompts (not batch, not multimodal): a running batch prefill parks for any of them.
+fn queued_interactive(ctx: Arc<SrvCtx>) -> model::qwen4::YieldProbe {
+    Arc::new(move || {
+        ctx.queue
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.mm.is_none() && !r.batch)
+            .map(|r| r.ids.clone())
+            .collect()
+    })
 }
 
 impl SrvCtx {
@@ -235,6 +264,9 @@ impl SrvCtx {
             worker_active: AtomicBool::new(false),
             worker_panicked: AtomicBool::new(false),
             started_ms: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0),
+            keep_warm_ms: std::sync::atomic::AtomicU64::new(
+                std::env::var("LUNATIC_KEEP_WARM_MS").ok().and_then(|v| crate::keep_warm_ms_from(format!("{{\"ms\": {v}}}").as_bytes())).unwrap_or(0),
+            ),
         })
     }
 
@@ -270,6 +302,54 @@ pub async fn serve(engine: SharedEngine, port: u16) -> anyhow::Result<()> {
     serve_with_opts(engine, std::net::SocketAddr::from(([127, 0, 0, 1], port)), None).await
 }
 
+/// While idle, a small GPU copy every keep_warm_ms (see keep_warm_due). It only takes the engine if no request
+/// holds it (try_lock), so it never makes a request wait more than one tick (well under a millisecond).
+fn spawn_keep_warm(ctx: Arc<SrvCtx>) {
+    std::thread::spawn(move || {
+        #[cfg(feature = "vulkan")]
+        let mut bufs: Option<(vk::Buf, vk::Buf)> = None;
+        let mut last = std::time::Instant::now();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let ms = ctx.keep_warm_ms.load(Ordering::Relaxed);
+            let busy = ctx.worker_active.load(Ordering::Acquire) || !ctx.queue.lock().unwrap().is_empty();
+            if busy {
+                last = std::time::Instant::now();
+            }
+            if !crate::keep_warm_due(ms, busy, last.elapsed().as_millis() as u64) {
+                continue;
+            }
+            if let Ok(eng) = ctx.engine.try_lock() {
+                #[cfg(feature = "vulkan")]
+                if let Err(e) = crate::keep_warm_tick(&eng, &mut bufs) {
+                    eprintln!("lunatic: keep-warm tick failed ({e}); keep-warm off");
+                    ctx.keep_warm_ms.store(0, Ordering::Relaxed);
+                }
+                let _ = &eng;
+            }
+            last = std::time::Instant::now();
+        }
+    });
+}
+
+/// GET /v1/internal/openings: the token ids a companion fixed opening ends at, so a restart can warm the prompt
+/// caches before he arrives. System messages and tool preamble only, never his words.
+fn openings_body(ctx: &SrvCtx) -> Value {
+    let eng = ctx.engine.lock().unwrap();
+    let im_start = eng.tok.special_id(crate::qwen4_chat::IM_START);
+    // The role token after <|im_start|> in a system message ("system\n" splits as "system", "\n").
+    let system = eng.tok.encode_ordinary("system").ok().filter(|v| v.len() == 1).map(|v| v[0]);
+    #[allow(unused_mut)]
+    let mut list: Vec<Value> = Vec::new();
+    #[cfg(feature = "vulkan")]
+    if let (Some(s), Some(sys), crate::Backend::Vulkan { graph: crate::ModelGraph::Qwen4(q4, _), .. }) = (im_start, system, &eng.backend) {
+        list = q4.openings(4, s, sys).into_iter().map(|(a, ids)| json!({ "agent": a, "ids": ids })).collect();
+    }
+    let _ = (im_start, system);
+    json!({ "openings": list })
+}
+
+
 pub async fn serve_with_opts(
     engine: SharedEngine,
     addr: std::net::SocketAddr,
@@ -277,6 +357,7 @@ pub async fn serve_with_opts(
 ) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let ctx = SrvCtx::new(engine, default_effort);
+    spawn_keep_warm(ctx.clone());
     eprintln!(
         "lunatic-local serve: http://{addr} (/v1/completions, /v1/chat/completions, /v1/responses, /v1/messages, /v1/messages/count_tokens, /v1/decisions, /v1/systemone)"
     );
@@ -361,6 +442,9 @@ fn agent_header() -> &'static Option<String> {
 tokio::task_local! {
     /// The caller of the request being handled, for the queue's per-request `done` line.
     static REQUEST_AGENT: String;
+    /// Whether the request being handled is batch by class (LUNATIC_BATCH_AGENTS, else a nameless caller is
+    /// interactive). Read where the request is queued.
+    static REQUEST_BATCH: bool;
 }
 
 /// `/health`: `started_ms` changes on every restart (prompt caches empty), so a client can tell it restarted.
@@ -386,7 +470,12 @@ async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Bod
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
         eprintln!("{}", access_line(now, req.uri().path(), &caller));
     }
-    REQUEST_AGENT.scope(caller, handle_request(ctx, req)).await
+    let batch = crate::request_is_batch(
+        agent_header().as_deref().and_then(get),
+        get("user-agent"),
+        &crate::batch_agents(),
+    );
+    REQUEST_BATCH.scope(batch, REQUEST_AGENT.scope(caller, handle_request(ctx, req))).await
 }
 
 async fn handle_request(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {
@@ -439,6 +528,19 @@ async fn handle_request(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Resp
                 Ok(full_json(health_body(&ctx.model_name, ctx.supports_vision, ctx.started_ms)))
             }
         }
+        // Keep-warm interval (ms, 0 off): read it, or set it at runtime so on/off can be compared in one process.
+        ("GET", "/v1/internal/keep_warm") => Ok(full_json(json!({ "ms": ctx.keep_warm_ms.load(Ordering::Relaxed) }))),
+        ("POST", "/v1/internal/keep_warm") => match crate::keep_warm_ms_from(&body) {
+            Some(ms) => {
+                ctx.keep_warm_ms.store(ms, Ordering::Relaxed);
+                eprintln!("lunatic: keep-warm {ms} ms");
+                Ok(full_json(json!({ "ms": ms })))
+            }
+            None => Ok(err_resp("keep_warm: ms must be 0 (off) or 100..=600000", StatusCode::BAD_REQUEST)),
+        },
+        // The fixed openings a companions turns start with, so a restart can warm its prompt cache.
+        ("GET", "/v1/internal/openings") => Ok(full_json(openings_body(&ctx))),
+
         ("GET", "/v1/models") => Ok(full_json(format_models_list_with_surfaces(
             &ctx.model_name,
             ctx.created,
@@ -711,6 +813,7 @@ pub fn sample_of(v: &Value) -> Option<(model::sample::SampleCfg, u64)> {
     let top_k = v.get("top_k").and_then(|t| t.as_u64()).unwrap_or(40) as u32;
     let raw_min_p = v.get("min_p").and_then(|t| t.as_f64()).unwrap_or(0.0) as f32;
     let min_p = if raw_min_p.is_finite() { raw_min_p.clamp(0.0, 1.0) } else { 0.0 };
+    // OpenAI range; a presence penalty only means anything while sampling, and the greedy path returns before here.
     let seed = v
         .get("seed")
         .and_then(|s| s.as_u64().or_else(|| s.as_i64().map(|i| i as u64)))
@@ -1109,6 +1212,15 @@ pub fn prepare_prompt(
         _ => false,
     };
     let tools_val = raw_body.and_then(|v| v.get("tools")).filter(|_| !tools_disabled);
+    // A route that does not run the auto decision must never pass "auto" on as a level: the Qwen4
+    // renderer's default arm would open a thinking span on every turn, silently.
+    let eff = match eff {
+        Some(e) if e.trim().eq_ignore_ascii_case("auto") => {
+            eprintln!("lunatic: reasoning_effort=auto is implemented on /v1/chat/completions only; this route runs fast");
+            Some("none")
+        }
+        other => other,
+    };
     let enable_thinking = raw_body
         .and_then(|v| v.get("enable_thinking").or_else(|| v.get("chat_template_kwargs")?.get("enable_thinking")))
         .and_then(|b| b.as_bool())
@@ -1578,7 +1690,17 @@ fn enqueue_prepared(
         drop(tx);
         return Ok((job, rx));
     }
-    ctx.queue.lock().unwrap().push_back(QueuedGenReq {
+    let mut pending = ctx.queue.lock().unwrap();
+    #[cfg(feature = "vulkan")]
+    let trial = model::qwen4_gpu::TrialTrace::start(ctx.is_qwen4 && prepared.mm.is_none()
+        && std::env::var("LUNATIC_TRIAL_TRACE").as_deref() == Ok("1"));
+    #[cfg(feature = "vulkan")]
+    if let Some(t) = trial { t.emit("enqueue", format_args!("prompt={}", prepared.ids.len())); }
+    pending.push_back(QueuedGenReq {
+        #[cfg(feature = "vulkan")]
+        trial,
+        #[cfg(feature = "vulkan")]
+        park: None,
         ids: prepared.ids,
         mm: prepared.mm,
         prediction_tokens: prepared.prediction_tokens,
@@ -1595,8 +1717,11 @@ fn enqueue_prepared(
         stops: prepared.stops,
         tx,
         agent: REQUEST_AGENT.try_with(|a| a.clone()).unwrap_or_else(|_| "-".into()),
+        batch: REQUEST_BATCH.try_with(|b| *b).unwrap_or(false),
+        first_cached: None,
         slice: None,
     });
+    drop(pending);
     if ctx
         .worker_active
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1608,7 +1733,12 @@ fn enqueue_prepared(
             let _guard = WorkerActiveGuard { ctx: &ctx_w, armed: &armed };
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 loop {
-                    drain_generation_queue(&ctx_w.engine, &ctx_w.queue);
+                    drain_generation_queue(
+                        &ctx_w.engine,
+                        &ctx_w.queue,
+                        Some(queued_prompts(ctx_w.clone())),
+                        Some(queued_interactive(ctx_w.clone())),
+                    );
                     ctx_w.worker_active.store(false, Ordering::Release);
                     armed.set(false);
                     if ctx_w.queue.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
@@ -2897,7 +3027,7 @@ async fn chat_completions(
         Ok(s) => s,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
-    let req = GenReq {
+    let mut req = GenReq {
         messages: msgs,
         system: None, // openai carries system inside messages
         max_new: crate::responses::resolve_max_new(&v, ctx.max_model_len as usize),
@@ -2907,6 +3037,73 @@ async fn chat_completions(
     };
     if req.messages.is_empty() {
         return Ok(err_resp("messages required", StatusCode::BAD_REQUEST));
+    }
+    // reasoning_effort: "auto" - one Boolean decision over the last user turn, applied to this request
+    // only. It can come from the request or from the lane default, and an explicit level always wins.
+    let want_auto = req
+        .reasoning_effort
+        .as_deref()
+        .map(|s| s.trim().eq_ignore_ascii_case("auto"))
+        .unwrap_or(false)
+        || (req.reasoning_effort.is_none()
+            && ctx
+                .default_effort
+                .as_deref()
+                .map(|s| s.trim().eq_ignore_ascii_case("auto"))
+                .unwrap_or(false));
+    let auto_effort_opt = if !want_auto {
+        None
+    } else {
+        // The decision reads the conversation, not one line: a greeting after ten turns of arithmetic
+        // is still a greeting, and a bare sentence with no context misreads either way.
+        let tail: Vec<String> = req
+            .messages
+            .iter()
+            .rev()
+            .take(4)
+            .map(|m| format!("{}: {}", m.0, m.1))
+            .collect();
+        let state: String = tail
+            .iter()
+            .rev()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+            .chars()
+            .rev()
+            .take(2000)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        if state.trim().is_empty() {
+            None
+        } else {
+            let eng = ctx.engine.clone();
+            let p = tokio::task::spawn_blocking(move || crate::decisions::auto_needs_reasoning(&eng, &state))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten();
+            if let Some(p) = p {
+                eprintln!(
+                    "lunatic: auto reasoning p={p:.3} -> {}",
+                    crate::decisions::auto_effort(p)
+                );
+            }
+            p.map(crate::decisions::auto_effort)
+        }
+    };
+    let base_effort = if want_auto {
+        None
+    } else {
+        ctx.default_effort.as_deref()
+    };
+    let resolved_effort = auto_effort_opt
+        .or(base_effort)
+        .or(if want_auto { Some("none") } else { None });
+    if want_auto {
+        req.reasoning_effort = None;
     }
     let stream = req.stream;
     let include_usage = v
@@ -2919,7 +3116,7 @@ async fn chat_completions(
         ctx.dialect,
         ctx.is_qwen4,
         &ctx.extra_stops,
-        ctx.default_effort.as_deref(),
+        resolved_effort,
         &req,
         images,
         Some(&v),

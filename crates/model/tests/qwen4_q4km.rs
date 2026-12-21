@@ -689,8 +689,9 @@ fn qwen4_parked_generation_resumes_in_segments_identically_to_one_run() -> Resul
         let mut ids = prompt.clone();
         let mut written: Vec<u32> = Vec::new();
         let mut round = 0usize;
+        let mut lease = None;
         while written.len() < TOTAL {
-            eng.release_park(&ids);
+            drop(lease.take());
             let hit = eng.restore_prefix_or_reset(&gpu, &ids, use_mtp)?;
             if round > 0 {
                 assert!(hit + 1 >= ids.len(), "segment {round} should resume from the parked point, hit {hit} of {}", ids.len());
@@ -712,7 +713,10 @@ fn qwen4_parked_generation_resumes_in_segments_identically_to_one_run() -> Resul
             if written.len() == TOTAL {
                 break;
             }
-            assert!(eng.park_turn_end().is_some(), "segment {round}: the turn-end point should be in a bank");
+            lease = eng.park_turn_end();
+            // A second, identical request leaving must not revoke the first claim.
+            drop(eng.park_turn_end().expect("same turn can be claimed twice"));
+            assert!(lease.is_some(), "segment {round}: the turn-end point should be in a bank");
             // Four other prompts run to completion before the parked answer resumes: more than the three banks
             // it does not hold, so an unpinned answer would have been evicted.
             for k in 0..4 {
@@ -733,7 +737,7 @@ fn qwen4_parked_generation_resumes_in_segments_identically_to_one_run() -> Resul
         }
         assert_eq!(written, straight, "segments (mtp={use_mtp}) differ from one uninterrupted run");
         // Every pin was released by the resume: all four banks can be parked against again.
-        eng.release_park(&ids);
+        assert!(lease.is_none());
         assert!(eng.can_park());
     }
     Ok(())
