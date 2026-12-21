@@ -117,6 +117,25 @@ test('refuses an HTTP failure without keeping its body', async () => {
   assert.ok(!JSON.stringify(calls[0]).includes('secret'))
 })
 
+test('a malformed stream is cancelled even when the server stays open', async () => {
+  let cancelled = false
+  const fetch: Fetch = async () => new Response(new ReadableStream({
+    start(c) { c.enqueue(enc.encode(delta('partial') + 'data: not-json\n\n')) },
+    cancel() { cancelled = true },
+  }))
+  const p = streamProvider({ owner: 'sample', fetch })
+  await assert.rejects(p.provider.ask('test', askOf(), new AbortController().signal), (e: any) => e.code === 'bad_stream')
+  assert.equal(cancelled, true)
+  assert.equal(p.calls[0].digest, null)
+})
+
+test('a truncated answer cannot pass, even with usage and correct text', async () => {
+  const fetch: Fetch = async () => sse([delta('depth += 2'), usageLine(4, 4, 0)])
+  const p = streamProvider({ owner: 'editor', fetch })
+  await assert.rejects(p.provider.ask('test', askOf(), new AbortController().signal), (e: any) => e.code === 'truncated')
+  assert.equal(p.calls[0].digest, null)
+})
+
 test('an empty stream fails instead of counting as a fast answer', async () => {
   const fetch: Fetch = async () => sse([delta(''), usageLine(9, 0), DONE])
   const { provider, calls } = streamProvider({ owner: 'chat-a', fetch })

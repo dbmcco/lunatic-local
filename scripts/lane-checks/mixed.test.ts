@@ -233,11 +233,22 @@ test('a turn still unsent at the deadline is counted as missed', async () => {
   assert.ok(r.turns.every((t) => t.missed || t.aborted || t.error !== null))
 })
 
+test('a condition timeout cannot pass as the requested cancellation', async () => {
+  const f = fake({ delayFor: () => 65 })
+  const r = await runScenario('cancel', deps(f.fetch, {
+    options: { cancelAtMs: 250 }, limits: { requestMs: 400, conditionMs: 20 },
+  }))
+  assert.equal(failedTrial(r, null), true)
+  assert.equal(r.turns[0].timedOut, true)
+})
+
 test('a cancellation is a failure, never a completion', async () => {
   const f = fake({ delayFor: () => 200 })
   const r = await runScenario('cancel', deps(f.fetch, { options: { cancelAtMs: 5 }, limits: { requestMs: 400, conditionMs: 300 } }))
   const t = r.turns.find((x) => x.kind === 'reader')!
   assert.equal(t.aborted, true)
+  assert.equal(failedTrial(r, null), false)
+  assert.equal(failedTrial(r, ['missing reference']), true)
   assert.equal(t.correct, false)
   assert.equal(r.owners.find((o) => o.owner === 'reader')!.correct, 0)
 })

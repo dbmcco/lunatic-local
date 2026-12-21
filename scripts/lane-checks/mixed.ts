@@ -323,6 +323,7 @@ export type Report = {
   primes: TurnReport[]
   owners: OwnerSummary[]
   correctPerMinute: number
+  cancelIssued: boolean
   writer: { followed: boolean } | null
 }
 export type DigestRow = { owner: string; index: number; kind: TurnKind; digest: string; bytes: number }
@@ -455,9 +456,11 @@ export async function runScenario(condition: Condition, deps: RunDeps): Promise<
   for (const turn of scenario.primes) await runTurn(turn.owner, turn, primeStart, primes)
   const primedMs = now() - primeStart
   zero = now()
+  let cancelIssued = false
   let cancel: ReturnType<typeof setTimeout> | null = null
   if (scenario.cancelAtMs !== null)
     cancel = setTimeout(() => {
+      cancelIssued = live.size > 0 && !conditionAbort.signal.aborted
       for (const g of live) k.revoke(g)
     }, scenario.cancelAtMs)
 
@@ -508,7 +511,7 @@ export async function runScenario(condition: Condition, deps: RunDeps): Promise<
         if (report.input !== null && report.cached !== null) report.uncached = report.input - report.cached
         if (call.error) report.error = call.error
       }
-      report.timedOut = report.timedOut || timedOut
+      report.timedOut = timedOut || conditionAbort.signal.aborted
       live.delete(child)
       k.revoke(child)
     }
@@ -589,6 +592,7 @@ export async function runScenario(condition: Condition, deps: RunDeps): Promise<
     owners: summaries,
     correctPerMinute: endedAt > 0 ? correct / (endedAt / 60_000) : 0,
     writer,
+    cancelIssued,
   }
 }
 
@@ -622,8 +626,10 @@ export function compareDigests(current: DigestRow[], prior: DigestRow[]): string
 }
 
 export function failedTrial(report: Report, parity: string[] | null): boolean {
-  if (report.condition === 'cancel') return report.turns.length !== 1 || !report.turns[0].aborted || report.turns[0].timedOut
-  return Boolean(parity?.length) || report.writer?.followed === false ||
+  if (parity?.length) return true
+  if (report.condition === 'cancel')
+    return !report.cancelIssued || report.turns.length !== 1 || !report.turns[0].aborted || report.turns[0].timedOut
+  return report.writer?.followed === false ||
     [...report.primes, ...report.turns].some(t => !t.correct || t.missed || t.timedOut || t.aborted || t.error !== null)
 }
 

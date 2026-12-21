@@ -228,10 +228,7 @@ export function streamProvider(o: {
             }
             if (sawDone) break
           }
-          if (sawDone) {
-            await reader.cancel().catch(() => {})
-            break
-          }
+          if (sawDone) break
         }
       } catch (e) {
         if (e instanceof Refused) throw e
@@ -239,6 +236,10 @@ export function streamProvider(o: {
         return fail('transport', `the stream ended early (${(e as any)?.name ?? 'error'})`)
       } finally {
         signal?.removeEventListener('abort', onAbort)
+        // Stop the producer on parse errors too; a rejected answer must
+        // not leave work running into the next measurement.
+        await reader.cancel().catch(() => {})
+        reader.releaseLock()
       }
       rec.doneAt = now()
       if (signal?.aborted) return fail('aborted', 'the caller ended the call while the answer streamed')
