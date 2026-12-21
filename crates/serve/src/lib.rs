@@ -2837,6 +2837,20 @@ pub struct QueuedGenReq {
 }
 
 impl QueuedGenReq {
+    fn drop_report(&self) -> String {
+        let now = unix_ms();
+        let agent = &self.agent;
+        let prompt = self.ids.len();
+        if let Some(c) = &self.slice {
+            format!("lunatic: dropped {now} agent={agent} prompt={} (client gone after {} generated tokens)", c.prompt_len, c.written)
+        } else if self.first_cached.is_some() {
+            // A saved prefill has run even if its entry cache hit was zero.
+            format!("lunatic: dropped {now} agent={agent} prompt={prompt} (client gone after prefill progress)")
+        } else {
+            dropped_line(now, agent, prompt)
+        }
+    }
+
     /// Count only tokens restored at entry, never work resumed within this request.
     fn cache_usage(&mut self, segment: usize) -> usize {
         *self.first_cached.get_or_insert(segment)
@@ -3056,16 +3070,15 @@ pub fn pick_next_aged(
     pick_next(uncached)
 }
 
-/// Remove queued requests whose client left (disconnected, or its handler was dropped); returns each one's caller and
-/// prompt length for the `dropped` log line.
-fn prune_gone(q: &mut std::collections::VecDeque<QueuedGenReq>) -> Vec<(String, usize)> {
+/// Report each departure before dropping its progress and checkpoint claim.
+fn prune_gone(q: &mut std::collections::VecDeque<QueuedGenReq>) -> Vec<String> {
     let mut gone = Vec::new();
     q.retain(|r| {
         let live = !r.tx.is_closed() && !r.cancel.load(std::sync::atomic::Ordering::Acquire);
         if !live {
             #[cfg(feature = "vulkan")]
             if let Some(t) = r.trial { t.emit("cancel", format_args!("queued=true")); }
-            gone.push((r.agent.clone(), r.ids.len()));
+            gone.push(r.drop_report());
         }
         live
     });
@@ -3108,8 +3121,8 @@ fn pop_next(
 ) -> Option<QueuedGenReq> {
     let mut q = queue.lock().unwrap();
     // Dropping a departed turn releases only its own checkpoint claim.
-    for (agent, n) in prune_gone(&mut q) {
-        eprintln!("{}", dropped_line(unix_ms(), &agent, n));
+    for line in prune_gone(&mut q) {
+        eprintln!("{line}");
     }
     #[cfg(feature = "vulkan")]
     let relative = preempt_prefill() && matches!(&eng.backend, Backend::Vulkan { graph: ModelGraph::Qwen4(..), .. });
@@ -3376,8 +3389,8 @@ pub fn drain_generation_queue(
             let can_park = false;
             if item.tx.is_closed() || item.cancel.load(std::sync::atomic::Ordering::Acquire) {
                 #[cfg(feature = "vulkan")]
-                if let Some(t) = item.trial { t.emit("cancel", format_args!("before_run=true")); }
-                eprintln!("{}", dropped_line(unix_ms(), &item.agent, item.ids.len()));
+                if let Some(t) = item.trial { t.emit("cancel", format_args!("before_segment=true")); }
+                eprintln!("{}", item.drop_report());
                 continue;
             }
             #[cfg(feature = "vulkan")]
@@ -3544,15 +3557,15 @@ pub fn drain_generation_queue(
                     item.ids.len(),
                     if been_gone { ", caller gone" } else { "; re-queued" }
                 );
+                // A yield carries no generation result. Record the actual
+                // entry restore even if the client left during the save.
+                if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &eng.backend {
+                    item.cache_usage(q4.last_prefix_hit);
+                }
                 if been_gone {
                     if let Some(t) = trace { t.emit("cancel", format_args!("after_save=true")); }
-                    eprintln!("{}", dropped_line(unix_ms(), &item.agent, item.ids.len()));
+                    eprintln!("{}", item.drop_report());
                 } else {
-                    // A yield carries no generation result. Use the actual
-                    // restore recorded before this prefill ran.
-                    if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &eng.backend {
-                        item.cache_usage(q4.last_prefix_hit);
-                    }
                     item.park = Some(y.lease.clone());
                     requeue_progress(queue, item, preempt_prefill());
                 }
@@ -3969,6 +3982,24 @@ mod queue_order_tests {
     }
 
     #[test]
+    fn cancellation_after_progress_is_not_a_never_started_request() {
+        // A cold prefill can save work even though it had no entry cache hit.
+        let (mut reader, r) = req("sibling", 8000);
+        reader.cache_usage(0);
+        let (mut writer, w) = req("writer", 1117);
+        writer.slice = Some(super::slice::SliceCarry {
+            prompt_len: 1113, started: writer.enqueued_at, first_ms: Some(1), written: 4, slices: 1, hold: false,
+        });
+        drop((r, w));
+        let mut q = [reader, writer].into();
+        let lines = prune_gone(&mut q);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with("agent=sibling prompt=8000 (client gone after prefill progress)"), "{}", lines[0]);
+        assert!(lines[1].ends_with("agent=writer prompt=1113 (client gone after 4 generated tokens)"), "{}", lines[1]);
+        assert!(q.is_empty());
+    }
+
+    #[test]
     fn pruning_reports_each_request_whose_client_left() {
         let (a, _ra) = req("chat-a", 10);
         let (b, rb) = req("summarizer", 900);
@@ -3976,7 +4007,10 @@ mod queue_order_tests {
         drop(rb); // b's client disconnected
         c.cancel.store(true, std::sync::atomic::Ordering::Release); // c's handler was dropped
         let mut q: std::collections::VecDeque<QueuedGenReq> = [a, b, c].into_iter().collect();
-        assert_eq!(prune_gone(&mut q), vec![("summarizer".to_string(), 900), ("checker".to_string(), 30)]);
+        let lines = prune_gone(&mut q);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].ends_with("agent=summarizer prompt=900 (client gone before it ran)"));
+        assert!(lines[1].ends_with("agent=checker prompt=30 (client gone before it ran)"));
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].agent, "chat-a");
     }
