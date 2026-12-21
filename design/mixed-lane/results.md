@@ -2,6 +2,26 @@
 
 **The short edit finished in 6.55 s instead of 26.19 s; the long read took 49.07 s instead of 43.12 s.** One matched cold collision per setting, not a general speed estimate. The first version improved only time to first content. No change to the regular server binary, launch settings or gateway.
 
+## Rotation measurement • 21 Dec 2026
+
+**Matched original workload: the slowest edit closed in 2.74 s instead of 9.33 s, 71% less waiting.** This compares 85de9c1 against 1d78878, not against the 10.30 s historical trace or the default batch policy. The old and new servers each ran the same current client with tracing off. One run per setting, not a distribution. [CSV](metal.csv) rows `rotation/*` retain per-owner answers as equality groups, not text.
+
+All times below are seconds from **scheduled arrival**, including late sends. Use the unrounded client values: event duration from send + actual send time − intended arrival. Priming excluded. The edit and chat columns are the maxima across three edits and nine chat turns respectively. The reader is one 24,000-token input.
+
+| Mixed run | Edit first | Edit done | Chat first | Chat done | Reader done | Correct |
+|---|---:|---:|---:|---:|---:|---:|
+| before • original | 6.83 | 9.33 | 1.99 | 2.36 | 32.89 | 12/13 |
+| after • original | 2.66 | 2.74 | 2.05 | 2.41 | 33.59 | 12/13 |
+
+- **Where time went:** the original edits closed in 6.06 / 8.20 / 9.33 s before and 2.74 / 2.51 / 2.28 s after. Worst delay sending fell from 4.20 s to 2 ms. The first answer's 3.40 s stall disappeared; the longest editor gap across the three edits was 57 ms after. The reader finished 0.70 s later and the slowest chat started 53 ms later. This is a latency result, not a throughput gain.
+- **Same work:** all 13 original input lengths, cache hits, output lengths and answer digests matched across builds. The original first edit was still wrong in both (two extra backticks). Counting only the two correct edits, worst scheduled completion fell from 9.33 s to 2.51 s. The original runs remain failures.
+- **Handoffs:** the old server sliced the editor three times; the new one never did. Both sliced chats six times. In a separate candidate diagnostic, each wave of four requests was already waiting when the reader saved. The editor ran last with only the reader waiting, finished in one segment, and kept its prefix (1361 / 1400 / 1449). The reader saved and restored at 2061, 4109 and 6157, then completed with 16 output tokens and zero entry cache. The diagnostic's worst edit was 3.14 s; trace timings are not pooled with trace-off runs.
+- **Limits:** fresh process per condition, one M3 Max, loopback 18099, SJF + relative prefill, eight banks, 16-token decode slice, only the synthetic editor classed batch, greedy output. GPU activity sampled at handoff, not continuous thermal isolation. Cold prompts, sustained arrivals, longer answers and other class mixes may differ.
+
+**Explicit plain-text fixture (different prompts; correctness only).** New build: control 13/13, short 12/12, mixed 13/13. Nine edit responses were exactly ten bytes. Both comparison sets matched the new control. All non-edit digests also matched the historical standalone fixture; the edits matched the literal expected bytes independently. Across all six conditions, 74/77 workload turns correct, none missed, aborted or timed out. Entry cache usage matched the server log for every recorded turn and prime.
+
+Do not use the plain control as isolated timing evidence. A separate GPU client started at 15:40:06 ET (UTC-05:00), after the original comparison and diagnostic. It was observed on the GPU during the short condition; its contribution was not measured. The control log also shows one extra, unattributed request during the reader and two reader yields. There were 18 requests but only 17 completion lines; the 17 expected calls all completed. The plain mixed run had 17/17 including priming and no editor slices. Its worst scheduled edit completion was **6.46 s** (chat first 3.65 s, reader done 39.37 s). The time budget precluded a previous-build plain run. No speed comparison on this variant. Repeat it with uncontested hardware and a private test listener before a rollout decision.
+
 ## The 10.30 s edit • 21 Dec follow-up, offline
 
 The third edit in mixed1 was sent 4.93 s late because earlier edits were still running. Once sent it took 5.38 s to close. It wrote all four visible tokens, then the server let the reader run another 2048-token chunk before checking for the end of the answer. The reader had already received service but still had 13,747 tokens to read. It was taking the early handoff meant for first words.
