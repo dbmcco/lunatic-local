@@ -180,3 +180,27 @@ agent (Claude Code, herdr w69:pT) is working the root cause; this section is the
 prod), 22:03. Each one moves the gate, so **the gate is 22:05 ET on 21 Dec**, and it will keep moving while the lane is
 being restarted for measurements. Window 20:07-22:07 was healthy: 736 requests, 720 finished, 15 gone, 12 dropped, 0
 panics, decode median 79.4 tok/s.
+
+## 17. 20 Dec 23:36 ET (UTC-05:00) - the lane is NOT on the soaked binary: decode-slice trial, on Braydon's word
+
+**For every wake: read this before anything else. Do not prune, restart or switch anything on the strength of the
+08:29 gate in wake.sh's prompt. That gate is void.**
+
+- Since **23:36:28 ET on 20 Dec** 8099 serves `lunatic/.worktrees/slice/target/release/lunatic-local` (branch
+  `feat/decode-slice`, pid 9648 at start), started with `runs/lunatic/serve_default.sh slice`. It is prod's flags and
+  environment plus `LUNATIC_DECODE_SLICE=16`. Braydon asked for this overnight and tests it himself at 05:30 ET on
+  21 Dec. The way back is `runs/lunatic/serve_default.sh prod`, and that is his call, not a wake's.
+- **`.worktrees/slice` must not be pruned**: the live binary is in it. It is not one of the 13 in the S6d ledger; S6d
+  touches only those 13, and only after a gate that is still true.
+- Restarts tonight, all mine, for this work: 21:47 (prod, `LUNATIC_AGENT_HEADER=x-gw-agent` added so callers are named
+  again), then slice builds at about 21:57, 22:10, 22:20, 22:30, 22:36, 22:43, 22:47, 22:52, 23:03, 23:11, 23:29 and
+  23:36. The main binary has therefore not soaked since 21:47, and is not serving now. **There is no soak gate while the
+  slice build serves.** A new 24 h clock starts when the lane next goes back to `prod` (or when Braydon accepts the
+  slice build and it is merged, from that restart).
+- Soak counts between 21:47 and 23:36 are not evidence about anything: the lane was under my load tests. An unnamed
+  `python-httpx` caller with large cold prompts was on the lane the whole evening; in the 22:00 and 23:00 hours 71 of
+  its requests were dropped before they ran ("client gone before it ran") while my interactive test agents went ahead
+  of it. That is the class rule (interactive before batch) doing what it says under test load, not a crash.
+- A port regression found on the way: `main` never calls `release_park`, so with caller names back a prefill that
+  yields leaves its saved point pinned for good. The call is restored on `feat/decode-slice` (commit 5944dba) and
+  nowhere else yet.
