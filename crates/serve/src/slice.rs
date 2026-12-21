@@ -41,15 +41,23 @@ pub fn first_words_after(slice_q: usize) -> usize {
 /// `written` is what the writer has written in this segment and `slice_q` the slice: a waiter that has spoken is
 /// owed after a whole slice, one that has not after `first_words_after`.
 pub fn steps_aside(writer_batch: bool, written: usize, slice_q: usize, waiters: &[Waiter]) -> bool {
-    waiters.iter().any(|w| {
-        if w.image || written < if w.spoken { slice_q } else { first_words_after(slice_q) } {
+    waiters.iter().any(|w| w.needs_turn(writer_batch, written, slice_q, false))
+}
+
+impl Waiter {
+    pub(super) fn needs_turn(self, writer_batch: bool, written: usize, slice_q: usize, rotate_saved_read: bool) -> bool {
+        // A saved reader that still cannot speak soon gets ordinary rotation.
+        // It regains the early opportunity once the remaining prefill is ready.
+        let full_slice = self.spoken || (rotate_saved_read && self.cold);
+        let due = if full_slice { slice_q } else { first_words_after(slice_q) };
+        if self.image || written < due {
             return false;
         }
-        if writer_batch && !w.batch {
+        if writer_batch && !self.batch {
             return true;
         }
-        (writer_batch || !w.batch) && !w.cold
-    })
+        (writer_batch || !self.batch) && !self.cold
+    }
 }
 
 /// Which queued request runs next under slicing, if the rule decides: in the top class present (interactive

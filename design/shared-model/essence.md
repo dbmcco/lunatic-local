@@ -39,6 +39,7 @@ Lunatic runs inference and shares compute across independent specialists; the ag
 - policy access: the host keeps each history separate, checks grants before effects and binds the call to an allowed model. The engine never grants access.
 - policy ageing: three minutes is the proposed promotion age, not a response guarantee. A 90-second client cannot rely on it. Count failures and stop work on disconnect.
 - policy tradeoff: favor earlier first content only where the interrupted job can resume and advance. Existing writer rotation is the comparison, not a reason to treat a chat as a permanent priority.
+- policy rotation: under relative prefill with SJF, a reader that already advanced, saved and still cannot speak soon gets the ordinary slice boundary, not an early first-words interruption. A fresh arrival or ready unspoken waiter keeps the early opportunity. No guessing how many words a writer has left.
 - code checkpoint metadata: keep the original input length on a resumed decode. No interpretation of speaker, text or role; no extra priority for the editor.
 - code lifetime: hold the saved state with the queued turn, not with a caller name or a matching prompt. No release by scanning another request's tokens.
 - code mechanics: measure reusable state, elapsed time and remaining work; apply the declared tradeoff at existing boundaries; keep each stream, cancellation and saved state paired with the right request.

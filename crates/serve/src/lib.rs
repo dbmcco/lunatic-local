@@ -3091,23 +3091,32 @@ fn waiter_key(r: &QueuedGenReq) -> usize {
 }
 
 /// The queue as a writer sees it at a slice boundary.
-fn slice_waiters(
+fn writer_should_yield(
     queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>,
     cold: &Mutex<std::collections::HashSet<usize>>,
-) -> Vec<slice::Waiter> {
+    by_work: bool,
+    writer_batch: bool,
+    written: usize,
+    slice_q: usize,
+) -> bool {
+    let queue = queue.lock().unwrap();
     let cold = cold.lock().unwrap();
-    queue
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|r| !r.tx.is_closed() && !r.cancel.load(std::sync::atomic::Ordering::Acquire))
-        .map(|r| slice::Waiter {
+    queue.iter().any(|r| {
+        if r.tx.is_closed() || r.cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        let waiter = slice::Waiter {
             batch: r.batch,
             image: r.mm.is_some(),
             cold: cold.contains(&waiter_key(r)),
             spoken: r.slice.is_some(),
-        })
-        .collect()
+        };
+        #[cfg(feature = "vulkan")]
+        let saved = r.park.is_some();
+        #[cfg(not(feature = "vulkan"))]
+        let saved = false;
+        waiter.needs_turn(writer_batch, written, slice_q, by_work && saved)
+    })
 }
 
 /// Pop the next live request: drops already-cancelled/disconnected entries first (one `dropped` line each), then pops the front (FIFO)
@@ -3117,6 +3126,7 @@ fn pop_next(
     eng: &mut Engine,
     queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>,
     sjf: bool,
+    by_work: bool,
     cold: &Mutex<std::collections::HashSet<usize>>,
 ) -> Option<QueuedGenReq> {
     let mut q = queue.lock().unwrap();
@@ -3124,11 +3134,7 @@ fn pop_next(
     for line in prune_gone(&mut q) {
         eprintln!("{line}");
     }
-    #[cfg(feature = "vulkan")]
-    let relative = preempt_prefill() && matches!(&eng.backend, Backend::Vulkan { graph: ModelGraph::Qwen4(..), .. });
-    #[cfg(not(feature = "vulkan"))]
-    let relative = false;
-    pop_next_by(&mut q, cold, sjf, slice::slice_tokens() > 0, relative, queue_max_wait(), |ids| eng.uncached_tokens(ids))
+    pop_next_by(&mut q, cold, sjf, slice::slice_tokens() > 0, by_work, queue_max_wait(), |ids| eng.uncached_tokens(ids))
 }
 
 fn pop_next_by(
@@ -3371,7 +3377,12 @@ pub fn drain_generation_queue(
             break;
         }
         if front_is_mm || max_slots <= 1 || (q_len == 1 && !front_is_sampled_cuda) {
-            let Some(mut item) = pop_next(&mut eng, queue, queue_policy_sjf() && !front_is_mm, &slice_cold) else { continue };
+            let sjf = queue_policy_sjf() && !front_is_mm;
+            #[cfg(feature = "vulkan")]
+            let by_work = sjf && preempt_prefill() && matches!(&eng.backend, Backend::Vulkan { graph: ModelGraph::Qwen4(..), .. });
+            #[cfg(not(feature = "vulkan"))]
+            let by_work = false;
+            let Some(mut item) = pop_next(&mut eng, queue, sjf, by_work, &slice_cold) else { continue };
             #[cfg(feature = "vulkan")]
             if let Some(t) = item.trial {
                 t.emit("pick", format_args!("batch={} remaining={}", item.batch, eng.uncached_tokens(&item.ids)));
@@ -3529,7 +3540,7 @@ pub fn drain_generation_queue(
                         seg.push(t);
                         if seg.len() < seg_max
                             && seg.len() >= slice::first_words_after(slice_q)
-                            && slice::steps_aside(writer_batch, seg.len(), slice_q, &slice_waiters(queue, &slice_cold))
+                            && writer_should_yield(queue, &slice_cold, by_work, writer_batch, seg.len(), slice_q)
                         {
                             stepped_aside = true;
                             return false;
@@ -4092,6 +4103,56 @@ mod queue_order_tests {
         let (mut reader, _r) = req("reader", 20_000);
         reader.enqueued_at -= Duration::from_secs(181);
         assert_eq!(dispatch(&mut [reader, writer].into(), true, true), "writer");
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn mixed1_a_short_answer_can_finish_before_another_long_read_chunk() {
+        // Trace: input, compatible prefix, reader save, visible answer length.
+        // The engine must still discover the stop after the last visible token.
+        for (prompt, hit, saved, output) in [(1400, 1361, 2061, 6), (1445, 1400, 6157, 4), (1490, 1449, 10253, 4)] {
+            let (mut reader, _r) = req("reader", 24000);
+            reader.park = Some(Arc::new(()));
+            reader.cache_usage(0);
+            let (mut writer, _w) = req("writer", prompt);
+            writer.batch = true;
+            let mut q = [writer, reader].into();
+            let cold = std::sync::Mutex::default();
+            let picked = super::pop_next_by(&mut q, &cold, true, true, true, None, |ids| {
+                ids.len() - if ids.len() == prompt { hit } else { saved }
+            }).unwrap();
+            assert_eq!(picked.agent, "writer");
+            let queue = std::sync::Mutex::new(q);
+            let yields = |n| super::writer_should_yield(&queue, &cold, true, picked.batch, n, 16);
+            let early = (1..=output).find(|&n| yields(n));
+            assert_eq!(early, None, "prompt {prompt}, reader already at {saved}");
+            assert!(!yields(15));
+            assert!(yields(16), "a longer writer still owes the reader a turn");
+            assert_eq!(dispatch(&mut queue.lock().unwrap(), true, true), "reader");
+        }
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn early_handoff_stays_available_to_new_or_ready_waiters() {
+        let (mut reader, _r) = req("reader", 24000);
+        reader.park = Some(Arc::new(()));
+        let key = super::waiter_key(&reader);
+        let queue = std::sync::Mutex::new([reader].into());
+        let cold = std::sync::Mutex::new(std::collections::HashSet::from([key]));
+        let early = |relative| super::writer_should_yield(&queue, &cold, relative, true, 4, 16);
+        assert!(early(false), "legacy policy");
+        assert!(!early(true), "a cold parked read alone");
+        let (chat, rx) = req("arrival", 10);
+        queue.lock().unwrap().push_back(chat);
+        assert!(early(true), "new arrival beside a parked read");
+        drop(rx);
+        assert!(!early(true), "departed arrival");
+        cold.lock().unwrap().clear();
+        assert!(early(true), "saved reader now near first content");
+        cold.lock().unwrap().insert(key);
+        queue.lock().unwrap()[0].park = None;
+        assert!(early(true), "unserved interactive waiter, even when cold");
     }
 
     #[test]
