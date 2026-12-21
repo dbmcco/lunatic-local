@@ -204,3 +204,12 @@ panics, decode median 79.4 tok/s.
 - A port regression found on the way: `main` never calls `release_park`, so with caller names back a prefill that
   yields leaves its saved point pinned for good. The call is restored on `feat/decode-slice` (commit 5944dba) and
   nowhere else yet.
+
+**00:07 ET, fourth restart, and the window is no longer a production sample.** The lane came back at 23:35:57 (pid
+9648, same binary 19 Dec 22:06, same config), so the gate is now **23:37 ET on 21 Dec**. The 22:07-00:07 window carried
+3,582 requests - roughly six times any earlier two-hour window - at a 74.6 tok/s median, which reads as a benchmark run
+against the production port rather than companion or fleet traffic.
+
+That is worth stating once, plainly: an S6c soak only means something if the lane serves its real callers through it. It
+has now had four restarts and a benchmark load in one day. If the measurements need the lane, the soak should be paused
+and restarted deliberately when they are done, rather than quietly resetting its clock each time.
