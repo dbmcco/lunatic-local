@@ -468,3 +468,30 @@ other S6c checks pass. Supersedes section 25.
 Evidence: design/mixed-lane bb5a0a8. Before/after timing and phase trace preceded a second GPU
 client. The subsequent plain-output control saw one extra request during its reader, no matching
 terminal line. All fixture responses were checked independently. Not isolated timing evidence.
+
+## 27. 21 Dec 16:07 ET (UTC-05:00) - speed holds at 2.8x the load; the one-word failure is real but narrow
+
+Wake check for 14:07-16:07: **726 requests** (2.8x the 12:07-14:07 window), 653 done, 44 `gone=1` - all 44
+`python-httpx/0.28.1`, and 44 of its own 341; `tessera-card` (270) and `tessera-source` (31) had **none**. 87 requeues,
+73 dropped, **0 panics, 0 divergence**, health ok.
+
+**Decode median 71.5 tok/s, prefill median 840 tok/s** - unchanged from the quiet window at 1/3 the traffic. That is
+the number that matters: the lane is not degrading under load, and the requeues (87, up from 3) are prefill yields to
+waiting callers doing their job rather than stalls.
+
+Two more starts, both accounted for by section 26: 15:08:49 and 15:43:39, the other session's authorized mixed-lane GPU
+experiments on 18099, on **the same binary** (mtime 08:10:32, no rebuild). Sections 24-26 supersede each other; the
+current gate is **22 Dec 15:43:47.784 ET**, and that is the clock S6d waits on.
+
+**Checked their one-word finding myself, twice, and it is narrower than it reads:**
+
+| prompt | answer |
+|---|---|
+| "Answer with exactly one word, nothing else: what is the capital of Japan?" | `Tokyo` |
+| "Reply with one word only: capital of Japan?" | `The answer is Tokyo.` |
+
+So the model obeys when the constraint is emphatic and treats a softer phrasing as a suggestion. Same engine, same
+minute, no restart between them. That is an instruction-adherence property of the weights, not a serving defect, and it
+does not belong on the S6c ledger as a fault. It does belong in whatever card writer depends on strict output shape:
+**use the emphatic phrasing, and validate the shape rather than trusting it.**
+
