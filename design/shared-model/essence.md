@@ -17,6 +17,7 @@ Lunatic runs inference and shares compute across independent specialists; the ag
 - reuse: work left to read = prompt length minus the longest compatible, restorable prefix. The same name with a changed prompt can be cold. Evicting a cached prefix must cost time, not erase a conversation.
 - progress: while reading, the next result is first content; while writing, it is the next piece of the answer. A paused writer has little left to read; rotate writers rather than always ranking them first.
 - exchange: at a safe boundary compare the time left in the current read with the waiter's read plus the cost of switching and resuming. Use the same comparison for giving way and choosing who actually runs. Recheck after saving: the waiter may have left or lost its cached state.
+- turn boundary: generated tokens appended to resume a slice are still output. A bank's latest input boundary belongs to the original request, not the last resume. A later turn diverging at an older prompt must still branch; only validated matching tokens can be restored.
 - fairness: a saved job is owed real progress, not another chance to be picked and immediately paused. Keep original arrival for latency. Age from the last actual advance or initial enqueue, never from a requeue. Overdue work takes the next safe turn, oldest unserved first.
 - proof: time from the caller, including waiting. Compare first content, gaps, completed correct work and failures per specialist, alone and together. A fast chat beside an abandoned read fails.
 - falsifier: in the two-job test an eligible, shorter edit must start after the next safely saved chunk, before the long read finishes. If the old reader immediately wins again or never resumes, the handoff failed. See ../mixed-lane/trial.md.
@@ -26,6 +27,7 @@ Lunatic runs inference and shares compute across independent specialists; the ag
 - have model: Tessera's metered model call for the trial. Existing clients keep their current interfaces.
 - have chat completions: the current request already carries messages and generation settings. A caller label helps attribution, not conversation identity.
 - have Qwen4 prefix checkpoints: crates/model/src/qwen4_gpu.rs checks compatible tokens and live state, parks progress and releases it.
+- have SliceCarry.prompt_len: the original input length survives writer rotation. A saved segment is not a new conversation turn.
 - have decode slices: crates/serve/src/slice.rs and the existing queue rotate writers. Today's class-first order is not the proposed reader rule.
 - have relative prefill: should_yield compares remaining work in prefill mode. Class-first dispatch can undo the handoff. Test this existing mode before changing it.
 
@@ -36,6 +38,7 @@ Lunatic runs inference and shares compute across independent specialists; the ag
 - policy access: the host keeps each history separate, checks grants before effects and binds the call to an allowed model. The engine never grants access.
 - policy ageing: three minutes is the proposed promotion age, not a response guarantee. A 90-second client cannot rely on it. Count failures and stop work on disconnect.
 - policy tradeoff: favor earlier first content only where the interrupted job can resume and advance. Existing writer rotation is the comparison, not a reason to treat a chat as a permanent priority.
+- code checkpoint metadata: keep the original input length on a resumed decode. No interpretation of speaker, text or role; no extra priority for the editor.
 - code mechanics: measure reusable state, elapsed time and remaining work; apply the declared tradeoff at existing boundaries; keep each stream, cancellation and saved state paired with the right request.
 
 ## Language

@@ -51,6 +51,14 @@ This is a single pass, not the proposed three alternating repeats. No isolated w
 
 The regular server log had two drops before the first switch, three between windows and none after the second restore through 14:18:25 ET (UTC-05:00). It cannot count calls that failed to connect while stopped. All 67 measured client turns are recorded, including one intentional cancellation and four wrong edits. No measured timeouts or missed turns. Verified the original binary, guard, health response and a correct test answer on 8099; 18099 closed.
 
+### Follow-up: sliced writers and cache retention (offline only)
+
+The short run is the useful counterexample: the editor lost its prefix twice even without the long reader. Each loss followed a wave in which two chats were sliced. On a resume the server appends the generated tokens to the input. The model's exact save was recording that longer length as the latest *user* prompt. A 2,000-token input resumed after four tokens became a 2,004-token prompt boundary. A follow-up whose assistant history differs at 2,000 no longer qualifies to update that latest turn in place, even when the 2,000-token state is restorable.
+
+The CPU regression assumes eight occupied banks (four priming prompts and four first turns), two unpinned batch banks and two resumed chats whose histories diverge at their original prompt ends. With the old bookkeeping, the real victim selector takes both batch banks, indices 3 and 7 in this example. With the original length from `SliceCarry` both rewrites stay in place. This demonstrates a mechanism, **not proof of which banks the live run evicted**. It changes neither token validation nor eviction policy. No measured timings above include this change.
+
+Next isolated comparison: use the same short and mixed fixtures on 0c0d115 and the new build. With tracing enabled on the new build, check the numerical `bank` events (index, sync_from, rows, prompt_end, prior class and occupancy) alongside restores and slices. Test older branches as well as reserialized history. Compare outputs and actual reuse with and without slices. Keep the exact-line failure separate; no stripping backticks or replacing the failed control.
+
 ## Offline evidence
 
 - Baseline: class-first dispatch could return a recently parked reader instead of the edit it yielded to. In the five-request regression, the last two selections were reader then edit. The new test failed on that order before the fix.

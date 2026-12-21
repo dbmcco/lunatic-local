@@ -3492,6 +3492,10 @@ pub fn drain_generation_queue(
             let trace = item.trial;
             let mut seg: Vec<u32> = Vec::new();
             let mut stepped_aside = false;
+            #[cfg(feature = "vulkan")]
+            if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+                q4.set_resumed_prompt_len(item.slice.map(|c| c.prompt_len));
+            }
             let res = eng.chat_tokens_with_opts(
                 &item.ids,
                 item.max_new,
@@ -3527,6 +3531,7 @@ pub fn drain_generation_queue(
             );
             #[cfg(feature = "vulkan")]
             if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+                q4.set_resumed_prompt_len(None);
                 q4.trial = None;
                 q4.set_yield_probe(None);
                 q4.set_yield_any(false);

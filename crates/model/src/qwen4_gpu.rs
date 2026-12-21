@@ -1078,6 +1078,8 @@ pub struct Qwen4Gpu {
     restored_exact_pred: Option<u32>,
     /// The running request is batch (`set_request_batch`): it saves only into free or batch banks.
     request_batch: bool,
+    /// Input length before the server appended generated tokens to resume a writer.
+    resumed_prompt_len: Option<usize>,
     /// Absolute prompt positions where prefill splits a chunk and saves an anchor (`set_anchor_points`).
     anchor_points: Vec<usize>,
     /// The running request's caller (`set_request_agent`).
@@ -1121,6 +1123,20 @@ fn check_metal_slots(slots: usize, used: u64, heap: u64, per_slot: u64) -> Resul
         bail!("Qwen4: --slots {slots} exceeds the working set ({fit} fit); reduce --slots or --ctx");
     }
     Ok(())
+}
+
+fn same_prompt_boundary(restored: usize, latest: usize) -> bool {
+    restored >= 16 && restored == latest
+}
+
+/// Latest conversational prompt boundary, not the size of the KV snapshot.
+fn saved_prompt_len(previous: usize, sync_from: usize, len: usize, exact: bool, resumed: Option<usize>) -> usize {
+    // A slice can restore short of the prompt while rebuilding its state.
+    // Its real boundary becomes valid only once those rows are present.
+    if let Some(original) = resumed.filter(|&p| p <= len) {
+        return original;
+    }
+    if exact || sync_from == 0 { len } else { previous }
 }
 
 /// One history bank as eviction sees it.
@@ -1187,6 +1203,52 @@ mod bank_class_tests {
     fn marked(mut v: Vec<BankView>, keep: usize) -> Vec<BankView> {
         mark_protected(&mut v, keep);
         v
+    }
+
+    #[test]
+    fn resuming_an_answer_does_not_move_the_latest_user_prompt() {
+        // After four output tokens the resumed segment is presented to
+        // prefill as a 2004-token input. It is still the same 2000-token turn.
+        let p = saved_prompt_len(0, 0, 2000, true, None);
+        let resumed = saved_prompt_len(p, 2003, 2004, true, Some(p));
+        assert_eq!(resumed, 2000);
+        assert_eq!(saved_prompt_len(resumed, 2004, 2009, false, Some(p)), 2000);
+        // A real next prompt advances the boundary, so rewriting an older
+        // answer remains a distinct branch rather than overwriting the tip.
+        assert_eq!(saved_prompt_len(resumed, 2000, 2021, true, None), 2021);
+    }
+
+    #[test]
+    fn a_partial_rebuild_never_claims_a_prompt_beyond_its_saved_tokens() {
+        assert_eq!(saved_prompt_len(0, 0, 1024, false, Some(2000)), 1024);
+        assert_eq!(saved_prompt_len(0, 0, 2004, true, Some(2000)), 2000);
+        assert_eq!(saved_prompt_len(0, 0, 2004, false, Some(2000)), 2000);
+        assert_eq!(saved_prompt_len(2000, 2000, 2004, true, None), 2004);
+    }
+
+    #[test]
+    fn a_sliced_chat_does_not_cost_the_editor_two_banks() {
+        // Four distinct priming prompts plus four first turns fill the eight
+        // banks. Follow-ups replace the assistant history at the original
+        // prompt boundary. Two of the three chat writers had a decode slice.
+        let evictions = |carry_prompt: bool| {
+            let mut views: Vec<_> = (0..8).map(|i| bank(i == 3 || i == 7, i)).collect();
+            mark_protected(&mut views, 4);
+            let mut evicted = Vec::new();
+            for (i, p) in [(4, 2000), (6, 12000)] {
+                let boundary = saved_prompt_len(p, p + 3, p + 4, true, carry_prompt.then_some(p));
+                if !same_prompt_boundary(p, boundary) {
+                    let victim = victim_bank(&views, Some(i), false).unwrap();
+                    evicted.push(victim);
+                    views[victim] = bank(false, 9);
+                }
+            }
+            evicted
+        };
+        assert_eq!(evictions(false), [3, 7]);
+        assert!(evictions(true).is_empty());
+        assert!(!same_prompt_boundary(2000, 2021)); // older turn
+        assert!(!same_prompt_boundary(15, 15)); // below the existing minimum
     }
 
     #[test]
@@ -2879,6 +2941,7 @@ impl Qwen4Gpu {
             live_restored_len: 0,
             restored_exact_pred: None,
             request_batch: false,
+            resumed_prompt_len: None,
             anchor_points: Vec::new(),
             request_agent: String::new(),
             yield_any: false,
@@ -3539,9 +3602,8 @@ impl Qwen4Gpu {
                 .filter(|&bi| {
                 let r = self.live_restored_len;
                 let b = &self.attn_banks[bi];
-                r >= 16
+                same_prompt_boundary(r, b.last_prompt_len)
                     && r <= len
-                    && r == b.last_prompt_len
                     && b.tokens.len() >= r
                     && self.tok_hist[..r] == b.tokens[..r]
             }) {
@@ -3684,10 +3746,12 @@ impl Qwen4Gpu {
             } else {
                 bank.mtp_kv_len = bank.mtp_kv_len.min(sync_from);
             }
-            if exact_pred.is_some() {
-                bank.last_prompt_len = len;
-            } else if sync_from == 0 {
-                bank.last_prompt_len = len;
+            bank.last_prompt_len = saved_prompt_len(
+                bank.last_prompt_len, sync_from, len, exact_pred.is_some(), self.resumed_prompt_len,
+            );
+            if let Some(t) = self.trial {
+                t.emit("bank", format_args!("index={bi} sync_from={sync_from} rows={len} prompt_end={} prior_batch={} prior_empty={}",
+                    bank.last_prompt_len, views[bi].batch, views[bi].empty));
             }
             bank.last_used_tick = tick;
             bank.batch = self.request_batch;
@@ -4640,6 +4704,11 @@ impl Qwen4Gpu {
     /// for interactive requests; empty leaves chunking exactly as before).
     pub fn set_anchor_points(&mut self, points: Vec<usize>) {
         self.anchor_points = points;
+    }
+
+    /// Set only while generating a continuation of a sliced answer.
+    pub fn set_resumed_prompt_len(&mut self, original: Option<usize>) {
+        self.resumed_prompt_len = original;
     }
 
     /// Marks the next request batch or interactive (the server sets it per request from `LUNATIC_BATCH_AGENTS`).
