@@ -527,3 +527,38 @@ outside the generation queue; 14 such POSTs had request lines without generation
 Do not infer pending work by subtracting all POSTs from completions, or emptiness from the last
 terminal line. Neither the long-input deadline nor decision latency is solved by this cutover.
 Connections refused while the listener was stopped are not counted.
+
+## 28. 21 Dec 18:07 ET (UTC-05:00) - the soak is blind to every decision call, and one of them took 94 seconds
+
+Wake check for 16:07-18:07: **1184 request lines but only 387 done**. That ratio looked like a fault and is not one:
+**738 of those requests are `/v1/systemone` from `agent=node`**, and that surface writes a `request` line and **no
+terminal line at all**, so nothing records when it finished, how long its prefill took, or whether it ever answered. The
+rest: 38 dropped, 35 requeues, 4 `generation cancelled during prefill`, **0 panics, 0 divergence**, health ok. Decode
+median **72.2**, prefill median **846** - steady at 3x yesterday's traffic.
+
+**What the blind spot hid.** One live decision call on a 106-token state:
+
+| call | time |
+|---|---|
+| `/v1/systemone`, one noul question, cold | **94.05 s** |
+| same call again | 0.21 s |
+| same call a third time (warm prefix) | 0.21 s |
+| `/v1/chat/completions`, 8 tokens, same minute | 0.34 s |
+
+So the decision path is fast and the 94 s was queueing behind a large prefill, not a defect in `evaluate_decisions`. But
+the queue that produced it is the production queue, 738 decision calls arrived in two hours from one caller, and **not
+one of them left a trace a soak could count.** The lane's own speed numbers are honest; its decision latency is unmeasured
+and unfalsifiable, which is worse than slow.
+
+**The fix, queued and not yet taken:** log a terminal line for `/v1/systemone` and `/v1/decisions` in the same shape as
+chat - `done <ms> surface=systemone agent=... prompt=... cached=... first_ms=... total_ms=...`. It is a small change to
+the serve crate, it needs a rebuild and a restart, and a restart resets the soak, so it waits for a window that is
+Braydon's to give. Until then every statement about decision latency on this lane is guesswork, including mine.
+
+Two more starts, 16:25:53 and 16:35:10, both `serve_default.sh prod` from the other session's experiments. Gate:
+**22 Dec 16:35 ET**.
+
+**Standing lesson for the ledger:** a surface that logs intake and not completion makes a soak look green while hiding
+the only number that caller cares about. Any future surface added to this lane gets a terminal line on the same day it
+lands.
+
