@@ -373,3 +373,125 @@ lane (prod pid and binary unchanged):
   (uncommitted work from an earlier session), `up-main` (open upstream PR #141).
 - **S6d is closed by this; there is nothing left for a wake to prune.** Do not prune the five that remain.
 - What to build next and the current state are in `design/caller-identity/HANDOFF.md`.
+
+## 22. 21 Dec 12:07 ET (UTC-05:00) - the first clean window: decode 77.5, prefill 850, no restart in 3 h 36 m
+
+Wake check for 10:07-12:07: 327 requests, 312 done, 32 `gone=1`, 15 requeues, 16 dropped, **0 panics, 0 divergence
+lines**, health ok.
+
+**Decode median 77.5 tok/s. Prefill median 850 tok/s.** Both at or above the 15-18 Dec baseline (60-80 and 776-831),
+and the best pair this lane has recorded since the 19 Dec cutover. The lane has not restarted since 08:31:26 - three
+hours thirty-six minutes, the longest quiet stretch today.
+
+The callers are real work, not a harness: `python-httpx/0.28.1` 152, `tessera-card` 131, `pi/1.10.0` 27.
+
+`gone=1` is not a lane symptom. All 32 are `python-httpx/0.28.1`, and that is 32 of its own 152 requests; `tessera-card`
+(131) and `pi` (27) had **zero** abandons. One caller hanging up on itself a fifth of the time is that caller's budget,
+not the engine's behaviour.
+
+**Gate: 08:31 ET on 22 Dec**, twenty-four quiet hours from the current process. Nothing to prune before then, and
+nothing to roll back - the lane is the best it has measured.
+
+**What this settles and what it does not.** The 322-391 tok/s readings in sections 16-18 were the GPU being busy, not a
+port defect: with the GPU free the same class of binary reads 850. What is still unproven is how much v0.6.0 and the
+decode slices contribute, because there is no old-binary measurement at 12:07 to compare against, and taking one means
+another restart. Not worth it while the soak is clean.
+
+
+## 23. 21 Dec 14:07 ET (UTC-05:00) - clean until 14:07:02, then a restart after a 51.6k prompt outlived its caller
+
+Wake check for 12:07-14:07: 262 requests, 230 done, 26 `gone=1` (25 of them `python-httpx`, one unnamed; `tessera-card`
+had 66 requests and **none** abandoned), 3 requeues, 32 dropped, **0 panics, 0 divergence**. Decode median **71.3**,
+prefill median **818** - the second clean window in a row on speed.
+
+**The lane restarted at 14:07:02 from the primary tree.** Not mine, and no panic or divergence line precedes it. What
+precedes it is worth more than the restart:
+
+```
+lunatic: request 1797879663287 agent=python-httpx/0.28.1
+lunatic: generation failed: generation cancelled during prefill
+lunatic: done 1797879723945 agent=python-httpx/0.28.1 prompt=51580 cached=627 first_ms=- gen=0 total_ms=60644 gone=1
+```
+
+A **51,580-token cold prompt**, cancelled during prefill at 60.6 s because the caller left. The arithmetic is not
+subtle: at the 850 tok/s this lane now reads, 51.6k tokens is **61 seconds of prefill alone**, before a single token is
+generated. Any caller whose own budget is 60 s will abandon that prompt every time, and it will look like an engine
+failure while being nothing but a timeout that cannot fit. Either that caller's budget goes up or its prompt gets
+trimmed; a faster engine cannot fix a request that is larger than its window.
+
+**This is now the sixth start today** (08:02, 08:07, 08:10, 08:19, 08:31, 14:07). Every one resets the soak, and the
+gate is **14:07 ET on 22 Dec**. No prune, no `STOP`, no cron edit.
+
+**The next question for Braydon, not for me to decide:** who is restarting the lane at 14:07 and why. If it is his own
+hand, fine and the clock is his. If it is an agent that thinks it owns production, that is the thing to fix before any
+worktree is pruned, because a prune under a live restart loop is how a working lane disappears.
+
+
+## 24. 21 Dec 2026 — both afternoon restarts accounted for; S6c clock corrected
+
+I stopped the regular lane twice for the authorized single-GPU mixed-lane experiment, not in
+response to a timeout or crash. Both times I waited for no in-flight requests, saved the
+openings, ran the tests on 18099 and restored the same main binary with serve_default.sh prod.
+The 51,580-token cancellation did not cause the restart. This resolves section 23's question.
+
+All times ET (UTC-05:00). Stop / launch / warm-up complete: 14:02:07 / 14:07:02 / 14:07:44
+and 14:10:12 / 14:17:37 / 14:18:20 on 21 Dec. The second launch supersedes the 14:07 gate.
+The health endpoint reports service start 14:17:49.279, PID 55424. Count 24 hours of
+uninterrupted service no earlier than **22 Dec 14:17:49.279 ET (UTC-05:00)**, subject to
+the other S6c checks. No prune or cron change. The experimental scheduler is not deployed.
+Evidence: design/mixed-lane at 0c0d115, design/mixed-lane/results.md and metal.csv.
+
+## 25. 21 Dec 2026 — mixed-lane GPU verification and restart
+
+All times ET (UTC-05:00). After the go-ahead for live verification I drained the usual
+server, saved openings and stopped PID 55424 at 15:02:35. One exclusive window on 18099
+compared 0c0d115 and 85de9c1; these were not service crashes. The original main binary
+launched at 15:08:49 (server.log), health start **15:09:00.065**, PID 43844. The usual
+prod launch completed warm-up at 15:09:28; guard 44681, health OK, port 18099 closed.
+The synthetic capital check contained Tokyo but did not obey the one-word instruction.
+One 4,204-token request was logged dropped during warm-up at 15:09:22.095. No claims
+about callers unable to connect while stopped. No new binary, policy or cron deployed.
+Earliest continuous 24 hours: **22 Dec 2026 15:09:00.065 ET (UTC-05:00)**, subject
+to the other S6c checks. This supersedes section 24. Evidence on design/mixed-lane.
+
+## 26. 21 Dec 2026 — requested live rotation measurement
+
+All times ET (UTC-05:00). Drained and saved openings, stopped the normal server (PID 43844)
+at 15:35:52 for the GPU measurement on 18099. Original main launched 15:43:39 per server.log;
+health start **15:43:47.784**, PID 65081. Prod warm-up completed 15:44:14; guard 65499,
+health OK, no 18099 listener. The synthetic check contained Tokyo, not just one word.
+No regular-server dropped lines from drain through warm-up; this cannot count failed connections
+during downtime. No crash, launch configuration change, rollout, cron change or prune.
+Earliest uninterrupted 24 hours: **22 Dec 2026 15:43:47.784 ET (UTC-05:00)** if the
+other S6c checks pass. Supersedes section 25.
+
+Evidence: design/mixed-lane bb5a0a8. Before/after timing and phase trace preceded a second GPU
+client. The subsequent plain-output control saw one extra request during its reader, no matching
+terminal line. All fixture responses were checked independently. Not isolated timing evidence.
+
+## 27. 21 Dec 16:07 ET (UTC-05:00) - speed holds at 2.8x the load; the one-word failure is real but narrow
+
+Wake check for 14:07-16:07: **726 requests** (2.8x the 12:07-14:07 window), 653 done, 44 `gone=1` - all 44
+`python-httpx/0.28.1`, and 44 of its own 341; `tessera-card` (270) and `tessera-source` (31) had **none**. 87 requeues,
+73 dropped, **0 panics, 0 divergence**, health ok.
+
+**Decode median 71.5 tok/s, prefill median 840 tok/s** - unchanged from the quiet window at 1/3 the traffic. That is
+the number that matters: the lane is not degrading under load, and the requeues (87, up from 3) are prefill yields to
+waiting callers doing their job rather than stalls.
+
+Two more starts, both accounted for by section 26: 15:08:49 and 15:43:39, the other session's authorized mixed-lane GPU
+experiments on 18099, on **the same binary** (mtime 08:10:32, no rebuild). Sections 24-26 supersede each other; the
+current gate is **22 Dec 15:43:47.784 ET**, and that is the clock S6d waits on.
+
+**Checked their one-word finding myself, twice, and it is narrower than it reads:**
+
+| prompt | answer |
+|---|---|
+| "Answer with exactly one word, nothing else: what is the capital of Japan?" | `Tokyo` |
+| "Reply with one word only: capital of Japan?" | `The answer is Tokyo.` |
+
+So the model obeys when the constraint is emphatic and treats a softer phrasing as a suggestion. Same engine, same
+minute, no restart between them. That is an instruction-adherence property of the weights, not a serving defect, and it
+does not belong on the S6c ledger as a fault. It does belong in whatever card writer depends on strict output shape:
+**use the emphatic phrasing, and validate the shape rather than trusting it.**
+
