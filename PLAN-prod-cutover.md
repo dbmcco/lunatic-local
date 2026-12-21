@@ -326,3 +326,7 @@ again after the rebuild. Prod now also has the gemv_kq single-block path on, as 
 test 3 of 3, answers byte-identical, identity gate 8 of 8. **The soak clock for this binary starts at
 08:10:55 ET on 21 Dec (pid 72232); the exact start times are the `=== lunatic start` lines in server.log.** Drafter result: identical text to MTP in 5 of 5 kinds; faster on JSON (90.6 against 73.1 tok/s) and
 file edits (131.6 against 124.6), slower on prose (56.2 against 72.0) and chat (50.5 against 72.0). Prod stays on MTP.
+
+**21 Dec 08:31 ET (UTC-05:00).** One more trial window, on Braydon's word: 08:19:48 the lane ran the upstream PR
+branch `pr/decode-slice` (pristine upstream main + decode slices, no caller classes) for its real-model checks, and
+at **08:31:15 prod came back (pid 11781)**. The soak clock for the v0.6.0 prod binary starts there.
