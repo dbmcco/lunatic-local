@@ -2836,6 +2836,13 @@ pub struct QueuedGenReq {
     pub slice: Option<slice::SliceCarry>,
 }
 
+impl QueuedGenReq {
+    /// Count only tokens restored at entry, never work resumed within this request.
+    fn cache_usage(&mut self, segment: usize) -> usize {
+        *self.first_cached.get_or_insert(segment)
+    }
+}
+
 /// Reserve complete KV ranges before dequeueing. Never skip an incompatible
 /// request or remove a singleton: both belong to the normal generation path.
 #[cfg(feature = "vulkan")]
@@ -3408,9 +3415,6 @@ pub fn drain_generation_queue(
                 q4.set_yield_any(batch_yields);
                 q4.set_anchor_points(anchor_pts);
             }
-            if item.first_cached.is_none() {
-                item.first_cached = Some(item.ids.len().saturating_sub(eng.uncached_tokens(&item.ids)));
-            }
             let sample_ref = item.sample.as_ref().map(|(c, s)| (c, *s));
             let stops = item.stops.clone();
             let tx = item.tx.clone();
@@ -3544,6 +3548,11 @@ pub fn drain_generation_queue(
                     if let Some(t) = trace { t.emit("cancel", format_args!("after_save=true")); }
                     eprintln!("{}", dropped_line(unix_ms(), &item.agent, item.ids.len()));
                 } else {
+                    // A yield carries no generation result. Use the actual
+                    // restore recorded before this prefill ran.
+                    if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &eng.backend {
+                        item.cache_usage(q4.last_prefix_hit);
+                    }
                     item.park = Some(y.lease.clone());
                     requeue_progress(queue, item, preempt_prefill());
                 }
@@ -3554,6 +3563,7 @@ pub fn drain_generation_queue(
             let seg_first = |carry: &slice::SliceCarry| {
                 carry.first_ms.or(first_tok.map(|ms| ms + t_run.saturating_duration_since(carry.started).as_millis()))
             };
+            let cached = item.cache_usage(res.as_ref().map(|(_, c)| *c).unwrap_or(0));
             if stepped_aside && res.is_ok() && !gone {
                 let prompt_len = item.ids.len();
                 // Park it: the engine pins the answer so far. Without that acknowledgement the request goes straight
@@ -3591,7 +3601,6 @@ pub fn drain_generation_queue(
                 requeue_progress(queue, item, preempt_prefill());
                 continue;
             }
-            let cached = res.as_ref().map(|(_, c)| *c).unwrap_or(0);
             // A sliced request reports as one: its own prompt, its first segment's cache hit and first token, and
             // everything it wrote, over the wall time from its first segment's start.
             let (prompt_len, first_ms, written, total_ms) = match &item.slice {
@@ -3612,10 +3621,10 @@ pub fn drain_generation_queue(
             if let Some(t) = trace {
                 t.emit(if gone { "cancel" } else { "end" }, format_args!("ok={} written={written}", res.is_ok()));
             }
-            eprintln!("{}", done_line(unix_ms(), &item.agent, prompt_len, item.first_cached.unwrap_or(cached), first_ms, written, total_ms, gone));
+            eprintln!("{}", done_line(unix_ms(), &item.agent, prompt_len, cached, first_ms, written, total_ms, gone));
             if res.is_ok() {
                 if let Some(ref c_out) = item.cached_out {
-                    c_out.store(if item.slice.is_some() { item.first_cached.unwrap_or(cached) } else { cached }, std::sync::atomic::Ordering::Release);
+                    c_out.store(cached, std::sync::atomic::Ordering::Release);
                 }
             }
             #[cfg(feature = "vulkan")]
@@ -3980,6 +3989,19 @@ mod queue_order_tests {
             q, &std::sync::Mutex::default(), true, sliced, relative, Some(Duration::from_secs(180)),
             |ids| ids.len(),
         ).unwrap().agent
+    }
+
+    #[test]
+    fn prompt_usage_does_not_count_a_readers_own_checkpoint_as_a_cache_hit() {
+        for initial in [0, 151] {
+            let (mut reader, _rx) = req("reader", 35441);
+            assert_eq!(reader.cache_usage(initial), initial);
+            // Live row 2: the old server advertised a 32,781-token hit
+            // for a cold read, while the done line correctly reported zero.
+            for restored in [16397, 18445, 32781] {
+                assert_eq!(reader.cache_usage(restored), initial);
+            }
+        }
     }
 
     #[test]
