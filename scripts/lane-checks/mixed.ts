@@ -437,7 +437,7 @@ export async function runScenario(condition: Condition, deps: RunDeps): Promise<
         ? () => {
             if (triggerFired) return
             triggerFired = true
-            triggerPromise = runTurn(scenario.trigger!.owner, scenario.trigger!.turn, now(), turns)
+            triggerPromise = runTurn(scenario.trigger!.owner, scenario.trigger!.turn, now() - zero, turns)
           }
         : undefined
     const p = streamProvider({ owner, fetch: deps.fetch, now, onFirstContent })
@@ -458,7 +458,7 @@ export async function runScenario(condition: Condition, deps: RunDeps): Promise<
     },
     limits.conditionMs,
   )
-  for (const turn of scenario.primes) await runTurn(turn.owner, turn, primeStart, primes)
+  for (const turn of scenario.primes) await runTurn(turn.owner, turn, 0, primes)
   const primedMs = now() - primeStart
   zero = now()
   let cancelIssued = false
@@ -469,16 +469,16 @@ export async function runScenario(condition: Condition, deps: RunDeps): Promise<
       for (const g of live) k.revoke(g)
     }, scenario.cancelAtMs)
 
-  async function runTurn(owner: string, turn: Turn, intendedAbs: number, into: TurnReport[]): Promise<void> {
+  async function runTurn(owner: string, turn: Turn, intendedMs: number, into: TurnReport[]): Promise<void> {
     if (conditionAbort.signal.aborted) {
-      into.push(blank(turn, intendedAbs - zero))
+      into.push(blank(turn, intendedMs))
       return
     }
     const sentAbs = now()
     const report: TurnReport = {
-      ...blank(turn, intendedAbs - zero),
+      ...blank(turn, intendedMs),
       sentMs: sentAbs - zero,
-      lateMs: Math.max(0, sentAbs - intendedAbs),
+      lateMs: Math.max(0, sentAbs - zero - intendedMs),
       missed: false,
     }
     into.push(report)
@@ -524,9 +524,10 @@ export async function runScenario(condition: Condition, deps: RunDeps): Promise<
 
   let stageIndex = 0
   for (const stage of scenario.stages) {
-    const base = stageIndex++ === 0 ? zero : now()
+    // Keep declared offsets relative. Only the timer needs an absolute target.
+    const base = stageIndex++ === 0 ? 0 : now() - zero
     if (conditionAbort.signal.aborted) {
-      for (const plan of stage.owners) for (const turn of plan.turns) turns.push(blank(turn, base - zero + turn.atMs))
+      for (const plan of stage.owners) for (const turn of plan.turns) turns.push(blank(turn, base + turn.atMs))
       continue
     }
     const waits: Promise<void>[] = []
@@ -534,7 +535,7 @@ export async function runScenario(condition: Condition, deps: RunDeps): Promise<
       let queue: Promise<void> = Promise.resolve()
       for (const turn of plan.turns) {
         const intended = base + turn.atMs
-        queue = queue.then(() => sleepUntil(intended, now, conditionAbort.signal)).then(() => runTurn(plan.owner, turn, intended, turns))
+        queue = queue.then(() => sleepUntil(zero + intended, now, conditionAbort.signal)).then(() => runTurn(plan.owner, turn, intended, turns))
       }
       waits.push(queue)
     }

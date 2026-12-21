@@ -232,6 +232,13 @@ test('control runs the five owners one at a time, with no two owners overlapping
   assert.equal(r.primes.length, 4)
 })
 
+test('declared arrival offsets survive an absolute clock crossing a power of two', async () => {
+  // Subtracting the epoch after adding six milliseconds loses a bit at 256.
+  // The schedule is known, not a measured timestamp.
+  const r = await runScenario('mixed', { ...deps(fake().fetch), now: () => 250.001 })
+  assert.deepEqual(r.turns.filter(t => t.owner === 'editor').map(t => t.intendedMs), [1, 3, 6])
+})
+
 test('mixed starts the reader at zero and each short owner at its offset', async () => {
   const f = fake()
   const r = await runScenario('mixed', deps(f.fetch))
