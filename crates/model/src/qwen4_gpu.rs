@@ -788,6 +788,9 @@ struct PrefixSlot {
     has_res_end: bool,
     exact_pred: Option<u32>,
     exact_logits: Option<Vec<f32>>,
+    /// A paused generation resumes from this anchor (`park_turn_end`): neither it nor its bank is evicted until
+    /// `release_park`.
+    pinned: bool,
 }
 
 /// `QWEN4_EXACT_VERIFY=1`: batched (M>1) kernels compute every row exactly as M=1 decode does, so MTP's verify
@@ -2548,6 +2551,7 @@ impl Qwen4Gpu {
                 has_res_end: false,
                 exact_pred: None,
                 exact_logits: None,
+                pinned: false,
             });
         }
 
@@ -2782,6 +2786,7 @@ impl Qwen4Gpu {
                     has_res_end: false,
                     exact_pred: None,
                     exact_logits: None,
+                    pinned: false,
                 });
             }
         }
@@ -2806,6 +2811,7 @@ impl Qwen4Gpu {
             ps.has_mtp = false;
             ps.has_df2 = false;
             ps.is_periodic = false;
+            ps.pinned = false;
             ps.last_used_tick = 0;
             ps.has_res_end = false;
             ps.exact_pred = None;
@@ -3075,6 +3081,7 @@ impl Qwen4Gpu {
                 .prefix_slots
                 .iter()
                 .enumerate()
+                .filter(|(_, s)| !s.pinned)
                 .filter(|(_, s)| match s.bank {
                     AnchorBank::Bank(bi) => bank_counts[bi] >= 2,
                     AnchorBank::PendingLive | AnchorBank::Unbanked => true,
@@ -3087,14 +3094,14 @@ impl Qwen4Gpu {
                 .prefix_slots
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, s)| s.last_used_tick)
+                .min_by_key(|(_, s)| (s.pinned, s.last_used_tick))
                 .map(|(i, _)| i)
                 .unwrap_or(0);
         }
         self.prefix_slots
             .iter()
             .enumerate()
-            .min_by_key(|(_, s)| (!s.is_periodic, s.last_used_tick))
+            .min_by_key(|(_, s)| (s.pinned, !s.is_periodic, s.last_used_tick))
             .map(|(i, _)| i)
             .unwrap_or_else(|| {
                 let s = self.next_prefix_evict % self.prefix_slots.len();
@@ -3131,6 +3138,7 @@ impl Qwen4Gpu {
                 let s = &self.prefix_slots[own[k].1];
                 ((!s.is_periodic, own[k + 1].0 - prev, s.last_used_tick), own[k].1)
             })
+            .filter(|&(_, i)| !self.prefix_slots[i].pinned)
             .min_by_key(|&(key, _)| key)
             .map(|(_, i)| i)
     }
@@ -3159,6 +3167,10 @@ impl Qwen4Gpu {
             AnchorBank::Unbanked
         };
         let slot_idx = self.choose_anchor_slot(target_bank, len);
+        // A slot taken over for other content gives up its pin; re-saving the same point keeps it.
+        if self.prefix_slots[slot_idx].tokens[..] != self.tok_hist[..len] {
+            self.prefix_slots[slot_idx].pinned = false;
+        }
         self.prefix_slots[slot_idx].tokens.clear();
         self.prefix_slots[slot_idx].has_res_end = false;
         self.prefix_slots[slot_idx].exact_pred = None;
@@ -3265,7 +3277,7 @@ impl Qwen4Gpu {
                 .map(|(bi, b)| (bi, b.tokens.len()));
             if let Some(plan) = pure_ext {
                 Some(plan)
-            } else if let Some(bi) = self.live_bank_idx.filter(|&bi| {
+            } else if let Some(bi) = self.live_bank_idx.filter(|&bi| !self.pinned_bank(bi)).filter(|&bi| {
                 let r = self.live_restored_len;
                 let b = &self.attn_banks[bi];
                 r >= 16
@@ -3279,6 +3291,7 @@ impl Qwen4Gpu {
             } else {
                 // (c) Brand-new conversation OR true branch from an older turn (`> 1024` tokens prior to bank tip):
                 //     allocate a free bank or evict the LRU bank (preferring `bi != live_bank_idx` so the parent stays intact!).
+                //     A bank holding a parked generation (`park_turn_end`) is taken only when every bank does.
                 let bi = self
                     .attn_banks
                     .iter()
@@ -3289,7 +3302,7 @@ impl Qwen4Gpu {
                                 self.attn_banks
                                     .iter()
                                     .enumerate()
-                                    .filter(|(i, _)| Some(*i) != self.live_bank_idx)
+                                    .filter(|(i, _)| Some(*i) != self.live_bank_idx && !self.pinned_bank(*i))
                                     .min_by_key(|(_, b)| b.last_used_tick)
                                     .map(|(i, _)| i)
                             })
@@ -3299,7 +3312,7 @@ impl Qwen4Gpu {
                         self.attn_banks
                             .iter()
                             .enumerate()
-                            .min_by_key(|(_, b)| b.last_used_tick)
+                            .min_by_key(|(i, b)| (self.pinned_bank(*i), b.last_used_tick))
                             .map(|(i, _)| i)
                             .unwrap_or(0)
                     });
@@ -3334,6 +3347,7 @@ impl Qwen4Gpu {
             for a in &mut self.prefix_slots {
                 if a.bank == AnchorBank::Bank(bi) && a.tokens.len() > sync_from {
                     a.tokens.clear();
+                    a.pinned = false;
                     a.has_res_end = false;
                     a.exact_pred = None;
                     a.exact_logits = None;
@@ -3346,6 +3360,10 @@ impl Qwen4Gpu {
             None => AnchorBank::Unbanked,
         };
         let slot_idx = self.choose_anchor_slot(target_bank, len);
+        // A slot taken over for other content gives up its pin; re-saving the same point keeps it.
+        if self.prefix_slots[slot_idx].tokens[..] != self.tok_hist[..len] {
+            self.prefix_slots[slot_idx].pinned = false;
+        }
         self.prefix_slots[slot_idx].tokens.clear();
         self.prefix_slots[slot_idx].has_res_end = false;
         self.prefix_slots[slot_idx].exact_pred = None;
@@ -4269,6 +4287,48 @@ impl Qwen4Gpu {
 
     pub fn set_cancel_flag(&mut self, flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
         self.cancel_flag = flag;
+    }
+
+    fn pinned_bank(&self, bi: usize) -> bool {
+        self.prefix_slots.iter().any(|a| a.pinned && !a.tokens.is_empty() && a.bank == AnchorBank::Bank(bi))
+    }
+
+    fn pinned_bank_count(&self) -> usize {
+        (0..self.attn_banks.len()).filter(|&bi| self.pinned_bank(bi)).count()
+    }
+
+    /// Room to park one more generation and still serve others: the parked ones, the running one and one free
+    /// bank all fit (`--slots >= 3`).
+    pub fn can_park(&self) -> bool {
+        self.banked() && self.pinned_bank_count() + 2 < self.attn_banks.len()
+    }
+
+    /// Park the generation that just ended so the same request can resume it later through the prefix cache
+    /// (prompt + the tokens it wrote): pin its turn-end anchor, so neither it nor its history bank is evicted
+    /// while other requests run. `Some(len)` acknowledges that an anchor in a bank holds exactly the live history
+    /// (with MTP state when MTP is in use); `None` means nothing was pinned and the caller should resume at once.
+    /// `release_park` unpins it.
+    pub fn park_turn_end(&mut self) -> Option<usize> {
+        let len = self.tok_hist.len();
+        let need_mtp = self.has_mtp && self.dflash2.is_none() && self.batch_m >= 2;
+        let i = self.prefix_slots.iter().position(|a| {
+            matches!(a.bank, AnchorBank::Bank(_))
+                && a.tokens.len() == len
+                && a.tokens[..] == self.tok_hist[..len]
+                && (!need_mtp || a.has_mtp)
+        })?;
+        self.prefix_slots[i].pinned = true;
+        Some(len)
+    }
+
+    /// Unpin every parked point that is a prefix of `prompt`: call before running a parked request again, or when
+    /// its caller has left.
+    pub fn release_park(&mut self, prompt: &[u32]) {
+        for a in &mut self.prefix_slots {
+            if a.pinned && a.tokens.len() <= prompt.len() && prompt[..a.tokens.len()] == a.tokens[..] {
+                a.pinned = false;
+            }
+        }
     }
 
     fn is_cancelled(&self) -> bool {
