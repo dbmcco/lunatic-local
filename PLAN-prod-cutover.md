@@ -246,3 +246,18 @@ since 03:55:22, but only from 03:55:22 - **the gate is 03:55:22 ET on 22 Dec**. 
 lane is healthy on the prod binary and nothing here is a reason to go back to ex8v. `.worktrees/slice` still holds
 the decode-slice trial build and is still not in the S6d ledger.
 
+
+### 06:07 ET addendum - stable, but the window is a load test, not production
+
+No restart in 04:07-06:07: pid 89678 has held the lane since 03:55:22 ET, health ok, 0 panics. Counts: 77 requests,
+72 finished, **40 gone=1**, 5 dropped, decode median 7.6 tok/s (n=32). Those numbers look alarming and are not a
+fault: every request in the window came from one `python-httpx` caller replaying the same 4,317-token prompt with
+`gen=400`, and its decode swings between 10.9 and 107.6 tok/s on identical input. That is the batch class preempting
+itself (writers step aside every 16 tokens for a waiting agent), under a caller that keeps a queue full. Its cold
+prefill is the familiar number again: 3,669 new tokens in 11.4 s = **322 tok/s**, half the 15-18 Dec baseline.
+
+So the soak has still not had a production window: 21:47 on 20 Dec was the last hour the lane served only its own
+callers. Three windows in a row have been my measurements, and the next one will be too if the prefill work continues
+on 8099. **The gate that matters is not a clock, it is the first quiet 24 h.** Nothing to prune and nothing to roll
+back; the lane is healthy on the prod binary.
+
