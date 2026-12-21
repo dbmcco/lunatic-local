@@ -213,3 +213,36 @@ against the production port rather than companion or fleet traffic.
 That is worth stating once, plainly: an S6c soak only means something if the lane serves its real callers through it. It
 has now had four restarts and a benchmark load in one day. If the measurements need the lane, the soak should be paused
 and restarted deliberately when they are done, rather than quietly resetting its clock each time.
+
+## 18. 21 Dec 04:07 ET (UTC-05:00) - the soak was flapping for 50 minutes; gate is 03:55:22 ET on 22 Dec
+
+**Window 02:07-04:07:** 531 requests, 512 finished, 3 gone=1, 3 dropped, 0 panics, decode median 74.6 tok/s
+(n=176). Health ok at the check. Those counts are not a clean soak sample: the lane restarted **84 times between
+03:05:07 and 03:55:22 ET** and has served continuously only since 03:55:22 (pid 89678).
+
+**What happened.** The approved 131k handover window (`handover_131k.sh`, launchd `com.avery.lunatic-handover`,
+01:55 daily) took the lane at 02:58:56, armed ex7 on 8100 and export9 on 8101, and finished at 03:05:02. Its restore
+step, `launchctl submit -l com.avery.lane-restore -- .../serve_default.sh`, brought a lane back at 03:05:07 (pid
+85595) and then something restarted the lane about every 30 s for the next 50 minutes: each cycle stopped the
+previous process, started the prod binary, re-warmed the four companion banks, and was killed before the next cycle.
+Every one of those starts names `lunatic/target/release/lunatic-local` with prod's exact flags, so nothing wrong was
+served - it was just churn, ~84 warm-ups, each one writing ~25 s of prefill into a machine already at 14.7 GB of
+16 GB swap.
+
+**Not proven:** which process drove the loop. The handover's own `restore()` has no retry loop (it sleeps 5 s, checks
+health once, and logged `post-restore /health: 000`), and no serve_default loop is alive now. Two defects are real
+regardless and both are in my files: the restore verifies readiness with a single 5 s probe and then declares success
+while the lane may still be coming up, and the handover job is a daily calendar entry that can do this again at 01:55
+tomorrow with nobody at the desk. **I unloaded `com.avery.lunatic-handover`** so it cannot. Re-arm it deliberately,
+with a health-verified restore, when the next 131k measurement is wanted.
+
+**The measurement it produced, for the prefill thread** (58,835-token cold prompt, ctx 131072 x 8, both arms no-draft):
+ex7 156.9 s TTFT / 163.5 s wall = **376 tok/s**; export9 150.4 s / 157.0 s = **391 tok/s**. Second turns on the same
+session hit the warm cache at 42-59 ms TTFT. Both candidate exports land where the current build lands, which is
+about half of the 15-18 Dec baseline at these sizes. Neither export is the fix.
+
+**Consequences.** The gate in the wake prompt (08:29 ET on 21 Dec) is void twice over: the lane serves prod again
+since 03:55:22, but only from 03:55:22 - **the gate is 03:55:22 ET on 22 Dec**. No prune, no `STOP`, no rollback: the
+lane is healthy on the prod binary and nothing here is a reason to go back to ex8v. `.worktrees/slice` still holds
+the decode-slice trial build and is still not in the S6d ledger.
+
