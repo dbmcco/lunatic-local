@@ -4,9 +4,9 @@ include!(concat!(env!("OUT_DIR"), "/cubins.rs"));
 
 pub mod config;
 pub mod host;
-pub mod nemochonk_config;
+pub use model::nemochonk_config;
 pub mod qwen4_config;
-pub mod safetensors;
+pub use model::safetensors;
 pub mod toy_ckpt;
 
 #[cfg(feature = "cuda")]
@@ -35,6 +35,10 @@ pub mod nemotron_asr;
 pub mod nemotron_decision;
 #[cfg(feature = "cuda")]
 pub mod nemotron_h;
+#[cfg(feature = "cuda")]
+pub mod nemotron_h_runner;
+#[cfg(feature = "cuda")]
+pub use nemotron_h_runner::NemotronHRunner;
 #[cfg(feature = "cuda")]
 pub mod nemotron_transcribe;
 #[cfg(feature = "cuda")]
