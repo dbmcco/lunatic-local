@@ -495,3 +495,35 @@ minute, no restart between them. That is an instruction-adherence property of th
 does not belong on the S6c ledger as a fault. It does belong in whatever card writer depends on strict output shape:
 **use the emphatic phrasing, and validate the shape rather than trusting it.**
 
+
+## 28. 21 Dec 2026 — 0.6.1 and remaining-work scheduling live
+
+All times ET (UTC-05:00). The controlled windows supersede §27's clock. The health start is
+**21 Dec 16:35:18.801**, so the earliest continuous 24 hours is **22 Dec 16:35:18.801** if
+uninterrupted and the other S6c checks pass. This is not a soak pass. No pruning or cron changes.
+
+- Drained 16:13:23; rejected the first port (24k reader failed). Restored 0.6.0 at 16:16:04,
+  healthy start 16:16:12.473. A busy drain attempt did not switch. Drained 16:19:40; the reader
+  passed but two openings went cold. Another GPU client was detected after the older comparison;
+  stopped the window, not that client. Restored 0.6.0 at 16:25:53, health start 16:26:05.921.
+- Final drain 16:28:01. Ran the isolated checks below, then started the verified Metal binary
+  at 16:35:10. READY, guard, warm-up and health checked by 16:35:44. The 8099 process has
+  PREEMPT=prefill, QUEUE=sjf, 16-token slices, exact verification and keep-warm 1000 ms;
+  eight slots, context 131072, same weights and vision projection. 18099 closed. An emphatic
+  one-word capital check returned exactly Tokyo.
+- Local main code 04ae5fa (0.6.1 3657226 + bb5a0a8 via 6d186c6, records merged at 4c672a5).
+  Live SHA-256 fb76941a85aff6ddb52c1290e2a5f891c616e90ccfe80a147dfded186b252250.
+  Outer launcher 6e725a3. After a verified drain, rollback from the outer repo is
+  `runs/lunatic/serve_default.sh v060` (prior batch policy and preserved 0.6.0 executable
+  `lunatic/target/rollback061/release/lunatic-local`, SHA-256
+  272897b513aad6c9b163eb39a0a4fd0d60ed96ba0197cbdad554bd496854b974).
+  This is a one-launch rollback; prod remains 0.6.1. The old binary ran in the comparison.
+
+**Live caveat.** At 16:38:12, 18 non-SystemOne requests, 18 done including four gone, zero
+dropped or logged engine errors since launch. One 42,664-token read yielded then finished gone.
+A separate SystemOne smoke did not return a result within 30 seconds during traffic. A subsequent
+choice was correct, HTTP 200 in 9.382 s (221 ms inference). These calls take the engine lock
+outside the generation queue; 14 such POSTs had request lines without generation terminal lines.
+Do not infer pending work by subtracting all POSTs from completions, or emptiness from the last
+terminal line. Neither the long-input deadline nor decision latency is solved by this cutover.
+Connections refused while the listener was stopped are not counted.

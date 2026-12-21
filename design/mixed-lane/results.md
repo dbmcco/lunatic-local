@@ -164,3 +164,39 @@ node scripts/lane-checks/mixed.ts --condition mixed --expect-model "$MODEL_ID" -
 Repeat for rows 1–4 and warm edits. Also run short, writer and cancel. Check real cache usage and actual arrival times before comparing. A digest match for collision-edit checks the shared edit only. A zero exit is not proof of a handoff.
 
 For diagnostic runs set `LUNATIC_TRIAL_TRACE=1` on the **test** server. The `lunatic: trial` lines give a local sequence with microseconds since enqueue, not a cross-request clock. In log order, verify the short request enqueued during a read, a chunk with work remaining and a successful save, the edit selected, then the reader restored at the saved position and advanced to completion. Compare client first content separately from the server's first generated token. A soft overlap without a trace proves nothing about preemption. Repeat timed runs without tracing to separate logging overhead. No rollout until correctness, progress, cancellation and latency hold together.
+
+## 21 Dec 2026 — 0.6.1 local cutover (04ae5fa)
+
+Two failed checks changed the port. First the 24k control reader missed its exact answer.
+The upstream minimum cacheable length suppressed the 13-row tile boundary and admitted a
+16-row hit. Splitting from the actual cursor, independently of what can be saved, reproduced
+the original digest and zero entry hit (8db87f8). Next the third opening evicted the first
+and the fourth, batch, could not save despite free slots. An isolated selector replay assigned
+0,1,0,none. With 04ae5fa surplus bases stay ordinary structural anchors: 0,1,2,3 with only
+two protected. A new Metal test restores all four through a fork. No protection limit changed.
+
+Final window 16:28:01–16:35:44 ET (UTC-05:00). Fresh process per condition on the same Mac,
+Mix-31G, exact verify, safe math, 8 slots, 131072 context, editor batch, 16-token slices.
+Same synthetic plain-edit fixture (three chats, three edits, one 24k read; 13 turns after
+four primes). Max scheduled-to-event seconds, including send delay, not server execution time.
+
+| Mixed run | Exact | Chat first content | Chat close | Edit first content | Edit close | Reader close |
+|---|---:|---:|---:|---:|---:|---:|
+| Previous live 0.6.0 batch | 13/13 | 30.131 | 31.989 | 34.999 | 35.047 | 34.205 |
+| 0.6.1 remaining work | 13/13 | 2.006 | 2.376 | 2.622 | 2.673 | 33.389 |
+
+Both matched the fresh standalone 13/13 control. No-reader short run 12/12. First chat
+hits 1982/3982/11982 on both; first editor 0 vs 1361. The comparison includes cache and
+scheduler changes; one pair is not a latency distribution. Request, terminal and entry
+usage matched including primes. The separate original wording still failed the first edit
+(12/13, exit 1): verified the same two extra backticks as before, not counted as a pass.
+The separate traced cancellation ran two related reads; the sibling resumed at 2061,
+saved at 4109 and left. The survivor restored 4109 and matched the independent digest;
+the intervening edit reported 0 then 1113 cached on repeat.
+
+Locked offline: 220 passed, three model-dependent skips; separate overlapping portable
+serve 103 passed, Metal+Vulkan check and 135 workspace test executables compiled, not all
+run. Node 39 passed, strict TypeScript passed. Hardware: both live HTTP tests, ordinary
+live-logit verification, eight exact-policy Qwen4 tests including parked churn and growth,
+and isolated Flint interleave passed. The initial merge received independent review;
+follow-up review of the two repairs timed out. Direct diff and hardware checks above.
