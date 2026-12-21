@@ -330,3 +330,32 @@ file edits (131.6 against 124.6), slower on prose (56.2 against 72.0) and chat (
 **21 Dec 08:31 ET (UTC-05:00).** One more trial window, on Braydon's word: 08:19:48 the lane ran the upstream PR
 branch `pr/decode-slice` (pristine upstream main + decode slices, no caller classes) for its real-model checks, and
 at **08:31:15 prod came back (pid 11781)**. The soak clock for the v0.6.0 prod binary starts there.
+
+## 21. 21 Dec 10:07 ET (UTC-05:00) - five binary starts in one hour; decode reads 51.5 tok/s; still no soak window
+
+Wake check for 08:07-10:07: 744 requests, 691 done, 40 `gone=1`, 14 requeues, 51 dropped, **0 panics, 0 divergence
+lines**, health ok. Decode median **51.5 tok/s**, prefill median 802 - the best decode figure recorded on this lane, and
+the first taken with the GPU free of image-eval.
+
+It is still not a production window. Five starts in the tail of the log:
+
+| start | binary |
+|---|---|
+| 08:02:38 | `.worktrees/v060/target/release/lunatic-local` |
+| 08:07:52 | primary tree |
+| 08:10:55 | primary tree |
+| 08:19:48 | **`.worktrees/up-main/target/release/lunatic-local`** |
+| 08:31:15 | primary tree (still serving, 1 h 36 m at 10:07) |
+
+The traffic names the driver: agents `ck1797859792-pred` and `ck1797859792-other` cycling 300-token answers, and
+`sliced ... slices=3` / `slices=19` lines - a checkpoint A/B of decode slices and prediction. That is the other
+session's work (`w69:pT`), which at 09:56 reported v0.6.0 + slices in production, Tessera's card writer under a second,
+**an upstream PR open**, and a question back to Braydon (gateway name forwarding vs faster reader give-way). Two of the
+five starts served a worktree build, which the production rule forbids; both are gone now and prod is the primary tree
+on `main`'s commit.
+
+**Gate: 08:31 ET on 22 Dec at the earliest, and it moves again with every start.** No prune, no `STOP`, no cron edit.
+
+**For Braydon, flagged once, not argued:** an upstream PR is open in his name and he should read it before anyone else
+does.
+
