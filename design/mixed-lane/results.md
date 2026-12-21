@@ -59,6 +59,17 @@ The CPU regression assumes eight occupied banks (four priming prompts and four f
 
 Next isolated comparison: use the same short and mixed fixtures on 0c0d115 and the new build. With tracing enabled on the new build, check the numerical `bank` events (index, sync_from, rows, prompt_end, prior class and occupancy) alongside restores and slices. Test older branches as well as reserialized history. Compare outputs and actual reuse with and without slices. Keep the exact-line failure separate; no stripping backticks or replacing the failed control.
 
+## Adversarial checks after 1bcc7ae • offline only
+
+No GPU restart or inference in this pass. These changes are **not** in the Metal measurements above.
+
+- **Checkpoint lifetime (df1404a).** Replayed the old `release_park` loop with synthetic token vectors. A different prefix was safe. A fresh request extending another's prefix, a nested cancellation, and a departure from a shared checkpoint each cleared the other turn's protection. A separate Rust test found the full-bank fallback chose bank 0 even though it was pinned and all other banks were protected. These are loss-of-protection reproductions, not observed answer corruption.
+- The queue now holds a claim on the specific saved checkpoint. The last claim's departure releases it. No prefix scan. Tests exercise cancellation, two claims, repeated parks, abandoned yields and queue teardown. A saturated sweep covers 256 bank-class masks × 256 pin masks × two incoming classes = 131,072 cases with four protected interactive banks at most and bank 7 live. No eligible victim means no save; the running job continues. The internal Rust park and yield interfaces changed; all workspace test binaries compiled. HTTP request shapes did not change.
+- **Accounting (ce894c2).** The old client usage path reported a cold request's own restored work as cached input. The original measurements retain both values. A regression replays restores at 16,397, 18,445 and 32,781 from cold and warm starts. The server now uses the first actual restore for both the log and client. Confirm over live SSE on the next isolated run.
+- **Trial integrity (4a23ad6).** A condition deadline could pass as the planned disconnect, the disconnect check ignored parity failures, and a malformed event could leave the response stream open. Fakes reproduced all three. Truncated streams still fail even with correct visible text. These tests do not invalidate the previously traced 3 s cancellation.
+
+At ce894c2: 150 Rust tests passed (serve, quant, tokenizer, gguf and the model library's Qwen4 GPU module CPU tests), three model-dependent tests ignored. All 36 client tests passed five consecutive times. Strict TypeScript and release build passed. The workspace compiled 128 test executables with `--no-run`; this was not a full hardware test run. The original exact-edit mismatch remains open. On hardware, also cancel one of two requests with a shared opening and check the survivor restores and finishes with identical bytes.
+
 ## Offline evidence
 
 - Baseline: class-first dispatch could return a recently parked reader instead of the edit it yielded to. In the five-request regression, the last two selections were reader then edit. The new test failed on that order before the fix.
