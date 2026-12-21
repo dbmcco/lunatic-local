@@ -838,8 +838,7 @@ impl TrialTrace {
     }
 }
 
-/// Lists the prompts waiting in the server's queue (multimodal ones left out); consulted at prefill chunk ends.
-pub type YieldProbe = std::sync::Arc<dyn Fn() -> Vec<Vec<u32>> + Send + Sync>;
+pub use crate::qwen4::YieldProbe;
 
 /// A queued prompt must have this many fewer uncached tokens than the running prefill's remainder before the
 /// running prefill yields to it (`QWEN4_YIELD_MARGIN`, default 1024: about a second of long-context prefill).

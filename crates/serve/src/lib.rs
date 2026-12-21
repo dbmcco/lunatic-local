@@ -3253,8 +3253,8 @@ fn requeue_progress(
 pub fn drain_generation_queue(
     engine: &SharedEngine,
     queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>,
-    #[allow(unused_variables)] yield_probe: Option<model::qwen4_gpu::YieldProbe>,
-    #[allow(unused_variables)] interactive_probe: Option<model::qwen4_gpu::YieldProbe>,
+    #[allow(unused_variables)] yield_probe: Option<model::qwen4::YieldProbe>,
+    #[allow(unused_variables)] interactive_probe: Option<model::qwen4::YieldProbe>,
 ) {
     let slice_cold = Mutex::new(std::collections::HashSet::new());
     loop {

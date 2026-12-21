@@ -191,7 +191,7 @@ struct SrvCtx {
 
 /// The waiting prompts (not multimodal): a running prefill parks when one of these would start sooner than the
 /// rest of its own prompt.
-fn queued_prompts(ctx: Arc<SrvCtx>) -> model::qwen4_gpu::YieldProbe {
+fn queued_prompts(ctx: Arc<SrvCtx>) -> model::qwen4::YieldProbe {
     Arc::new(move || {
         ctx.queue
             .lock()
@@ -204,7 +204,7 @@ fn queued_prompts(ctx: Arc<SrvCtx>) -> model::qwen4_gpu::YieldProbe {
 }
 
 /// The waiting interactive prompts (not batch, not multimodal): a running batch prefill parks for any of them.
-fn queued_interactive(ctx: Arc<SrvCtx>) -> model::qwen4_gpu::YieldProbe {
+fn queued_interactive(ctx: Arc<SrvCtx>) -> model::qwen4::YieldProbe {
     Arc::new(move || {
         ctx.queue
             .lock()
