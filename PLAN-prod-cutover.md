@@ -360,7 +360,7 @@ on `main`'s commit.
 does.
 
 
-## 20. 21 Dec 11:50 ET (UTC-05:00) - git clean-up, on Braydon's word; S6d is closed
+## 20. 21 Dec 11:35 ET (UTC-05:00) - git clean-up, on Braydon's word; S6d is closed
 
 "Let's get all our git and worktrees sorted out, cleaned up and merged where possible." Done without touching the
 lane (prod pid and binary unchanged):

@@ -1,7 +1,12 @@
 # Handoff: the local lane for parallel agents
 
-Written 21 Dec 2026, 11:30 ET (UTC-05:00), for the agent that takes this over. Everything here was true at that
-time; check what is serving before trusting it (section 2).
+Written 21 Dec 2026, updated 11:40 ET (UTC-05:00) after the git clean-up, for the agent that takes this over.
+Everything here was true at that time; check what is serving before trusting it (section 2).
+
+**Start here.** The repo is `/Users/braydon/projects/experiments/qwen4-local/lunatic`, on branch `main`, clean.
+Read section 1 (what he wants), then section 4 (the work), then `design/caller-identity/essence.md`. Branch off
+`main` for the lane half; do not build in the repo root's `target/`, prod runs from it (use a worktree, which gets
+its own `target/`). Section 8 is the git state. Nothing here is pushed yet (section 8).
 
 ## 1. What Braydon wants
 
@@ -222,8 +227,14 @@ script with a different `LUNATIC_BIN`, and go back with `serve_default.sh prod`.
   - `.worktrees/slots` (`feat/qwen4-metal-branch-ckpts`): one uncommitted change to `qwen4_prefill.rs` and an
     untracked test, from an earlier session. Not ours to discard.
 - Local branches kept because their tips are not merged into `main`: the old experiment lines (all on the fork) and
-  three whose tips exist nowhere else (`pr/qwen4-exact-mtp`, `pr/serve-queue-sjf`, `pr/metal-moe-tiles-32`; their
-  content was merged upstream by squash).
+  two whose tips exist only locally (`pr/qwen4-exact-mtp`, `pr/serve-queue-sjf`; their content was merged upstream
+  by squash).
 - Older one-off measurement scripts under `runs/lunatic/` still name removed worktrees (`main`, `slots` builds,
   `upbundle`, `up739`, `pr-a`); they are history, not in use.
-
+- Not pushed, waiting on Braydon's word: `main` is 6 commits ahead of `fork/main`; the outer repo
+  `experiments/qwen4-local` is 3 commits ahead of its mirror. The wake job has pushed `main` to the fork before
+  and may do so again.
+- The outer repo has uncommitted files that are not from this work (an edit to `runs/lunatic/handover_131k.sh`,
+  untracked run outputs). Leave them.
+- Upstream at 11:37 ET: PR #141 open, CI green, no review or comment; issue #142 open, no reply.
+- The lane was not restarted for any of this: same process since 08:31:15 ET.
