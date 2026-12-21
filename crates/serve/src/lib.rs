@@ -3408,18 +3408,29 @@ pub fn pick_next_aged(
     pick_next(uncached)
 }
 
-/// Remove queued requests whose client left (disconnected, or its handler was dropped); returns each one's caller and
-/// prompt length for the `dropped` log line.
-fn prune_gone(q: &mut std::collections::VecDeque<QueuedGenReq>) -> Vec<(String, usize)> {
+/// Remove queued requests whose client left (disconnected, or its handler was dropped); returns each one's caller,
+/// own prompt length and slices written so far for the `sliced` / `dropped` log lines. A sliced request's `ids` has
+/// grown by the tokens it wrote, so its prompt length comes from `SliceCarry`.
+fn prune_gone(q: &mut std::collections::VecDeque<QueuedGenReq>) -> Vec<(String, usize, u32)> {
     let mut gone = Vec::new();
     q.retain(|r| {
         let live = !r.tx.is_closed() && !r.cancel.load(std::sync::atomic::Ordering::Acquire);
         if !live {
-            gone.push((r.agent.clone(), r.ids.len()));
+            gone.push((r.agent.clone(), r.slice.map_or(r.ids.len(), |c| c.prompt_len), r.slice.map_or(0, |c| c.slices)));
         }
         live
     });
     gone
+}
+
+/// Log a queued request whose client left: a sliced one first reports its segments, then the `dropped` line like
+/// any other, with its own prompt length rather than the prompt plus tokens it had written.
+fn dropped_logs(agent: &str, prompt: usize, slices: u32) {
+    let now = unix_ms();
+    if slices > 0 {
+        eprintln!("lunatic: sliced {} agent={} slices={}", now, agent, slices);
+    }
+    eprintln!("{}", dropped_line(now, agent, prompt));
 }
 
 /// A queued request's identity while it waits: its cancel flag's address, unique for as long as it is queued.
@@ -3432,11 +3443,10 @@ fn slice_waiters(
     queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>,
     cold: &Mutex<std::collections::HashSet<usize>>,
 ) -> Vec<slice::Waiter> {
+    // Same lock order as `pop_next` (`queue` before `cold`): the two must never take them the other way round.
+    let q = queue.lock().unwrap();
     let cold = cold.lock().unwrap();
-    queue
-        .lock()
-        .unwrap()
-        .iter()
+    q.iter()
         .filter(|r| !r.tx.is_closed() && !r.cancel.load(std::sync::atomic::Ordering::Acquire))
         .map(|r| slice::Waiter { image: r.mm.is_some(), cold: cold.contains(&waiter_key(r)), spoken: r.slice.is_some() })
         .collect()
@@ -3452,8 +3462,8 @@ fn pop_next(
     cold: &Mutex<std::collections::HashSet<usize>>,
 ) -> Option<QueuedGenReq> {
     let mut q = queue.lock().unwrap();
-    for (agent, n) in prune_gone(&mut q) {
-        eprintln!("{}", dropped_line(unix_ms(), &agent, n));
+    for (agent, prompt, slices) in prune_gone(&mut q) {
+        dropped_logs(&agent, prompt, slices);
     }
     if slice::slice_tokens() > 0 {
         // Under decode slices a ready request that has not spoken goes first, then the ready request that has
@@ -3708,7 +3718,8 @@ pub fn drain_generation_queue(
             #[cfg(not(feature = "vulkan"))]
             let can_park = false;
             if item.tx.is_closed() || item.cancel.load(std::sync::atomic::Ordering::Acquire) {
-                eprintln!("{}", dropped_line(unix_ms(), &item.agent, item.ids.len()));
+                let prompt = item.slice.map_or(item.ids.len(), |c| c.prompt_len);
+                dropped_logs(&item.agent, prompt, item.slice.map_or(0, |c| c.slices));
                 continue;
             }
             #[cfg(feature = "vulkan")]
@@ -4216,9 +4227,33 @@ mod queue_order_tests {
         drop(rb); // b's client disconnected
         c.cancel.store(true, std::sync::atomic::Ordering::Release); // c's handler was dropped
         let mut q: std::collections::VecDeque<QueuedGenReq> = [a, b, c].into_iter().collect();
-        assert_eq!(prune_gone(&mut q), vec![("summarizer".to_string(), 900), ("checker".to_string(), 30)]);
+        assert_eq!(
+            prune_gone(&mut q),
+            vec![("summarizer".to_string(), 900, 0), ("checker".to_string(), 30, 0)]
+        );
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].agent, "chat-a");
+    }
+
+    #[test]
+    fn a_dropped_sliced_request_reports_its_own_prompt_length_and_slices() {
+        let (a, ra) = req("writer", 100);
+        let (mut b, rb) = req("sliced", 132);
+        // A request that stepped aside twice has written 32 tokens into its `ids`.
+        b.slice = Some(crate::slice::SliceCarry {
+            prompt_len: 100,
+            cached: 80,
+            started: std::time::Instant::now(),
+            first_ms: Some(120),
+            written: 32,
+            slices: 2,
+            hold: false,
+        });
+        drop(ra);
+        drop(rb);
+        let mut q: std::collections::VecDeque<QueuedGenReq> = [a, b].into_iter().collect();
+        assert_eq!(prune_gone(&mut q), vec![("writer".to_string(), 100, 0), ("sliced".to_string(), 100, 2)]);
+        assert!(q.is_empty());
     }
 
     #[test]
