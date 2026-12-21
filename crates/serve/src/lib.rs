@@ -2770,7 +2770,12 @@ fn slice_waiters(
         .unwrap()
         .iter()
         .filter(|r| !r.tx.is_closed() && !r.cancel.load(std::sync::atomic::Ordering::Acquire))
-        .map(|r| slice::Waiter { batch: r.batch, image: r.mm.is_some(), cold: cold.contains(&waiter_key(r)) })
+        .map(|r| slice::Waiter {
+            batch: r.batch,
+            image: r.mm.is_some(),
+            cold: cold.contains(&waiter_key(r)),
+            spoken: r.slice.is_some(),
+        })
         .collect()
 }
 
@@ -2800,8 +2805,15 @@ fn pop_next(
             })
             .collect();
         let batch: Vec<bool> = q.iter().map(|r| r.batch).collect();
-        let hold: Vec<bool> = q.iter().map(|r| r.slice.is_some_and(|c| c.hold)).collect();
-        let pick = slice::pick_held_or_ready(&batch, &uncached, &hold);
+        let state: Vec<slice::Queued> = q
+            .iter()
+            .map(|r| match &r.slice {
+                None => slice::Queued::New,
+                Some(c) if c.hold => slice::Queued::Hold,
+                Some(_) => slice::Queued::Parked,
+            })
+            .collect();
+        let pick = slice::pick_ready(&batch, &uncached, &state);
         *cold.lock().unwrap() = q
             .iter()
             .zip(&uncached)
@@ -3034,11 +3046,6 @@ pub fn drain_generation_queue(
             if item.first_cached.is_none() {
                 item.first_cached = Some(item.ids.len().saturating_sub(eng.uncached_tokens(&item.ids)));
             }
-            if std::env::var("LUNATIC_SLICE_DEBUG").is_ok() {
-                if let Some(c) = &item.slice {
-                    eprintln!("slice-debug: resume agent={} slice={} ids={} uncached={} written={}", item.agent, c.slices, item.ids.len(), eng.uncached_tokens(&item.ids), c.written);
-                }
-            }
             let sample_ref = item.sample.as_ref().map(|(c, s)| (c, *s));
             let stops = item.stops.clone();
             let tx = item.tx.clone();
@@ -3128,9 +3135,9 @@ pub fn drain_generation_queue(
                     }
                     if slice_q > 0 {
                         seg.push(t);
-                        if seg.len() >= slice_q
-                            && seg.len() < seg_max
-                            && slice::steps_aside(writer_batch, &slice_waiters(queue, &slice_cold))
+                        if seg.len() < seg_max
+                            && seg.len() >= slice::first_words_after(slice_q)
+                            && slice::steps_aside(writer_batch, seg.len(), slice_q, &slice_waiters(queue, &slice_cold))
                         {
                             stepped_aside = true;
                             return false;
@@ -3195,9 +3202,6 @@ pub fn drain_generation_queue(
                 carry.written += n_gen;
                 carry.slices += 1;
                 carry.hold = !parked;
-                if std::env::var("LUNATIC_SLICE_DEBUG").is_ok() {
-                    eprintln!("slice-debug: aside agent={} seg={} n_gen={} cached={} parked={}", item.agent, seg.len(), n_gen, res.as_ref().map(|(_, c)| *c).unwrap_or(0), !item.slice.is_some_and(|c| c.hold));
-                }
                 item.ids.extend_from_slice(&seg);
                 item.max_new -= seg.len();
                 // A sampled answer resumes on a fresh stream of draws, not a replay of the segment before.
