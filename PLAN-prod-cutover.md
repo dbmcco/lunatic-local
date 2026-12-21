@@ -426,3 +426,17 @@ gate is **14:07 ET on 22 Dec**. No prune, no `STOP`, no cron edit.
 hand, fine and the clock is his. If it is an agent that thinks it owns production, that is the thing to fix before any
 worktree is pruned, because a prune under a live restart loop is how a working lane disappears.
 
+
+## 24. 21 Dec 2026 — both afternoon restarts accounted for; S6c clock corrected
+
+I stopped the regular lane twice for the authorized single-GPU mixed-lane experiment, not in
+response to a timeout or crash. Both times I waited for no in-flight requests, saved the
+openings, ran the tests on 18099 and restored the same main binary with serve_default.sh prod.
+The 51,580-token cancellation did not cause the restart. This resolves section 23's question.
+
+All times ET (UTC-05:00). Stop / launch / warm-up complete: 14:02:07 / 14:07:02 / 14:07:44
+and 14:10:12 / 14:17:37 / 14:18:20 on 21 Dec. The second launch supersedes the 14:07 gate.
+The health endpoint reports service start 14:17:49.279, PID 55424. Count 24 hours of
+uninterrupted service no earlier than **22 Dec 14:17:49.279 ET (UTC-05:00)**, subject to
+the other S6c checks. No prune or cron change. The experimental scheduler is not deployed.
+Evidence: design/mixed-lane at 0c0d115, design/mixed-lane/results.md and metal.csv.
