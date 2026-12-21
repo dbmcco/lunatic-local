@@ -1,12 +1,12 @@
 # lunatic-local — Hardware Benchmarks, Model Notes & Tuning Reference
 
-Detailed per-GPU benchmark tables, Apple Silicon model notes (Hy-MT3-1.8B, Muse Glimmer 1.5), accuracy/perplexity validation against upstream `llama.cpp`, and CUDA/Vulkan environment tuning knobs.
+Detailed per-GPU benchmark tables, Apple Silicon model notes (Hy-MT3-1.8B, Muse Glimmer 1.5, NemoChonk-95B-A7B, Qwen3-TTS-12Hz), accuracy/perplexity validation against upstream `llama.cpp`, and CUDA/Vulkan environment tuning knobs.
 
 > Back to [README.md](../README.md) · Per-model serving guides: [recipes/](../recipes/) · Agent guide: [AGENTS.md](../AGENTS.md)
 
 ---
 
-## Apple Silicon Model Notes (Hy-MT3-1.8B & Muse Glimmer 1.5)
+## Apple Silicon Model Notes (Hy-MT3-1.8B, Muse Glimmer 1.5, NemoChonk-95B-A7B & Qwen3-TTS-12Hz)
 
 ### Hy-MT3-1.8B translation on Apple Silicon
 
@@ -138,6 +138,19 @@ Measured directly on **Apple M4 Max (128 GiB UMA, macOS 27.2)**, `--chunk 512`, 
 Hardware note: Metal 4 MPP paths in `OP 10`/`OP 12` follow the `SUB_M=16, SUB_N=16` and `(N, M)` coordinate conventions for Apple10 (M5 NAX), but M5 hardware has not been benchmarked here.
 
 Configuration notes: the Metal loader validates the checkpoint profile before allocating (`head_dim == 256` when FP8 DSA KV cache is enabled, one MoE MTP layer, FP8 indexer and latent RMSNorm enabled) and honors `moe.shortcut_moe_pos1` and `dsa.fp8_kv_cache` when disabled. `--slots` must be `1` for NemoChonk; `info` honors `--chunk` and reports the full workspace budget (`53.52 GiB` at `--ctx 131072 --chunk 512`, matching the measured `53.51 GiB` runtime allocation).
+
+### Qwen3-TTS-12Hz Text-to-Speech (`0.6B` & `1.7B`) on Apple Silicon
+
+First native Text-to-Speech model family in `lunatic-local` (`crates/lunatic-tts`, `lunatic-local speak`, `lunatic-local serve <tts_dir>` → `POST /v1/audio/speech`, `perf_tts`). Loads standard Hugging Face BF16/F16/F32 safetensors checkpoints (`Qwen/Qwen3-TTS-12Hz-0.6B-Base`, `1.7B-Base`, `0.6B-CustomVoice`, `1.7B-CustomVoice`) with atomic `.ttsc` (`LTTS\x01`) packed weight caching, GPU FP32 text projection (`OP 23`), speaker + language Talker KV prefix caching, single-submit 15-step Code Predictor → Talker embedding chaining (`OP 21` + `OP 7` + `OP 24`), and race-free streaming 12 Hz vocoder convolutions (`SWA=72`, 24 kHz mono output).
+
+Measured on **Apple M4 Max (Metal 4 & Metal 3)**, `Q8_0` Talker/CP + `F16` Vocoder, 3 runs, warm `.ttsc`, `--chunk-frames 4`, verified end-to-end with `cohere-transcribe-2.0-nano` round-trip transcription (`eos=3/3`, `prefix_hit=9.0`):
+
+| Engine / Checkpoint | Median TTFA | `prep` | `prefill` | RTF | Speed (`12.5 Hz` frames/s) | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| `mlx-audio` `0.6B-Base-bf16` *(ref)* | `89.8 ms` | — | — | `0.223` | `56.0 fps` (`4.48× RT`) | 160 tok reference, no EOS stop |
+| **`lunatic-local` `0.6B-Base` (Metal 4)** | **`71.1 ms`** | **`1.2 ms`** | `17.2 ms` | **`0.209`** | **`59.9 fps` (`4.80× RT`)** | Metal 3 (`LUNATIC_METAL4=0`): `70.6 ms` TTFA, `0.207` RTF (`60.3 fps`) |
+| **`lunatic-local` `0.6B-CustomVoice` (`ryan`, Metal 4)** | **`66.6 ms`** | **`0.9 ms`** | `16.1 ms` | **`0.199`** | **`62.7 fps` (`5.02× RT`)** | Metal 3 (`LUNATIC_METAL4=0`): `76.0 ms` TTFA, `0.228` RTF (`54.8 fps`) |
+| **`lunatic-local` `1.7B-Base` (Metal 4)** | **`101.9 ms`** | **`1.1 ms`** | `38.7 ms` | **`0.249`** | **`50.2 fps` (`4.02× RT`)** | Metal 3 (`LUNATIC_METAL4=0`): `107.7 ms` TTFA, `0.264` RTF (`47.4 fps`) |
 
 #### Measure single-stream Glimmer on M5 Max
 
@@ -990,9 +1003,11 @@ crates/
   vk/         Vulkan (Linux) & native Metal 4 (macOS: MTL4CommandQueue/ArgumentTable/ResidencySet + 27 MSL shaders) runtime
   kernels/    SPIR-V / Metal build script, kernel wrappers, GPU-vs-CPU parity & M4 silicon ceiling benchmarks
   model/      Model configs, CPU reference oracles, XMX/Metal vision encoder (`qwen3vl`, `inkling2v`), GPU decode/prefill graphs (`inkling2_loop`, `qwen4exp`, `qwen35moe`, `qwen35`, `flint`, `dflash_gpu`, `dspark_gpu`)
-  tokenizer/  Byte-level BPE tokenizer with exact llama.cpp parity
-  serve/      Hyper HTTP server (/v1/chat/completions, /v1/messages, /v1/decisions, /v1/systemone, SSE streaming)
-  cli/        `lunatic-local` CLI binary + benchmark/profiling tools
+  tokenizer/    Byte-level BPE, Tekken v15, tiktoken & Qwen2 NFC tokenizers
+  lunatic-asr/  Embeddable Rust Speech-to-Text library (Cohere Transcribe 2.0, Nemotron 3.5 ASR, Whisper Large v3)
+  lunatic-tts/  Embeddable Rust Text-to-Speech library (Qwen3-TTS-12Hz 0.6B/1.7B on Apple Silicon Metal + CPU FP32 oracle)
+  serve/        Hyper HTTP server (/v1/chat/completions, /v1/responses, /v1/messages, /v1/decisions, /v1/systemone, SSE streaming)
+  cli/          `lunatic-local` CLI/HTTP binary (`serve`, `probe`, `catalog`, `info`, `transcribe`, `speak`) + `perf_*` harnesses
 ```
 
 ## Verified Apple Silicon (10-Core Apple M4, 16 GiB UMA, Metal 4) Benchmarks

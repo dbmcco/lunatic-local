@@ -530,6 +530,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
             "models": {
                 "llm": serialize_entries(ModelKind::Llm),
                 "asr": serialize_entries(ModelKind::Asr),
+                "tts": serialize_entries(ModelKind::Tts),
             }
         });
         return Ok(serde_json::to_string_pretty(&payload)? + "\n");
@@ -625,7 +626,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
 
     let show_tp = host.supported_tp_degrees().iter().any(|&tp| tp > 1);
 
-    for kind in [ModelKind::Llm, ModelKind::Asr] {
+    for kind in [ModelKind::Llm, ModelKind::Asr, ModelKind::Tts] {
         if let Some(k) = opts.kind {
             if k != kind {
                 continue;
@@ -635,12 +636,17 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
         let header = match kind {
             ModelKind::Llm => format!("\nLLM Models (ctx={}, slots={}):\n", opts.ctx, opts.slots),
             ModelKind::Asr => "\nASR Models:\n".to_string(),
+            ModelKind::Tts => "\nTTS Models:\n".to_string(),
         };
         out.push_str(&header);
 
         let gpu_supports_asr = host.primary_gpus().first().is_some_and(|g| g.supports_asr);
         if kind == ModelKind::Asr && rows.is_empty() && !gpu_supports_asr {
             out.push_str("  ASR unavailable on the selected GPU. Vulkan requires SIMD32 and compatible XMX or WMMA tiles.\n");
+            continue;
+        }
+        if kind == ModelKind::Tts && rows.is_empty() && host.matched_target_id != Some("apple-silicon") {
+            out.push_str("  GPU TTS currently targets Apple Silicon Metal (pass --cpu to speak/serve for the CPU FP32 reference oracle).\n");
             continue;
         }
         if rows.is_empty() {
@@ -699,7 +705,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
     if entries.iter().any(|e| e.model.supports_translate() && e.status.runnable()) {
         out.push_str("\nTranslation to English: Whisper Large v3 only (not Turbo).\n");
     }
-    if !opts.show_all && opts.kind != Some(ModelKind::Asr) {
+    if !opts.show_all && !matches!(opts.kind, Some(ModelKind::Asr | ModelKind::Tts)) {
         out.push_str("\nTip: pass --all to include models that exceed memory, --ctx N to test larger context, or --json for JSON.\n");
     }
     Ok(out)
@@ -1588,6 +1594,15 @@ mod tests {
         let entries = evaluate_fit(&host, &ProbeOptions::default());
         assert!(entries.iter().any(|e| e.model.id == "qwen4-35b-a3b" && e.quant.name == "NVFP4" && e.status == FitStatus::Recommended));
         assert!(entries.iter().any(|e| e.model.id == "qwen38-flash-next" && e.quant.name == "IQ4_XS" && e.status.runnable()));
+        let tts_text = render_probe(
+            &host,
+            &ProbeOptions {
+                kind: Some(ModelKind::Tts),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(tts_text.contains("GPU TTS currently targets Apple Silicon Metal"));
     }
 
     #[cfg(target_os = "macos")]
