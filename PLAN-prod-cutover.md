@@ -282,3 +282,39 @@ back; the lane is healthy on the prod binary.
   write at 5-11 tok/s, against about 800 and 60-80 when the GPU is free (measured 20 Dec evening). This is the same
   cause as the 18 Dec slowdown (`com.avery.p1stock`), and it is what the 322-391 tok/s readings in sections 16-18
   were measuring. Not stopped: it is not mine.
+
+## 20. 21 Dec 08:07 ET (UTC-05:00) - the GPU is free again and prefill reads 839-869 tok/s; the halving is not in this binary
+
+Wake check for 06:07-08:07: 676 requests, 555 done, 31 `gone=1`, 43 requeues, 118 dropped, 0 panics, health ok.
+Two restarts in the window, neither mine: `.worktrees/v060` served from 08:02:49 (pid 15483) and `serve_default.sh
+prod` replaced it at **08:07:52** (`started_ms=1797858481664`, 08:08:01, tag `prod-v060-main-slices`). 8099 was down
+for about 9 s at 08:07:30, which cost one 13k probe a `RemoteDisconnected`.
+
+Prod now serves the **primary tree** `lunatic/target/release/lunatic-local` on `port/v0511` @ 7ccf5bd, the same
+commit `main` points at, with `LUNATIC_DECODE_SLICE=16`. Rule satisfied.
+
+**Prefill, measured cold on the live prod binary** (`first_ms` from the log, three distinct prompts):
+
+| new tokens | first_ms | tok/s |
+|---|---|---|
+| 2,652 | 3,094 | 857 |
+| 2,929 | 3,369 | 869 |
+| 12,590 | 15,003 | 839 |
+
+That is at or above the 15-18 Dec baseline (776-831) and 2.6x the 322 measured at 06:07.
+
+**Honest caveat, and the likely real cause.** `com.avery.image-eval` (ComfyUI on 8188, started 04:10 ET) is no longer
+running - `pgrep` finds nothing. Section 19 already showed both binaries reading 200-280 tok/s with ComfyUI on the GPU
+and about 800 with it off, and named `com.avery.p1stock` as the same cause on 18 Dec. So the 322-391 readings in
+sections 16-18 are most likely the GPU being busy, not a defect in the v0.5.11 port. Say plainly: **the regression was
+probably never in the code.** v0.6.0 may still be faster, but this measurement cannot separate the two, and I will not
+claim it does.
+
+**Gate: 24 quiet hours from 08:07:52 ET, i.e. 08:08 ET on 22 Dec.** S6d (prune, `STOP`, cron comment-out) stays
+blocked until then. Anything that restarts the lane before that resets it again, and the lane has now restarted at
+03:55, 06:52:05, 08:02:49 and 08:07:52 today.
+
+**Unjudged:** what the decode slices buy. Decode read 19.8 tok/s median over the window, against 60-80 claimed on a
+free GPU on 20 Dec; most of that window had image-eval or a batch caller in front of it, so it measures nothing. A
+quiet-window decode measurement is the next number worth taking, not a prune.
+
