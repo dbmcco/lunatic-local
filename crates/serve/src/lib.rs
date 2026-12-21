@@ -2805,6 +2805,8 @@ fn exit_if_device_lost(e: &anyhow::Error) {
 }
 
 pub struct QueuedGenReq {
+    #[cfg(feature = "vulkan")]
+    pub trial: Option<model::qwen4_gpu::TrialTrace>,
     pub ids: Vec<u32>,
     /// Optional multimodal prompt: `(rendered_prompt_with_sentinels, raw_image_bytes_list)`.
     pub mm: Option<(String, Vec<Vec<u8>>)>,
@@ -3051,6 +3053,8 @@ fn prune_gone(q: &mut std::collections::VecDeque<QueuedGenReq>, mut release: imp
     q.retain(|r| {
         let live = !r.tx.is_closed() && !r.cancel.load(std::sync::atomic::Ordering::Acquire);
         if !live {
+            #[cfg(feature = "vulkan")]
+            if let Some(t) = r.trial { t.emit("cancel", format_args!("queued=true")); }
             if r.first_cached.is_some() || r.slice.is_some() {
                 release(&r.ids);
             }
@@ -3350,6 +3354,10 @@ pub fn drain_generation_queue(
         }
         if front_is_mm || max_slots <= 1 || (q_len == 1 && !front_is_sampled_cuda) {
             let Some(mut item) = pop_next(&mut eng, queue, queue_policy_sjf() && !front_is_mm, &slice_cold) else { continue };
+            #[cfg(feature = "vulkan")]
+            if let Some(t) = item.trial {
+                t.emit("pick", format_args!("batch={} remaining={}", item.batch, eng.uncached_tokens(&item.ids)));
+            }
             // A parked request runs (or is dropped) now: its yield point may go. Only a Qwen4 engine with room to
             // park one more can let this request step aside.
             #[cfg(feature = "vulkan")]
@@ -3362,6 +3370,8 @@ pub fn drain_generation_queue(
             #[cfg(not(feature = "vulkan"))]
             let can_park = false;
             if item.tx.is_closed() || item.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                #[cfg(feature = "vulkan")]
+                if let Some(t) = item.trial { t.emit("cancel", format_args!("before_run=true")); }
                 eprintln!("{}", dropped_line(unix_ms(), &item.agent, item.ids.len()));
                 continue;
             }
@@ -3383,6 +3393,7 @@ pub fn drain_generation_queue(
 
             #[cfg(feature = "vulkan")]
             if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+                q4.trial = item.trial;
                 q4.set_cancel_flag(Some(item.cancel.clone()));
                 q4.set_request_batch(item.batch);
                 // A batch prefill (a side call, an eval, a harness check) parks at a prefill chunk end when one of
@@ -3471,6 +3482,8 @@ pub fn drain_generation_queue(
             // The tokens written so far join the prompt and the request rejoins the queue (below).
             let slice_q = if can_park && !item.slice.is_some_and(|c| c.hold) { slice::slice_tokens() } else { 0 };
             let (seg_max, writer_batch) = (item.max_new, item.batch);
+            #[cfg(feature = "vulkan")]
+            let trace = item.trial;
             let mut seg: Vec<u32> = Vec::new();
             let mut stepped_aside = false;
             let res = eng.chat_tokens_with_opts(
@@ -3483,7 +3496,11 @@ pub fn drain_generation_queue(
                     if stops.contains(&t) || cancel.load(std::sync::atomic::Ordering::Acquire) {
                         return false;
                     }
-                    first_tok.get_or_insert_with(|| t_run.elapsed().as_millis());
+                    first_tok.get_or_insert_with(|| {
+                        #[cfg(feature = "vulkan")]
+                        if let Some(t) = trace { t.emit("segment_token", format_args!("first=true")); }
+                        t_run.elapsed().as_millis()
+                    });
                     n_gen += 1;
                     if tx.send(t).is_err() {
                         cancel.store(true, std::sync::atomic::Ordering::Release);
@@ -3504,6 +3521,7 @@ pub fn drain_generation_queue(
             );
             #[cfg(feature = "vulkan")]
             if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+                q4.trial = None;
                 q4.set_yield_probe(None);
                 q4.set_yield_any(false);
                 q4.set_request_batch(false);
@@ -3524,6 +3542,8 @@ pub fn drain_generation_queue(
                     }
                 }
                 if been_gone {
+                    #[cfg(feature = "vulkan")]
+                    if let Some(t) = trace { t.emit("cancel", format_args!("after_save=true")); }
                     // The save already pinned a prefix, but this request
                     // will never reach either release path in the queue.
                     #[cfg(feature = "vulkan")]
@@ -3564,6 +3584,8 @@ pub fn drain_generation_queue(
                 carry.written += n_gen;
                 carry.slices += 1;
                 carry.hold = !parked;
+                #[cfg(feature = "vulkan")]
+                if let Some(t) = trace { t.emit("slice", format_args!("ack={parked} written={}", carry.written)); }
                 item.ids.extend_from_slice(&seg);
                 item.max_new -= seg.len();
                 // A sampled answer resumes on a fresh stream of draws, not a replay of the segment before.
@@ -3589,6 +3611,10 @@ pub fn drain_generation_queue(
             }
             if let Some(c) = &item.slice {
                 eprintln!("lunatic: sliced {} agent={} slices={}", unix_ms(), item.agent, c.slices);
+            }
+            #[cfg(feature = "vulkan")]
+            if let Some(t) = trace {
+                t.emit(if gone { "cancel" } else { "end" }, format_args!("ok={} written={written}", res.is_ok()));
             }
             eprintln!("{}", done_line(unix_ms(), &item.agent, prompt_len, item.first_cached.unwrap_or(cached), first_ms, written, total_ms, gone));
             if res.is_ok() {
@@ -3895,6 +3921,8 @@ mod queue_order_tests {
     fn req(agent: &str, n: usize) -> (QueuedGenReq, tokio::sync::mpsc::UnboundedReceiver<u32>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let r = QueuedGenReq {
+            #[cfg(feature = "vulkan")]
+            trial: None,
             ids: vec![1; n],
             mm: None,
             prediction_tokens: None,
@@ -4088,6 +4116,25 @@ mod queue_order_tests {
         prune_gone(&mut q, |ids| released.push(ids.len()));
         assert_eq!(released, [20]);
         assert_eq!(q[0].agent, "live");
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn trial_trace_is_opt_in_and_follows_resumes_without_logging_inputs() {
+        use model::qwen4_gpu::TrialTrace;
+        assert!(TrialTrace::start(false).is_none());
+        let (mut item, _rx) = req("never-print-this-caller", 1113);
+        item.trial = TrialTrace::start(true);
+        let before = item.trial.unwrap();
+        let q = std::sync::Mutex::default();
+        super::requeue_progress(&q, item, true);
+        let after = q.lock().unwrap().pop_front().unwrap().trial.unwrap();
+        assert_eq!(before.id(), after.id());
+        assert_ne!(after.id(), TrialTrace::start(true).unwrap().id());
+        let line = after.line("pick", format_args!("remaining={}", 1113));
+        assert!(line.starts_with(&format!("lunatic: trial seq={} us=", before.id())));
+        assert!(line.ends_with(" pick remaining=1113"));
+        assert!(!line.contains("never-print-this-caller"));
     }
 
     #[test]

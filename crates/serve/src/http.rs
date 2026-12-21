@@ -1431,7 +1431,15 @@ fn enqueue_prepared(
         drop(tx);
         return Ok((job, rx));
     }
-    ctx.queue.lock().unwrap().push_back(QueuedGenReq {
+    let mut pending = ctx.queue.lock().unwrap();
+    #[cfg(feature = "vulkan")]
+    let trial = model::qwen4_gpu::TrialTrace::start(ctx.is_qwen4 && prepared.mm.is_none()
+        && std::env::var("LUNATIC_TRIAL_TRACE").as_deref() == Ok("1"));
+    #[cfg(feature = "vulkan")]
+    if let Some(t) = trial { t.emit("enqueue", format_args!("prompt={}", prepared.ids.len())); }
+    pending.push_back(QueuedGenReq {
+        #[cfg(feature = "vulkan")]
+        trial,
         ids: prepared.ids,
         mm: prepared.mm,
         prediction_tokens: prepared.prediction_tokens,
@@ -1449,6 +1457,7 @@ fn enqueue_prepared(
         first_cached: None,
         slice: None,
     });
+    drop(pending);
     if ctx
         .worker_active
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)

@@ -787,6 +787,34 @@ impl std::fmt::Display for Yielded {
 }
 impl std::error::Error for Yielded {}
 
+/// Local, opt-in timing for a single queued turn across all its segments.
+/// Never use an address, caller label, input or answer as the correlation key.
+#[derive(Clone, Copy)]
+pub struct TrialTrace {
+    seq: u64,
+    start: std::time::Instant,
+}
+
+impl TrialTrace {
+    pub fn start(enabled: bool) -> Option<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        enabled.then(|| Self {
+            seq: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            start: std::time::Instant::now(),
+        })
+    }
+
+    pub fn id(self) -> u64 { self.seq }
+
+    pub fn line(self, event: &'static str, data: std::fmt::Arguments<'_>) -> String {
+        format!("lunatic: trial seq={} us={} {event} {data}", self.seq, self.start.elapsed().as_micros())
+    }
+
+    pub fn emit(self, event: &'static str, data: std::fmt::Arguments<'_>) {
+        eprintln!("{}", self.line(event, data));
+    }
+}
+
 /// Lists the prompts waiting in the server's queue (multimodal ones left out); consulted at prefill chunk ends.
 pub type YieldProbe = std::sync::Arc<dyn Fn() -> Vec<Vec<u32>> + Send + Sync>;
 
@@ -1074,6 +1102,7 @@ pub struct Qwen4Gpu {
     scratch_ple_in: Vec<f32>,
     cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     yield_probe: Option<YieldProbe>,
+    pub trial: Option<TrialTrace>,
     /// Prefill yields taken, and yields skipped because the save wasn't acknowledged (logged by the server).
     pub yields_taken: u64,
     pub yields_unacked: u64,
@@ -2870,6 +2899,7 @@ impl Qwen4Gpu {
             scratch_ple_in: Vec::with_capacity(m_cap * ple_dim),
             cancel_flag: None,
             yield_probe: None,
+            trial: None,
             yields_taken: 0,
             yields_unacked: 0,
             ple_io_secs: 0.0,
@@ -3734,7 +3764,11 @@ impl Qwen4Gpu {
     ) -> Result<usize> {
         self.clear_restored_exact();
         let best = self.best_prefix(prompt, need_mtp, allow_exact_state_only);
-        self.restore_best(gpu, prompt, need_mtp, best)
+        let restored = self.restore_best(gpu, prompt, need_mtp, best)?;
+        if let Some(t) = self.trial {
+            t.emit("restore", format_args!("pos={restored} prompt={}", prompt.len()));
+        }
+        Ok(restored)
     }
 
     fn best_prefix(&self, prompt: &[u32], need_mtp: bool, allow_exact_state_only: bool) -> Option<(usize, usize)> {
@@ -4470,13 +4504,22 @@ impl Qwen4Gpu {
             }
             // Prefill yield (DESIGN-interleave §7): only at a chunk end, before any token is emitted, and only with a
             // hard save acknowledgement; otherwise carry on. Resume restores exactly here, so chunk boundaries match.
-            if is_middle_chunk && self.should_yield(prompt.len() - off) {
+            let should_yield = is_middle_chunk && self.should_yield(prompt.len() - off);
+            if let Some(t) = self.trial {
+                t.emit("chunk", format_args!("pos={pos} remaining={} pinned={} banks={} can_park={} wants_yield={should_yield}",
+                    prompt.len() - off, self.pinned_bank_count(), self.attn_banks.len(), self.can_park()));
+            }
+            if should_yield {
                 match self.yield_save(gpu, with_mtp)? {
                     Some(at) => {
+                        if let Some(t) = self.trial { t.emit("save", format_args!("ack=true pos={at}")); }
                         self.yields_taken += 1;
                         return Err(Yielded { pos: at }.into());
                     }
-                    None => self.yields_unacked += 1,
+                    None => {
+                        if let Some(t) = self.trial { t.emit("save", format_args!("ack=false pos={pos}")); }
+                        self.yields_unacked += 1;
+                    }
                 }
             }
         }
