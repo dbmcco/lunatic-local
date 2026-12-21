@@ -271,7 +271,10 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                         let supported = if model.arch == "qwen4exp" && quant.name == "MXFP8" {
                             matches!(tp, 1 | 2)
                         } else if model.arch == "muse-glimmer" {
-                            tp == 1 || (quant.name == "Q4_K" && matches!(tp, 2 | 4))
+                            tp == 1
+                                || (quant.name == "Q4_K" && matches!(tp, 2 | 4))
+                                || (quant.name == "Q5_K_M" && target_id == "nvidia-blackwell" && matches!(tp, 2 | 4))
+                                || (quant.name == "NVFP4" && target_id == "nvidia-blackwell" && tp == 2)
                         } else {
                             tp == 1 || (model.supports_tp && tp != 4)
                         };
@@ -1361,8 +1364,14 @@ mod tests {
         let host = mock_cuda_pair("RTX 5060 Ti", 16.0, (12, 0), "nvidia-blackwell", 2);
         let entries = evaluate_fit(&host, &opts);
         let nv = entries.iter().find(|e| e.model.arch == "muse-glimmer" && e.quant.name == "NVFP4").unwrap();
-        assert_eq!(nv.tp, 1);
-        assert_eq!(nv.status, FitStatus::TooLarge);
+        assert_eq!(nv.tp, 2);
+        assert!(nv.status.runnable());
+        let q4k = entries.iter().find(|e| e.model.arch == "muse-glimmer" && e.quant.name == "Q4_K").unwrap();
+        assert_eq!(q4k.tp, 2);
+        assert!(q4k.status.runnable());
+        let q5k = entries.iter().find(|e| e.model.arch == "muse-glimmer" && e.quant.name == "Q5_K_M").unwrap();
+        assert_eq!(q5k.tp, 2);
+        assert!(q5k.status.runnable());
         let multi_slot = ProbeOptions { slots: 2, ..opts };
         assert!(!evaluate_fit(&host, &multi_slot).iter().any(|e| e.model.arch == "muse-glimmer"));
     }
@@ -1424,6 +1433,25 @@ mod tests {
         assert_eq!(qwen4_nvfp4.tp, 2);
         assert!(qwen4_nvfp4.status.runnable());
         assert!(qwen4_nvfp4.hint.contains("--tp 2"));
+    }
+
+    #[test]
+    fn dual_5060ti_unlocks_tp2_for_nemotron_lightning() {
+        let host = mock_cuda_pair("RTX 5060 Ti", 16.0, (12, 0), "nvidia-blackwell", 2);
+        let entries = evaluate_fit(&host, &ProbeOptions::default());
+        let q4m = entries
+            .iter()
+            .find(|e| e.model.id == "nemotron-35-lightning-30b-a3b" && e.quant.name == "Q4_K_M")
+            .expect("Nemotron-3.5-Lightning Q4_K_M should fit at TP=2 on 2x 16GB RTX 5060 Ti");
+        assert_eq!(q4m.tp, 2);
+        assert!(q4m.status.runnable());
+        assert!(q4m.hint.contains("--tp 2"));
+        let q40 = entries
+            .iter()
+            .find(|e| e.model.id == "nemotron-35-lightning-30b-a3b" && e.quant.name == "Q4_0")
+            .expect("Nemotron-3.5-Lightning Q4_0 should fit at TP=2");
+        assert_eq!(q40.tp, 2);
+        assert!(q40.status.runnable());
     }
 
     #[test]
