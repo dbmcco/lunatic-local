@@ -2,6 +2,25 @@
 
 **The short edit finished in 6.55 s instead of 26.19 s; the long read took 49.07 s instead of 43.12 s.** One matched cold collision per setting, not a general speed estimate. The first version improved only time to first content. No change to the regular server binary, launch settings or gateway.
 
+## Verification • 21 Dec 2026, 15:02–15:09 ET (UTC-05:00)
+
+**The editor kept its history. It still waited too long behind a reader.** One fresh process per condition, tracing on throughout, same GPU, weights, loopback endpoint, eight banks, slices of 16, SJF. Only the editor was batch class. Compare 0c0d115 (0) with 85de9c1 (1), not the older policy baseline. [CSV](metal.csv) rows prefixed `verify/`. First content and completion below are worst **scheduled arrival → event**, including any delay sending; the CSV's first and done columns start at actual send. Seconds, one observation per workload, not throughput estimates.
+
+| Run (in order) | Mode | Chat first | Edit first | Edit done | Reader done | Edit cached tokens |
+|---|---|---:|---:|---:|---:|---|
+| short0 | prefill | 0.81 | 3.25 | 3.31 | — | 1361 / 0 / 0 |
+| short1 | prefill | 0.80 | 1.42 | 1.48 | — | 1361 / 1400 / 1449 |
+| mixed1 | prefill | 2.33 | 7.78 | 10.30 | 33.82 | 1361 / 1400 / 1449 |
+| mixed0 | prefill | 2.37 | 10.59 | 13.60 | 40.75 | 1361 / 0 / 1449 |
+| batch1 | batch | 30.67 | 33.95 | 34.02 | 34.71 | 1361 / 1400 / 1449 |
+
+- **Correctness:** 58/63 correct. Every workload exited 1 on the first edit, with the same extra backticks as the historical standalone control. All 63 digests matched that control by owner/turn. None missed, timed out or aborted. No passing reference inferred. Trace overhead and run-to-run variation are uncontrolled.
+- **Cache:** mixed1 saved the 24k reader six times. After the last restore at 12,301, client usage correctly showed zero cached at entry. mixed0 wrongly showed 12,301. The candidate's stream counts agreed with the completion logs and initial restores, including priming. Mixed1 kept the editor on bank 0 with prompt ends 1400, 1445, 1490 despite slice extensions. Second input reused 1400; the fixed history does not contain the model's backticks. Third reused 1449. This supports the fix; it does not isolate every earlier eviction.
+- **Outstanding wait:** mixed1's first edit had a 3.59 s gap. Its third edit was sent 4.93 s late behind earlier turns and took another 5.38 s to finish. Reporting only 2.85 s from send to first text would hide that delay.
+- **Shared opening (separate diagnostic):** start the control's 24k reader. After its 13-token chunk enqueue a second copy with 7896 filler words (8000 tokens). It restored the first save at 2061. On that restore submit the cold row-2 editor. Revoke the second caller after its acknowledged save at 4109. Both saves used bank 0. The trace recorded queued cancellation; the survivor restored 4109, saved and resumed at 6157, reached zero pinned banks and matched the standalone reader bytes. The edit and its repeat matched, reporting 0 then 1113 cached. This checks compatible extension, not all eviction or cancellation races.
+- **Formatting (separate diagnostic):** after the editor prime, run the original first edit, then append the explicit plain-text instruction, then instead remove inline backticks from the original question. All three restored 1361 tokens. The original returned 12 bytes; each alternative returned the required 10 bytes exactly. One sequential probe, not a passing concurrent control. The new `--plain-edit` option reproduces the explicit variant without relaxing grading or mixing references. Repeat control, short and mixed with this option and a new reference path on fresh servers before rollout.
+- **After the live run:** the cancellation exposed an inaccurate “before it ran” message. b243ee6 distinguishes never-started, partially read and partially written requests. 7f673dc adds the separate fixture. Neither change was in the measured binaries. The original service was restored, not upgraded; see main's PLAN-prod-cutover.md §25.
+
 ## Metal run • 21 Dec 2026
 
 Apple M3 Max, 30 GPU cores, 96 GiB, Metal 4. I drained 8099 and saved the openings before each exclusive window. Fresh 18099 process per condition, GPU guard enabled, same Qwen4-35B-A3B Mix-31G, context 131072, eight banks, SJF, 16-token decode slices, MTP exact verification, safe math, reasoning off. Synthetic fixtures only. Editor in the batch list; reader and chats interactive. This exposes the conflict, not necessarily the original callers' classes.
