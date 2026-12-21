@@ -6,7 +6,23 @@ The first question is whether a new long read stalls three warm conversations an
 
 Use an isolated instance, never the serving port or production target, with the same Qwen4 weights, 131072 context, eight banks, 16-token decode slices, batch read preemption and no competing GPU load. Match the remaining flags in ../caller-identity/HANDOFF.md §2. Banks hold prompts; one GPU operation runs at a time. Record version, hardware and flags. No automatic route to another model. Compare current scheduling first, then repeat after a scheduling change with the same fixtures. Test gateway behavior separately.
 
-0. First reproduce [the observed collision](baseline.md). Start a fresh ~35.4k-token synthetic read; at +18.5 s submit a ~1,113-token edit with no cached prefix. Repeat with that edit primed, and run both edits alone. Record actual uncached lengths and whether the read had finished by arrival. If the warm prefix was evicted, record a cache miss, not a warm result. Use the same budgets, isolation and repeats below.
+## First test the cheaper alternative
+
+Compare the current batch setting with the existing relative prefill setting on the same build. Do not change the chunk schedule. Use the four rows in overlaps.csv as synthetic input sizes and arrival offsets; they are wall-clock estimates, not proof of remaining tokens. For each, try a cold and primed edit. Swap the two queue classes in both directions and include equal-class controls. Do not assume the historic classes. Check that changing only labels does not silently change the prefix or work measured.
+
+At each safe boundary record a local per-request sequence number, elapsed time, actual remaining work, bank availability, save acknowledgement, next selection, first content, resume position, and completion or cancellation. No request text. Compare the two-job runs to the same edit alone. Expect delay to track the next boundary plus save/restore and isolated edit work, not the rest of the document. If the long read already finished, a save was impossible, or the edit was not yet queued, the run cannot prove the handoff. If it saved for the edit and immediately chose itself instead, reject that policy. Recheck progress with repeated arrivals and with a disconnect.
+
+If the existing mode passes across classes without breaking streaming, progress or parity, no replacement scheduler is needed. If it fails, change only the decision proved wrong, then repeat. See [the design](../shared-model/essence.md).
+
+### What the current picker already tells us
+
+A CPU-only check on ab61e59 exercised the actual `slice::pick_ready`, `first_interactive` and `pick_next` functions in the order used by `pop_next` (SJF on, no overdue or held requests). The hypothetical queue was [edit, just parked reader], both before first content, with [each observed edit length, 20,000] uncached tokens. Every edit exceeded the 1,024 ready cutoff, but every edit plus the default 1,024 relative margin was smaller than the reader's remainder. Those are two different comparisons.
+
+Of four lengths × four class assignments, all four cases with a batch edit and interactive reader picked the long reader again. The other 12 picked the edit. This isolates an ordering conflict, not a historical diagnosis: no engine, save or real delay was simulated. The live trial must establish whether the checkpoint was actually possible and whether the choice persists once re-estimated.
+
+## Fixtures
+
+0. Example from [the observed collisions](baseline.md). Start a fresh ~35.4k-token synthetic read; at +18.5 s submit a ~1,113-token edit with no cached prefix. Repeat with that edit primed, and run both edits alone. Record actual uncached lengths and whether the read had finished by arrival. If the warm prefix was evicted, record a cache miss, not a warm result. Use the same budgets, isolation and repeats below.
 1. Prepare three synthetic chats with different instructions, 2k, 4k and 12k tokens of background and distinct facts to recall. Give the editor a ~1.4k stable prefix and a short change request. Ask for one exact replacement line. Check each chat's own fact and absence of the other fixtures' unique markers; check the line without executing it. A fact check is not a judgment on conversational quality.
 2. Generate a ~24k-token synthetic meeting with one decision and one reversal. Require the final owner and date. No real data. No 80k load at first: its cold read alone may exceed the gateway deadline. A synthetic inbox can later replace the meeting with the same input budget.
 3. Run five standalone controls, then the four short owners together, then the four with the reader. Start every condition from equivalent empty caches, prime only the short prefixes needed, and record priming separately. Use the same fixed inputs, greedy settings and caps throughout. Repeat three times, alternating control and mixed order. Do not let a previous run prime the transcript.
