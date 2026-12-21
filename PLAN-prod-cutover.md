@@ -261,3 +261,24 @@ callers. Three windows in a row have been my measurements, and the next one will
 on 8099. **The gate that matters is not a clock, it is the first quiet 24 h.** Nothing to prune and nothing to roll
 back; the lane is healthy on the prod binary.
 
+
+## 19. 21 Dec 06:52 ET (UTC-05:00) - prod is now upstream v0.6.0 + the port + decode slices, on Braydon's word
+
+- Braydon, 21 Dec morning: "do the ports get everything working merged and into production. Restart services as you
+  need to." Done: `port/v0600` = the v0.5.11 port + `feat/decode-slice` + upstream v0.6.0 (six conflict hunks, the
+  gemv_kq single-block fast path stays off for exact parity). Merged here (d304e24) and `main` moved to it.
+- Suite on `port/v0600` with the lane live: `cargo test --workspace --locked --features metal --no-fail-fast`,
+  exit 0, **140 suites, 455 passed, 0 failed, 59 ignored**, including
+  `qwen4_multislot_branching_periodic_anchors_exact_retry_and_mtp_parity` and the Flint flake.
+- The lane restarted at **06:52:05 ET** (pid 75033) on `lunatic/target/release/lunatic-local` 0.6.0 with prod's
+  flags plus `LUNATIC_DECODE_SLICE=16`. Three 400-token greedy answers are byte-identical between the old and the new
+  binary. Rollback is `runs/lunatic/serve_default.sh v0510` (the old binary, kept as
+  `target/release/lunatic-local.pre-v060`). The `slice` variant is gone; `.worktrees/slice` and `.worktrees/v060` are
+  merged and no longer serve anything.
+- **Soak: a new clock from 06:52:05 ET on 21 Dec, for a new binary.** S6c as written was a soak of the v0.5.10
+  build, which no longer serves; treat sections 15-18's gates as closed without a result.
+- **Speed cannot be judged right now.** `com.avery.image-eval` (image-eval-driver.sh, started 04:10 ET) is running
+  ComfyUI on port 8188 on the same GPU. With it running, both the old and the new binary read at 200-280 tok/s and
+  write at 5-11 tok/s, against about 800 and 60-80 when the GPU is free (measured 20 Dec evening). This is the same
+  cause as the 18 Dec slowdown (`com.avery.p1stock`), and it is what the 322-391 tok/s readings in sections 16-18
+  were measuring. Not stopped: it is not mine.
