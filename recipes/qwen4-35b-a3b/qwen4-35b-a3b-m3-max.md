@@ -128,7 +128,7 @@ cargo test -p model --test qwen4_q4km qwen4_parked_generation_resumes_in_segment
   running continuous multi-sequence batch decode.
 - **Decode slices are turn-taking, not batching:** with `LUNATIC_DECODE_SLICE=16`, total throughput is unchanged;
   what changes is that every cached request starts and keeps streaming. A paused answer holds one history bank until
-  it resumes, and at most `slots - 3` answers are paused at once (one more request then runs to completion). A
+  it resumes, and at most `slots - 2` answers are paused at once (one more request then runs to completion). A
   request still reading a long uncached prompt is not preempted and nobody steps aside for it or for an image
   request. Each request still logs one `done` line (preceded by `sliced ... slices=N`), and
   `LUNATIC_QUEUE_MAX_WAIT_SECS` still promotes a request that has waited too long to start.
