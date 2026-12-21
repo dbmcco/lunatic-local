@@ -2,6 +2,24 @@
 
 **The short edit finished in 6.55 s instead of 26.19 s; the long read took 49.07 s instead of 43.12 s.** One matched cold collision per setting, not a general speed estimate. The first version improved only time to first content. No change to the regular server binary, launch settings or gateway.
 
+## The 10.30 s edit • 21 Dec follow-up, offline
+
+The third edit in mixed1 was sent 4.93 s late because earlier edits were still running. Once sent it took 5.38 s to close. It wrote all four visible tokens, then the server let the reader run another 2048-token chunk before checking for the end of the answer. The reader had already received service but still had 13,747 tokens to read. It was taking the early handoff meant for first words.
+
+| Prior GPU trace | Reader position at writer pick | Visible tokens before / after pause | Pause until next pick | Pick to end |
+|---|---:|---:|---:|---:|
+| edit 1, seq 9 | 2061 | 4 / 2 | 3571 ms | 44 ms |
+| edit 2, seq 13 | 6157 | 4 / 0 | 2461 ms | 21 ms |
+| edit 3, seq 17 | 10253 | 4 / 0 | 2443 ms | 20 ms |
+
+Durations are differences of same-request trace timestamps. The first pause also contained the next chat wave. **These are measured waits on 85de9c1, not savings.** Removing one pause changes later arrivals and cache pressure.
+
+At fcee94d, in relative prefill + SJF only, a saved reader still above the existing readiness limit gets the regular handoff from a batch writer at a full slice (16 here). A ready or new unspoken interactive waiter still gets the early opportunity (4 here). No prediction of answer length. Replay of the three queue states failed on the old fourth-token decision, then passed for all three. The tests also check the full handoff, a competing arrival, cancellation, restored readiness and the previous policy. This does not bound the wait under continuous arrivals.
+
+At 9878b18, 153 Rust tests passed, three ignored; 39 client tests passed. The CPU-only serve configuration now also passes 75 overlapping tests. The release built, strict TypeScript and Metal/Vulkan checks passed and 128 workspace test binaries compiled. A separate timing regression (a75f49b) preserves intended offsets rather than adding and subtracting an absolute clock epoch; measured send and event times are not rounded.
+
+**Next isolated test:** run the original mixed trial against 85de9c1 with tracing and the same arrival schedule. Check each handoff against who was waiting, including normal reader progress. Separately run fresh control, short and mixed with `--plain-edit` and a new digest file. Compare scheduled-to-completion, chat gaps and reader completion with tracing off. No live measurement of the new slice rule yet.
+
 ## Verification • 21 Dec 2026, 15:02–15:09 ET (UTC-05:00)
 
 **The editor kept its history. It still waited too long behind a reader.** One fresh process per condition, tracing on throughout, same GPU, weights, loopback endpoint, eight banks, slices of 16, SJF. Only the editor was batch class. Compare 0c0d115 (0) with 85de9c1 (1), not the older policy baseline. [CSV](metal.csv) rows prefixed `verify/`. First content and completion below are worst **scheduled arrival → event**, including any delay sending; the CSV's first and done columns start at actual send. Seconds, one observation per workload, not throughput estimates.
