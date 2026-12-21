@@ -174,3 +174,9 @@ agent (Claude Code, herdr w69:pT) is working the root cause; this section is the
 
 **Rollback is on the table and stays there:** ex8v is the old binary and one tag switch away. The gate at 08:29 ET on
 21 Dec should not be treated as automatic until this is either fixed or the rollback is taken.
+
+**22:07 ET, third restart of the day.** The lane came back at 22:03:52 (pid 85083, same binary dated 19 Dec 22:06, same
+`ctx 131072 x 8` config), three minutes before this check. Restarts now: 08:27, 18:34 (524k measurement), 18:50 (back to
+prod), 22:03. Each one moves the gate, so **the gate is 22:05 ET on 21 Dec**, and it will keep moving while the lane is
+being restarted for measurements. Window 20:07-22:07 was healthy: 736 requests, 720 finished, 15 gone, 12 dropped, 0
+panics, decode median 79.4 tok/s.
