@@ -440,3 +440,16 @@ The health endpoint reports service start 14:17:49.279, PID 55424. Count 24 hour
 uninterrupted service no earlier than **22 Dec 14:17:49.279 ET (UTC-05:00)**, subject to
 the other S6c checks. No prune or cron change. The experimental scheduler is not deployed.
 Evidence: design/mixed-lane at 0c0d115, design/mixed-lane/results.md and metal.csv.
+
+## 25. 21 Dec 2026 — mixed-lane GPU verification and restart
+
+All times ET (UTC-05:00). After the go-ahead for live verification I drained the usual
+server, saved openings and stopped PID 55424 at 15:02:35. One exclusive window on 18099
+compared 0c0d115 and 85de9c1; these were not service crashes. The original main binary
+launched at 15:08:49 (server.log), health start **15:09:00.065**, PID 43844. The usual
+prod launch completed warm-up at 15:09:28; guard 44681, health OK, port 18099 closed.
+The synthetic capital check contained Tokyo but did not obey the one-word instruction.
+One 4,204-token request was logged dropped during warm-up at 15:09:22.095. No claims
+about callers unable to connect while stopped. No new binary, policy or cron deployed.
+Earliest continuous 24 hours: **22 Dec 2026 15:09:00.065 ET (UTC-05:00)**, subject
+to the other S6c checks. This supersedes section 24. Evidence on design/mixed-lane.
