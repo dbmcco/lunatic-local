@@ -1596,6 +1596,7 @@ fn enqueue_prepared(
         tx,
         agent: REQUEST_AGENT.try_with(|a| a.clone()).unwrap_or_else(|_| "-".into()),
         slice: None,
+        park: None,
     });
     if ctx
         .worker_active

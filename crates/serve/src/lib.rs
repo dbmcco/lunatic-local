@@ -3341,6 +3341,9 @@ pub struct QueuedGenReq {
     pub agent: String,
     /// Set once the request has stepped aside mid-answer (`LUNATIC_DECODE_SLICE`): what its earlier segments did.
     pub slice: Option<slice::SliceCarry>,
+    /// The park this request owns while its answer is parked (`LUNATIC_DECODE_SLICE`): freed when it
+    /// resumes or its caller leaves. The pin lasts exactly as long as this lease is held.
+    pub park: Option<prefix_cache::ParkLease>,
 }
 
 /// Reserve complete KV ranges before dequeueing. Never skip an incompatible
@@ -4157,23 +4160,12 @@ pub fn drain_generation_queue(
             break;
         }
         if has_queued_mm || max_slots <= 1 || front_is_sampled_inkling || (q_len == 1 && !front_is_sampled_cuda) {
-            // A request whose caller left while its answer was parked gives its pin back, like one that runs now.
-            #[cfg(feature = "vulkan")]
-            if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
-                for r in queue.lock().unwrap().iter() {
-                    if r.slice.is_some() && (r.tx.is_closed() || r.cancel.load(std::sync::atomic::Ordering::Acquire)) {
-                        q4.release_park(&r.ids);
-                    }
-                }
-            }
             let Some(mut item) = pop_next(&eng, queue, queue_policy_sjf() && !has_queued_mm, &slice_cold) else { continue };
             // A parked request runs (or is dropped) now: its pin may go. Only a Qwen4 engine with room to park one
             // more answer lets this request step aside (`LUNATIC_DECODE_SLICE`).
             #[cfg(feature = "vulkan")]
             let can_park = if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
-                if item.slice.is_some() {
-                    q4.release_park(&item.ids);
-                }
+                item.park = None;
                 q4.can_park()
             } else {
                 false
@@ -4328,7 +4320,8 @@ pub fn drain_generation_queue(
                 let parked = match &mut eng.backend {
                     Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } => {
                         q4.set_cancel_flag(None);
-                        q4.park_turn_end().is_some()
+                        item.park = q4.park_turn_end();
+                        item.park.is_some()
                     }
                     _ => false,
                 };
@@ -4818,6 +4811,7 @@ mod queue_order_tests {
             tx,
             agent: agent.into(),
             slice: None,
+            park: None,
         };
         (r, rx)
     }
@@ -4838,6 +4832,26 @@ mod queue_order_tests {
         let batch = take_translation_batch(&mut q, 3, 38);
         assert_eq!(batch.iter().map(|r| r.agent.as_str()).collect::<Vec<_>>(), ["a", "b"]);
         assert_eq!(q[0].agent, "c");
+    }
+
+    #[test]
+    fn pruning_drops_only_the_departing_writers_claims() {
+        let (mut survivor, _rx) = req("survivor", 16);
+        let (mut twin, closed) = req("twin", 16);
+        let (mut nested, _open) = req("nested", 24);
+        let mut shared = prefix_cache::ParkPin::default();
+        let mut longer = prefix_cache::ParkPin::default();
+        survivor.park = Some(shared.pin());
+        twin.park = Some(shared.pin());
+        nested.park = Some(longer.pin());
+        drop(closed);
+        nested.cancel.store(true, std::sync::atomic::Ordering::Release);
+        let mut q = [survivor, twin, nested].into();
+        assert_eq!(prune_gone(&mut q).len(), 2);
+        assert!(!longer.held());
+        assert!(shared.held());
+        q.clear();
+        assert!(!shared.held());
     }
 
     #[test]
