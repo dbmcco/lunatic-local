@@ -743,6 +743,40 @@ fn qwen4_parked_generation_resumes_in_segments_identically_to_one_run() -> Resul
     Ok(())
 }
 
+/// A retention tier is not the size of the working set. A third and fourth
+/// opening still fit, even if the first two bases cannot be displaced by batch.
+#[test]
+fn qwen4_four_warm_bases_survive_the_two_pinned_base_budget() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_four_bases")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 2, None, false, None, 8)?;
+    eng.set_prefill_chunk_cap(Some(64));
+    let bases: Vec<Vec<u32>> = (0..4u32)
+        .map(|a| (0..79u32).map(|i| (i * 7 + a * 13 + 1) % 120).collect())
+        .collect();
+    for (i, base) in bases.iter().enumerate() {
+        eng.set_request_batch(i == 3);
+        eng.set_prompt_hints(prefix_cache::PromptHints {
+            base_end: Some(base.len()),
+            session_key: Some(i as u64),
+            ..Default::default()
+        });
+        let mut prompt = base.clone();
+        prompt.extend([1; 19]);
+        let hit = eng.restore_prefix_or_reset(&gpu, &prompt, false)?;
+        eng.generate_stream(&gpu, &prompt[hit..], 1, None, &mut |_| true)?;
+    }
+    let hits: Vec<_> = bases.iter().map(|base| {
+        let mut fork = base.clone();
+        fork.extend([2; 19]);
+        eng.reusable_prefix_len_with_mtp(&fork, false)
+    }).collect();
+    assert_eq!(hits, vec![79; 4], "resident bases lost while slots were still free");
+    Ok(())
+}
+
 #[test]
 fn qwen4_eight_agents_keep_branch_anchors_through_interleaved_rounds() -> Result<()> {
     let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());

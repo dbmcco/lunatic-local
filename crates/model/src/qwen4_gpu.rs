@@ -3615,6 +3615,31 @@ impl Qwen4Gpu {
         &self.last_prefix_report
     }
 
+    fn max_pinned_bases(&self) -> usize {
+        if self.prefix_slots.len() >= 6 {
+            2
+        } else if self.prefix_slots.len() >= 2 {
+            1
+        } else {
+            0
+        }
+    }
+
+    // Protection is scarce even while storage is plentiful. An extra opening
+    // that fits in an unused slot remains a normal, evictable structural anchor.
+    fn mid_anchor_kind(&self, kind: prefix_cache::AnchorKind) -> prefix_cache::AnchorKind {
+        use prefix_cache::AnchorKind;
+        if kind == AnchorKind::PinnedBase && self.banked()
+            && self.prefix_slots.iter().any(|s| s.tokens.is_empty() && !s.pin.held())
+            && self.prefix_slots.iter().filter(|s| !s.tokens.is_empty() && s.kind == AnchorKind::PinnedBase).count()
+                >= self.max_pinned_bases()
+        {
+            AnchorKind::Structural
+        } else {
+            kind
+        }
+    }
+
     fn choose_anchor_slot(
         &mut self,
         target_bank: AnchorBank,
@@ -3631,13 +3656,7 @@ impl Qwen4Gpu {
         }) {
             return replaceable(&self.prefix_slots[i]).then_some(i);
         }
-        let max_pinned = if self.prefix_slots.len() >= 6 {
-            2
-        } else if self.prefix_slots.len() >= 2 {
-            1
-        } else {
-            0
-        };
+        let max_pinned = self.max_pinned_bases();
         if kind == AnchorKind::PinnedBase {
             if max_pinned == 0 {
                 return None;
@@ -3841,6 +3860,7 @@ impl Qwen4Gpu {
             AnchorBank::Unbanked
         };
         let session_key = self.prompt_hints.session_key;
+        let kind = self.mid_anchor_kind(kind);
         let Some(slot_idx) = self.choose_anchor_slot(target_bank, len, kind, session_key, None) else {
             return Ok(());
         };
