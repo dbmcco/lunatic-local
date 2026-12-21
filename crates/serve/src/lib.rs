@@ -2822,7 +2822,7 @@ pub struct QueuedGenReq {
     /// The caller (user-agent, or the `LUNATIC_AGENT_HEADER` header), for the `done` line.
     pub agent: String,
     /// Batch by class (LUNATIC_BATCH_AGENTS): a side call, an eval, a harness check. Batch never evicts an
-    /// interactive conversation anchor, and never goes first in the queue.
+    /// interactive conversation anchor. Relative prefill can still run a short batch read first.
     pub batch: bool,
     /// The prompt tokens already cached when this turn first ran. Kept across a prefill yield, so the done
     /// line reports the first segment rather than the resume restore.
@@ -3046,11 +3046,14 @@ pub fn pick_next_aged(
 
 /// Remove queued requests whose client left (disconnected, or its handler was dropped); returns each one's caller and
 /// prompt length for the `dropped` log line.
-fn prune_gone(q: &mut std::collections::VecDeque<QueuedGenReq>) -> Vec<(String, usize)> {
+fn prune_gone(q: &mut std::collections::VecDeque<QueuedGenReq>, mut release: impl FnMut(&[u32])) -> Vec<(String, usize)> {
     let mut gone = Vec::new();
     q.retain(|r| {
         let live = !r.tx.is_closed() && !r.cancel.load(std::sync::atomic::Ordering::Acquire);
         if !live {
+            if r.first_cached.is_some() || r.slice.is_some() {
+                release(&r.ids);
+            }
             gone.push((r.agent.clone(), r.ids.len()));
         }
         live
@@ -3087,16 +3090,44 @@ fn slice_waiters(
 /// or under `sjf` the one with the least uncached prefill (honoring `LUNATIC_QUEUE_MAX_WAIT_SECS` if set).
 /// Multimodal requests keep FIFO order when at the front and rank last behind text requests otherwise.
 fn pop_next(
-    eng: &Engine,
+    eng: &mut Engine,
     queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>,
     sjf: bool,
     cold: &Mutex<std::collections::HashSet<usize>>,
 ) -> Option<QueuedGenReq> {
     let mut q = queue.lock().unwrap();
-    for (agent, n) in prune_gone(&mut q) {
+    // Release and remove from the same snapshot. A separate scan could
+    // miss a disconnect between the pin check and the actual removal.
+    for (agent, n) in prune_gone(&mut q, |ids| {
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+            q4.release_park(ids);
+        }
+        #[cfg(not(feature = "vulkan"))]
+        let _ = ids;
+    }) {
         eprintln!("{}", dropped_line(unix_ms(), &agent, n));
     }
-    if slice::slice_tokens() > 0 {
+    #[cfg(feature = "vulkan")]
+    let relative = preempt_prefill() && matches!(&eng.backend, Backend::Vulkan { graph: ModelGraph::Qwen4(..), .. });
+    #[cfg(not(feature = "vulkan"))]
+    let relative = false;
+    pop_next_by(&mut q, cold, sjf, slice::slice_tokens() > 0, relative, queue_max_wait(), |ids| eng.uncached_tokens(ids))
+}
+
+fn pop_next_by(
+    q: &mut std::collections::VecDeque<QueuedGenReq>,
+    cold: &Mutex<std::collections::HashSet<usize>>,
+    sjf: bool,
+    sliced: bool,
+    relative: bool,
+    max_wait: Option<std::time::Duration>,
+    remaining: impl Fn(&[u32]) -> usize,
+) -> Option<QueuedGenReq> {
+    // A relative prefill can park for *any* shorter read. Let the same work
+    // comparison decide who runs, or class priority can undo the yield.
+    let by_work = relative && sjf && q.front().is_some_and(|r| r.mm.is_none());
+    if sliced || by_work {
         // Under decode slices the ready request that has waited longest goes next, so writers rotate; and the
         // writer learns here which waiters cannot speak soon, so it does not step aside for them again.
         // A writer that stepped aside is owed its turn: it is ready by construction (its answer so far is parked).
@@ -3105,7 +3136,7 @@ fn pop_next(
             .map(|r| match (&r.slice, &r.mm) {
                 (Some(_), _) => 0,
                 (None, Some(_)) => usize::MAX,
-                (None, None) => eng.uncached_tokens(&r.ids),
+                (None, None) => remaining(&r.ids),
             })
             .collect();
         let batch: Vec<bool> = q.iter().map(|r| r.batch).collect();
@@ -3117,7 +3148,26 @@ fn pop_next(
                 Some(_) => slice::Queued::Parked,
             })
             .collect();
-        let pick = slice::pick_ready(&batch, &uncached, &state);
+        let pick = if by_work {
+            // A failed park leaves live state that must be consumed first.
+            // Preserve writer rotation; among readers class breaks ties only.
+            state.iter().position(|s| *s == slice::Queued::Hold)
+                .or_else(|| max_wait.and_then(|limit| q.iter().position(|r| r.enqueued_at.elapsed() >= limit)))
+                .or_else(|| {
+                    if state.contains(&slice::Queued::Parked) {
+                        slice::pick_ready(&batch, &uncached, &state)
+                    } else {
+                        None
+                    }
+                })
+                // A parked batch writer can have yielded to a cold interactive
+                // reader. Its synthetic zero cost must not win back that turn.
+                .or_else(|| (0..q.len())
+                    .filter(|&i| state[i] == slice::Queued::New)
+                    .min_by_key(|&i| (uncached[i], batch[i])))
+        } else {
+            slice::pick_ready(&batch, &uncached, &state)
+        };
         *cold.lock().unwrap() = q
             .iter()
             .zip(&uncached)
@@ -3145,14 +3195,27 @@ fn pop_next(
     let now = std::time::Instant::now();
     let uncached: Vec<usize> = q
         .iter()
-        .map(|r| if r.mm.is_some() { usize::MAX } else { eng.uncached_tokens(&r.ids) })
+        .map(|r| if r.mm.is_some() { usize::MAX } else { remaining(&r.ids) })
         .collect();
     let waited: Vec<std::time::Duration> = q
         .iter()
         .map(|r| now.saturating_duration_since(r.enqueued_at))
         .collect();
-    let i = pick_next_aged(&uncached, &waited, queue_max_wait())?;
+    let i = pick_next_aged(&uncached, &waited, max_wait)?;
     q.remove(i)
+}
+
+fn requeue_progress(
+    queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>,
+    mut item: QueuedGenReq,
+    relative: bool,
+) {
+    // Promotion measures waiting since the last real chunk or slice, not
+    // request latency (measured at HTTP intake). Never reset on a mere pick.
+    if relative {
+        item.enqueued_at = std::time::Instant::now();
+    }
+    queue.lock().unwrap().push_back(item);
 }
 
 /// Drain `queue` continuously:
@@ -3286,18 +3349,7 @@ pub fn drain_generation_queue(
             break;
         }
         if front_is_mm || max_slots <= 1 || (q_len == 1 && !front_is_sampled_cuda) {
-            // A request that left while parked gives its pin back, like one that runs now (below).
-            #[cfg(feature = "vulkan")]
-            if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
-                for r in queue.lock().unwrap().iter() {
-                    if (r.slice.is_some() || r.first_cached.is_some())
-                        && (r.tx.is_closed() || r.cancel.load(std::sync::atomic::Ordering::Acquire))
-                    {
-                        q4.release_park(&r.ids);
-                    }
-                }
-            }
-            let Some(mut item) = pop_next(&eng, queue, queue_policy_sjf() && !front_is_mm, &slice_cold) else { continue };
+            let Some(mut item) = pop_next(&mut eng, queue, queue_policy_sjf() && !front_is_mm, &slice_cold) else { continue };
             // A parked request runs (or is dropped) now: its yield point may go. Only a Qwen4 engine with room to
             // park one more can let this request step aside.
             #[cfg(feature = "vulkan")]
@@ -3472,9 +3524,15 @@ pub fn drain_generation_queue(
                     }
                 }
                 if been_gone {
+                    // The save already pinned a prefix, but this request
+                    // will never reach either release path in the queue.
+                    #[cfg(feature = "vulkan")]
+                    if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+                        q4.release_park(&item.ids);
+                    }
                     eprintln!("{}", dropped_line(unix_ms(), &item.agent, item.ids.len()));
                 } else {
-                    queue.lock().unwrap().push_back(item);
+                    requeue_progress(queue, item, preempt_prefill());
                 }
                 continue;
             }
@@ -3512,7 +3570,7 @@ pub fn drain_generation_queue(
                 if let Some((_, seed)) = item.sample.as_mut() {
                     *seed = seed.wrapping_add(1);
                 }
-                queue.lock().unwrap().push_back(item);
+                requeue_progress(queue, item, preempt_prefill());
                 continue;
             }
             let cached = res.as_ref().map(|(_, c)| *c).unwrap_or(0);
@@ -3883,9 +3941,153 @@ mod queue_order_tests {
         drop(rb); // b's client disconnected
         c.cancel.store(true, std::sync::atomic::Ordering::Release); // c's handler was dropped
         let mut q: std::collections::VecDeque<QueuedGenReq> = [a, b, c].into_iter().collect();
-        assert_eq!(prune_gone(&mut q), vec![("summarizer".to_string(), 900), ("checker".to_string(), 30)]);
+        assert_eq!(prune_gone(&mut q, |_| {}), vec![("summarizer".to_string(), 900), ("checker".to_string(), 30)]);
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].agent, "chat-a");
+    }
+
+    // CPU-only replay of the real dispatch path. The shorter job is in front
+    // of a reader which just saved its progress and went to the back.
+    fn dispatch(q: &mut std::collections::VecDeque<QueuedGenReq>, sliced: bool, relative: bool) -> String {
+        prune_gone(q, |_| {});
+        super::pop_next_by(
+            q, &std::sync::Mutex::default(), true, sliced, relative, Some(Duration::from_secs(180)),
+            |ids| ids.len(),
+        ).unwrap().agent
+    }
+
+    #[test]
+    fn relative_prefill_does_not_immediately_reselect_the_yielding_reader() {
+        for n in [1109, 1113, 1121, 1112, 15] {
+            for (short_batch, long_batch) in [(true, false), (false, true), (true, true), (false, false)] {
+                for sliced in [true, false] {
+                    let (mut short, _s) = req("edit", n);
+                    let (mut long, _l) = req("reader", 20_000);
+                    long.first_cached = Some(0);
+                    short.batch = short_batch;
+                    long.batch = long_batch;
+                    let mut q = [short, long].into();
+                    assert_eq!(dispatch(&mut q, sliced, true), "edit", "n={n}, sliced={sliced}");
+                    assert_eq!(dispatch(&mut q, sliced, true), "reader");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn class_first_remains_the_default_and_breaks_equal_work_ties_in_relative_mode() {
+        for (relative, n) in [(false, 20_000), (true, 15)] {
+            let (mut short, _s) = req("batch", 15);
+            short.batch = true;
+            let (long, _l) = req("interactive", n);
+            assert_eq!(dispatch(&mut [short, long].into(), true, relative), "interactive");
+        }
+    }
+
+    #[test]
+    fn an_overdue_reader_gets_a_turn_even_when_a_new_prompt_is_ready() {
+        let (short, _s) = req("edit", 15);
+        let (mut long, _l) = req("reader", 20_000);
+        long.enqueued_at -= Duration::from_secs(181);
+        long.batch = true;
+        assert_eq!(dispatch(&mut [short, long].into(), true, true), "reader");
+    }
+
+    #[test]
+    fn a_cancelled_short_turn_cannot_win_a_saved_readers_turn() {
+        let (short, s) = req("gone", 15);
+        let (long, _l) = req("reader", 20_000);
+        drop(s);
+        assert_eq!(dispatch(&mut [short, long].into(), true, true), "reader");
+    }
+
+    #[test]
+    fn a_live_writer_that_could_not_be_parked_beats_even_an_overdue_read() {
+        let (mut writer, _w) = req("writer", 5);
+        writer.slice = Some(super::slice::SliceCarry {
+            prompt_len: 3, started: writer.enqueued_at, first_ms: Some(1), written: 2, slices: 1, hold: true,
+        });
+        let (mut reader, _r) = req("reader", 20_000);
+        reader.enqueued_at -= Duration::from_secs(181);
+        assert_eq!(dispatch(&mut [reader, writer].into(), true, true), "writer");
+    }
+
+    #[test]
+    fn a_batch_writer_cannot_win_back_every_slice_from_a_cold_interactive_waiter() {
+        // steps_aside explicitly yields here, even though the edit is not ready.
+        let (mut writer, _w) = req("writer", 4096);
+        writer.batch = true;
+        writer.slice = Some(super::slice::SliceCarry {
+            prompt_len: 4092, started: writer.enqueued_at, first_ms: Some(1), written: 4, slices: 1, hold: false,
+        });
+        let (edit, _e) = req("edit", 1113);
+        assert_eq!(dispatch(&mut [edit, writer].into(), true, true), "edit");
+    }
+
+    #[test]
+    fn five_specialists_share_the_queue_and_a_parked_writer_gets_a_turn() {
+        let (mut reader, _r) = req("reader", 20_000);
+        let (mut edit, _e) = req("edit", 1113);
+        let (a, _a) = req("a", 5);
+        let (b, _b) = req("b", 7);
+        let (mut c, _c) = req("c", 4000);
+        reader.first_cached = Some(0);
+        edit.batch = true;
+        c.slice = Some(super::slice::SliceCarry {
+            prompt_len: 3984, started: c.enqueued_at, first_ms: Some(1), written: 16, slices: 1, hold: false,
+        });
+        let mut q = [a, b, c, edit, reader].into();
+        let order: Vec<_> = (0..5).map(|_| dispatch(&mut q, true, true)).collect();
+        assert_eq!(order, ["a", "b", "c", "edit", "reader"]);
+    }
+
+    #[test]
+    fn a_later_image_cannot_cancel_a_text_handoff() {
+        let (mut edit, _e) = req("edit", 1113);
+        let (mut image, _i) = req("image", 1);
+        let (reader, _r) = req("reader", 20_000);
+        edit.batch = true;
+        image.mm = Some(("image".into(), vec![]));
+        assert_eq!(dispatch(&mut [edit, reader, image].into(), true, true), "edit");
+    }
+
+    #[test]
+    fn recheck_restorable_work_not_original_prompt_length() {
+        let (mut edit, _e) = req("edit", 1113);
+        let (reader, _r) = req("reader", 35_441);
+        edit.batch = true;
+        let mut q = [edit, reader].into();
+        let winner = super::pop_next_by(
+            &mut q, &std::sync::Mutex::default(), true, true, true, None,
+            |ids| if ids.len() == 35_441 { 42 } else { ids.len() },
+        ).unwrap();
+        assert_eq!(winner.agent, "reader");
+    }
+
+    #[test]
+    fn a_reader_that_just_made_progress_is_not_still_overdue() {
+        let (mut edit, _e) = req("edit", 1113);
+        let (mut reader, _r) = req("reader", 20_000);
+        edit.batch = true;
+        reader.enqueued_at -= Duration::from_secs(181);
+        let queue = std::sync::Mutex::new([edit].into());
+        super::requeue_progress(&queue, reader, true);
+        assert_eq!(dispatch(&mut queue.into_inner().unwrap(), true, true), "edit");
+    }
+
+    #[test]
+    fn pruning_releases_only_parked_departures_in_the_same_pass() {
+        let (mut parked, parked_rx) = req("parked", 20);
+        parked.first_cached = Some(0);
+        let (fresh, fresh_rx) = req("fresh", 10);
+        let (mut live, _live_rx) = req("live", 30);
+        live.first_cached = Some(2);
+        drop((parked_rx, fresh_rx));
+        let mut q = [parked, fresh, live].into();
+        let mut released = vec![];
+        prune_gone(&mut q, |ids| released.push(ids.len()));
+        assert_eq!(released, [20]);
+        assert_eq!(q[0].agent, "live");
     }
 
     #[test]
