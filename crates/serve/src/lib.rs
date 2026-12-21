@@ -2807,6 +2807,9 @@ fn exit_if_device_lost(e: &anyhow::Error) {
 pub struct QueuedGenReq {
     #[cfg(feature = "vulkan")]
     pub trial: Option<model::qwen4_gpu::TrialTrace>,
+    /// One claim on the checkpoint until this turn runs or leaves the queue.
+    #[cfg(feature = "vulkan")]
+    pub park: Option<model::qwen4_gpu::ParkLease>,
     pub ids: Vec<u32>,
     /// Optional multimodal prompt: `(rendered_prompt_with_sentinels, raw_image_bytes_list)`.
     pub mm: Option<(String, Vec<Vec<u8>>)>,
@@ -3048,16 +3051,13 @@ pub fn pick_next_aged(
 
 /// Remove queued requests whose client left (disconnected, or its handler was dropped); returns each one's caller and
 /// prompt length for the `dropped` log line.
-fn prune_gone(q: &mut std::collections::VecDeque<QueuedGenReq>, mut release: impl FnMut(&[u32])) -> Vec<(String, usize)> {
+fn prune_gone(q: &mut std::collections::VecDeque<QueuedGenReq>) -> Vec<(String, usize)> {
     let mut gone = Vec::new();
     q.retain(|r| {
         let live = !r.tx.is_closed() && !r.cancel.load(std::sync::atomic::Ordering::Acquire);
         if !live {
             #[cfg(feature = "vulkan")]
             if let Some(t) = r.trial { t.emit("cancel", format_args!("queued=true")); }
-            if r.first_cached.is_some() || r.slice.is_some() {
-                release(&r.ids);
-            }
             gone.push((r.agent.clone(), r.ids.len()));
         }
         live
@@ -3100,16 +3100,8 @@ fn pop_next(
     cold: &Mutex<std::collections::HashSet<usize>>,
 ) -> Option<QueuedGenReq> {
     let mut q = queue.lock().unwrap();
-    // Release and remove from the same snapshot. A separate scan could
-    // miss a disconnect between the pin check and the actual removal.
-    for (agent, n) in prune_gone(&mut q, |ids| {
-        #[cfg(feature = "vulkan")]
-        if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
-            q4.release_park(ids);
-        }
-        #[cfg(not(feature = "vulkan"))]
-        let _ = ids;
-    }) {
+    // Dropping a departed turn releases only its own checkpoint claim.
+    for (agent, n) in prune_gone(&mut q) {
         eprintln!("{}", dropped_line(unix_ms(), &agent, n));
     }
     #[cfg(feature = "vulkan")]
@@ -3368,7 +3360,7 @@ pub fn drain_generation_queue(
             // park one more can let this request step aside.
             #[cfg(feature = "vulkan")]
             let can_park = if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
-                q4.release_park(&item.ids);
+                item.park = None;
                 q4.can_park()
             } else {
                 false
@@ -3540,29 +3532,19 @@ pub fn drain_generation_queue(
                 q4.set_cancel_flag(None);
             }
             let been_gone = tx.is_closed() || cancel.load(std::sync::atomic::Ordering::Acquire);
-            let yielded = matches!(&res, Err(e) if e.downcast_ref::<model::qwen4_gpu::Yielded>().is_some());
-            if yielded {
-                if let Err(ref e) = res {
-                    if let Some(y) = e.downcast_ref::<model::qwen4_gpu::Yielded>() {
-                        eprintln!(
-                            "lunatic: prefill yielded at {} of {} tokens{}",
-                            y.pos,
-                            item.ids.len(),
-                            if been_gone { ", caller gone" } else { "; re-queued" }
-                        );
-                    }
-                }
+            #[cfg(feature = "vulkan")]
+            if let Some(y) = res.as_ref().err().and_then(|e| e.downcast_ref::<model::qwen4_gpu::Yielded>()) {
+                eprintln!(
+                    "lunatic: prefill yielded at {} of {} tokens{}",
+                    y.pos,
+                    item.ids.len(),
+                    if been_gone { ", caller gone" } else { "; re-queued" }
+                );
                 if been_gone {
-                    #[cfg(feature = "vulkan")]
                     if let Some(t) = trace { t.emit("cancel", format_args!("after_save=true")); }
-                    // The save already pinned a prefix, but this request
-                    // will never reach either release path in the queue.
-                    #[cfg(feature = "vulkan")]
-                    if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
-                        q4.release_park(&item.ids);
-                    }
                     eprintln!("{}", dropped_line(unix_ms(), &item.agent, item.ids.len()));
                 } else {
+                    item.park = Some(y.lease.clone());
                     requeue_progress(queue, item, preempt_prefill());
                 }
                 continue;
@@ -3578,7 +3560,10 @@ pub fn drain_generation_queue(
                 // back on while its live state is still in place.
                 #[cfg(feature = "vulkan")]
                 let parked = match &mut eng.backend {
-                    Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } => q4.park_turn_end().is_some(),
+                    Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } => {
+                        item.park = q4.park_turn_end();
+                        item.park.is_some()
+                    }
                     _ => false,
                 };
                 #[cfg(not(feature = "vulkan"))]
@@ -3934,6 +3919,8 @@ mod queue_order_tests {
         let r = QueuedGenReq {
             #[cfg(feature = "vulkan")]
             trial: None,
+            #[cfg(feature = "vulkan")]
+            park: None,
             ids: vec![1; n],
             mm: None,
             prediction_tokens: None,
@@ -3980,7 +3967,7 @@ mod queue_order_tests {
         drop(rb); // b's client disconnected
         c.cancel.store(true, std::sync::atomic::Ordering::Release); // c's handler was dropped
         let mut q: std::collections::VecDeque<QueuedGenReq> = [a, b, c].into_iter().collect();
-        assert_eq!(prune_gone(&mut q, |_| {}), vec![("summarizer".to_string(), 900), ("checker".to_string(), 30)]);
+        assert_eq!(prune_gone(&mut q), vec![("summarizer".to_string(), 900), ("checker".to_string(), 30)]);
         assert_eq!(q.len(), 1);
         assert_eq!(q[0].agent, "chat-a");
     }
@@ -3988,7 +3975,7 @@ mod queue_order_tests {
     // CPU-only replay of the real dispatch path. The shorter job is in front
     // of a reader which just saved its progress and went to the back.
     fn dispatch(q: &mut std::collections::VecDeque<QueuedGenReq>, sliced: bool, relative: bool) -> String {
-        prune_gone(q, |_| {});
+        prune_gone(q);
         super::pop_next_by(
             q, &std::sync::Mutex::default(), true, sliced, relative, Some(Duration::from_secs(180)),
             |ids| ids.len(),
@@ -4138,19 +4125,41 @@ mod queue_order_tests {
         assert_eq!(dispatch(&mut queue.into_inner().unwrap(), true, true), "edit");
     }
 
+    #[cfg(feature = "vulkan")]
     #[test]
     fn pruning_releases_only_parked_departures_in_the_same_pass() {
         let (mut parked, parked_rx) = req("parked", 20);
-        parked.first_cached = Some(0);
         let (fresh, fresh_rx) = req("fresh", 10);
         let (mut live, _live_rx) = req("live", 30);
-        live.first_cached = Some(2);
+        parked.park = Some(Arc::new(()));
+        live.park = Some(Arc::new(()));
+        let departing = Arc::downgrade(parked.park.as_ref().unwrap());
+        let waiting = Arc::downgrade(live.park.as_ref().unwrap());
         drop((parked_rx, fresh_rx));
         let mut q = [parked, fresh, live].into();
-        let mut released = vec![];
-        prune_gone(&mut q, |ids| released.push(ids.len()));
-        assert_eq!(released, [20]);
+        assert_eq!(prune_gone(&mut q).len(), 2);
         assert_eq!(q[0].agent, "live");
+        assert_eq!(departing.strong_count(), 0);
+        assert_eq!(waiting.strong_count(), 1);
+        drop(q);
+        assert_eq!(waiting.strong_count(), 0);
+    }
+
+    #[cfg(feature = "vulkan")]
+    #[test]
+    fn cancellation_of_a_shared_prompt_drops_just_one_checkpoint_claim() {
+        let (mut a, _a) = req("a", 30);
+        let (mut b, _b) = req("b", 30);
+        let shared = Arc::new(());
+        let pin = Arc::downgrade(&shared);
+        a.park = Some(shared.clone());
+        b.park = Some(shared);
+        a.cancel.store(true, std::sync::atomic::Ordering::Release);
+        let mut q = [a, b].into();
+        assert_eq!(prune_gone(&mut q).len(), 1);
+        assert_eq!(pin.strong_count(), 1);
+        assert_eq!(dispatch(&mut q, true, true), "b");
+        assert_eq!(pin.strong_count(), 0);
     }
 
     #[cfg(feature = "vulkan")]

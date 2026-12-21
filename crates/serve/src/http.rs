@@ -1440,6 +1440,8 @@ fn enqueue_prepared(
     pending.push_back(QueuedGenReq {
         #[cfg(feature = "vulkan")]
         trial,
+        #[cfg(feature = "vulkan")]
+        park: None,
         ids: prepared.ids,
         mm: prepared.mm,
         prediction_tokens: prepared.prediction_tokens,
