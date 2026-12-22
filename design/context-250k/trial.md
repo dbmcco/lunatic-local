@@ -48,3 +48,24 @@ Exit 1 = wrong text; 2 = trial error, including bad usage or drift; 3 = incomple
 Not ready for live use. Same healthy process (1797908400305; 677 whole minutes up at check), 131072 × 8. After the latest 8099 start banner, five worker panics at crates/tokenizer/src/lib.rs:1210:48, each splitting at byte 15904 inside a character (server.log lines 60717–60739). These are five events, not necessarily five distinct inputs. The 08:07 wake reported zero. A full day of uptime would not establish a fault-free day. Separately, 205 disconnects, 118 with zero generated tokens; no attribution to the panics.
 
 Production hash still starts 9850a5f9; trial hash matches above. Trial includes fbbb231; reran tokenizer tests (13 passed, 2 ignored) and CPU prepare (250000 exact, offsets unchanged). No model inference. No trial listener, no current handover; the dated approval file is stale and concerns 131k only. Coordinate exclusive access and durable rollback before hardware tests. Validate the tokenizer repair at the current size first; do not promote on uptime alone.
+
+## 22 Dec 2026 — exclusive Metal trial: 120k passed, 250k disconnected
+
+All times ET (UTC-05:00). The 09:30 direction superseded the previous soak. After verifying idle and saving the openings, the operator held the supervisor and stopped production at 09:35:02. Evidence: local `target/trial-1222-0930/` (operator.log, samples, A/B/C server logs, JSONL and error files, utf8.jsonl). No rerun. Candidate SHA-256 as above, one fresh process per case, eight slots, vision, loopback 18099. This tests the direct synthetic path, not Pi or the gateway.
+
+| Case | Window / input | Fresh / repeat / corrected first content (ms) | Short probes during read: median / worst first, worst gap / close (ms) | Result |
+|---|---|---|---|---|
+| A mixed | 131072 / 120000 | 177685 / 67 / 94841 | 1586 / 2534, 236 / 2827 | 31/31 exact |
+| B mixed | 262144 / 120000 | 151068 / 54 / 77960 | 1284 / 2235, 220 / 2530 | 31/31 exact |
+| C solo | 262144 / 250000 | No first content | — | Transport error; exit 2 |
+| D mixed | 262144 / 250000 | — | — | Not run after C |
+
+A and B each restored 0 / 120000 / 59405 reader tokens (486 short of the shared correction prefix). All seven short histories had full hits before, during and after each read. All seven during-read probes started before first content and completed before the long terminal in the server log. Warm controls took at most 7 / 5 ms to first content, so concurrent reading still cost seconds. One run each, not a speedup claim. A separate multibyte fixture on A streamed 2 output tokens for 1024 input without a panic.
+
+C: server reported 250000 prompt tokens, zero cached, no first token, gen=0, gone=1, total_ms=301543. The client recorded transport failure on the fresh read at 09:50:21. No repeat, correction, recall verdict or mixed 250k evidence. No panic in A–C. No new swapouts; swap used 7373.94 → 7365.94 MiB. No sampled WindowServer U state. Minimum free percentages 33 / 30 / 31; sampled peak process RSS 44.18 / 45.75 / 42.11 GiB (not total GPU allocation).
+
+The timing is consistent with a client idle timeout, not proof of one. The installed Node Undici 8.12.4 defaults to 300000 ms for headers and body; the outer trial timer was 900000 ms. Both fetch and stream-read errors collapse to transport (`scripts/lane-checks/stream-provider.ts:153–156,233–236`). Before another hardware window, isolate that behavior with a local delayed stream and capture the failing phase and underlying error code. Do not change production deadlines on this evidence.
+
+Production restarted at 09:50:36.682 with the original binary (SHA-256 prefix 9850a5f9), including the known tokenizer risk. Launcher exited 0 at 09:51:06, four warm requests reported success. Its exact answer check was false: the probe generated five tokens but the expected text was not verified. At 09:51:21 the supervisor had exited with health still up. By 09:52:06 the new log showed nine completed generations with output and no disconnect, three disconnects, one drop and no panic. These counts do not establish answer quality.
+
+09:53:22: supervisor run count 2, last exit 0, idle. Same health start, single production process on 8099, expected model, vision and guard, 131072 × 8, trial port closed. The previous soak check was retired. No promotion.
