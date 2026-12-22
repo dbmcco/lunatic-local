@@ -624,3 +624,30 @@ cold reference next. The first differing numerical operation and impact on close
 All twelve 479-token writers yielded and resumed; writer and interrupt digests identical.
 Six per build: median send-to-close 7.276 -> 6.241 s (cold n=2 per build 7.411 -> 7.003;
 warm n=4 per build 6.702 -> 6.210). The earlier slowdown did not repeat; no speed guarantee.
+
+## 31. 21 Dec 2026 — text decisions and queued-history retention live
+
+All times ET (UTC-05:00). Quiet drain **19:49:34** after checking independent generation
+balance, recent decisions, idle socket, CPU, GPU clients and guard. Start line **19:49:40**;
+health start **19:49:51.446** (1797900591446). Earliest uninterrupted 24 hours **22 Dec
+19:49:51.446** subject to the other checks. Not a soak pass. Refusals while down are not counted.
+The launcher kept the pre-stop export when the second save found no listener. READY, smoke answer,
+four openings warmed by 19:50:25. PID 4209, guard 6061; 18099 closed. Same model, context
+131072, eight slots, existing prod launcher. No client, gateway or deadline change.
+
+- Main 4020afd merges e937296. Identical to the evaluated tree except this ledger. Merged checks:
+  206 selected tests (one ignored, two live cases filtered), 105 portable, 39 lane tests,
+  dual-backend check and diff check passed. Hardware evidence in §§29–30. Local cutover evidence
+  under .worktrees/ctx-warm/target/deploy-1947/. Installed the exact evaluated executable at
+  target/release/lunatic-local, SHA-256 9850a5f9d678369239e2fc44e207d0f6a9fd4a9eb9fc3953e45dc8b486690ceb.
+  For rollback, drain and save openings, stop, atomically restore the verified copy from
+  target/rollback-pre-queued-residency/release/lunatic-local (SHA-256
+  fb76941a85aff6ddb52c1290e2a5f891c616e90ccfe80a147dfded186b252250), launch prod; verify
+  health, guard and warming. The v060 option is an older build, not this immediate predecessor.
+- Two live probes at 19:50:40–41: SystemOne choice 200 correct in 550.2 ms, predicate 200
+  correct in 962.8 ms; queue 324.5/743.4 ms. Both had terminal lines. Count decision served
+  and dropped lines separately from generation. At 19:51:01, all 41 other served decisions
+  logged ok=1 gone=0. Two generation clients left without an answer (4027 and 4828 ms wall,
+  the second dropped after prefill progress). Cause not established. No claim of a deadline fix.
+- Upstream checkpoint ownership PR #146 is already open, both platform builds green. No
+  duplicate or local scheduler publication. The confidence difference in §30 remains open.
