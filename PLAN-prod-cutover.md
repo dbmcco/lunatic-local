@@ -815,3 +815,31 @@ output combined. Not eight simultaneous GPU executions. No production change: /v
   Check retrieval, first-token time, largest streaming gap, caller losses, swap growth and memory under churn.
   Check the client too: add_pi_provider.py contains 131072; verify actual routing before changing declarations.
   Do not advertise more than the server accepts. Retain 131072 × 8 for rollback. No window armed by this note.
+
+## 38. 22 Dec 10:07 ET (UTC-05:00) - the panic is live and the fixed binary is on disk, staged, not started
+
+**New panics, same defect, and the 10 h run ended.** Window 08:07-10:07: 215 chat + 4 `/v1/systemone`, 204 done, 44
+`gone=1` (38 `python-httpx`, 4 `tessera-source`, 2 `tessera-card`), 4 requeues, 6 dropped, **5 panics**. Every one:
+
+```
+panicked at crates/tokenizer/src/lib.rs:1210:48:
+end byte index 15904 is not a char boundary; it is inside U+1F528 (a hammer emoji), bytes 15901..15905
+```
+
+Same site as §32, now on an emoji instead of a curly quote. The lane restarted at 09:50:25 (the 21 Dec 22:00 process
+reached **11 h 49 m**, the longest run since the cutover), and the restart did **not** rebuild: the installed executable
+was still the 21 Dec 17:40 build, which predates `fbbb231`.
+
+**The delta between what is deployed and what the fix needs is exactly one file.** `git diff --stat 4020afd..HEAD` is
+`crates/tokenizer/src/lib.rs` and this ledger, nothing else. So the binary that should be running is "the evaluated tree
+plus the tokenizer fix", and building `HEAD` gives precisely that.
+
+**Staged, not started, because the order is Braydon's:** `cargo build --release --locked --bin lunatic-local` completed at
+10:08 and replaced `target/release/lunatic-local` - SHA-256 `656d7b7a1511...`, `--version` reports 0.6.1. The running
+process (pid 85678, 18 m) holds the old inode and is untouched. **The next restart of any kind - the other session's
+next experiment, a launcher run, a reboot - will start the fixed binary and the panic class is gone.** No restart was
+issued by this wake.
+
+**What that means for the ledger:** from the next start line onward, a tokenizer panic is a regression, not a known
+defect, and the count should be zero.
+
