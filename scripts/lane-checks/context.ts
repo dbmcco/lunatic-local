@@ -8,10 +8,10 @@ import { streamProvider, loadTessera, type Fetch } from './stream-provider.ts'
 
 export const MODEL = 'Qwen4-35B-A3B-abliterated-Mix-31G'
 type Register = { size:number; positions:number[]; shared:number; first:string; changed:string }
-type Phase = 'control'|'fresh'|'during'|'after'|'repeat'|'correction'
+type Phase = 'prime'|'control'|'fresh'|'during'|'after'|'repeat'|'correction'
 type Row = {
   owner:string; phase:Phase; sent:number; firstMs:number; gapMs:number|null; totalMs:number
-  input:number; cached:number|null; output:number; exact:boolean; beforeFirst?:boolean
+  input:number; cached:number; output:number; exact:boolean; beforeFirst?:boolean
 }
 
 export function validateCase(ctx:number, size:number) {
@@ -44,12 +44,12 @@ export async function trial(book:Register, ctx:number, mode:'solo'|'mixed',
       const reply=await k.send(grant,owner,{messages:[{role:'user',content}],max_tokens:32})
       const r=lane.calls[index]
       const {input,output,cached}=r.usage
-      if(!input || !output || input+output>ctx || (owner==='reader' && input!==book.size))
-        throw Error('missing usage or prompt count drift: '+phase+' '+String(input))
+      if(!input || !output || cached===undefined || cached<0 || cached>input || input+output>ctx || (owner==='reader' && input!==book.size))
+        throw Error('invalid usage or prompt count drift: '+phase+' '+String(input))
       if(r.firstContentAt===null || r.doneAt===null || !r.events.length) throw Error('missing stream timing')
       const at=r.events[0].at
       const row:Row={owner,phase,sent:at-epoch,firstMs:r.firstContentAt-at,
-        gapMs:r.longestGapMs,totalMs:r.doneAt-at,input,output,cached:cached??null,exact:reply.text.trim()===expected}
+        gapMs:r.longestGapMs,totalMs:r.doneAt-at,input,output,cached,exact:reply.text.trim()===expected}
       rows.push(row)
       return row
     } catch(err) {
@@ -62,9 +62,14 @@ export async function trial(book:Register, ctx:number, mode:'solo'|'mixed',
       cancel()
     }
   }
-  const short=(owner:string,phase:Phase)=>ask(owner,phase,
-    owner+' register.\n'+Array.from({length:180},(_,j)=>owner+' entry '+j+' closed.').join('\n')+
-    '\nCopy exactly: The capital of Japan is Tokyo.', 'The capital of Japan is Tokyo.')
+  const short=(owner:string,phase:Phase)=>{
+    // Independent markers: returning one history to the wrong caller must be detectable.
+    const expected='The code for this desk is '+[153,814,352,663,247,915,478][owners.indexOf(owner)]+'.'
+    return ask(owner,phase,expected+'\n'+
+      Array.from({length:180},(_,j)=>owner+' entry '+j+' closed.').join('\n')+
+      '\nCopy only the first sentence exactly, including its period.',expected)
+  }
+  for(const owner of owners) report(await short(owner,'prime'))
   for(const owner of owners) report(await short(owner,'control'))
   const batch=[ask('reader','fresh',book.first,'739 641 823'), ...owners.map(async(owner,i)=>{
     await pause((i+1)*step,undefined,{signal:stop.signal})
@@ -84,6 +89,22 @@ export async function trial(book:Register, ctx:number, mode:'solo'|'mixed',
   return rows
 }
 
+// Distinguish missing experimental conditions from wrong answers. A shared
+// prefix is an upper bound, not a checkpoint guaranteed at every token.
+export function evidence(rows:Row[], book:Register, mode:'solo'|'mixed') {
+  const overlaps=rows.filter(r=>r.phase==='during' && r.beforeFirst).length
+  const repeatFull=rows.some(r=>r.phase==='repeat' && r.cached===book.size)
+  const correction=rows.find(r=>r.phase==='correction')!
+  const correctionUnrestored=book.shared-correction.cached
+  const shortFull=rows.filter(r=>r.phase==='after' && r.cached===r.input).length
+  const full=(phase:Phase)=>rows.filter(r=>r.phase===phase && r.cached===r.input).length
+  const controls=full('control'), during=full('during')
+  const mixedSeen=mode==='solo'||(overlaps===7 && controls===7 && during===7 && shortFull===7)
+  const complete=mixedSeen && repeatFull && correctionUnrestored>=0 && correction.cached>0
+  return {overlaps,controls,during,shortFull,repeatFull,correctionUnrestored,complete,
+    answersExact:rows.every(r=>r.exact)}
+}
+
 async function main() {
   const [mode,c,n,gguf,...extra]=process.argv.slice(2)
   if(!gguf||extra.length||!['prepare','solo','mixed'].includes(mode))
@@ -96,7 +117,10 @@ async function main() {
   console.log(JSON.stringify({mode,ctx,size,positions:book.positions,shared:book.shared}))
   if(mode==='prepare')return
   const rows=await trial(book,ctx,mode==='solo'?'solo':'mixed',{send:fetch,report:r=>console.log(JSON.stringify(r))})
-  if(rows.some(r=>!r.exact))process.exitCode=1
+  const result=evidence(rows,book,mode==='solo'?'solo':'mixed')
+  console.log(JSON.stringify(result))
+  if(!result.answersExact)process.exitCode=1
+  else if(!result.complete)process.exitCode=3
 }
 if(process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url))
   main().catch(e=>{console.error('context trial:',e.message);process.exitCode=2})

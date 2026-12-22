@@ -8,7 +8,7 @@ function fixture() {
     first: 'Jetty = 641', changed: 'Jetty = 285'}
 }
 
-function server(o: { drift?: number; stale?: boolean; cap?: number; missing?: boolean; hang?: boolean } = {}) {
+function server(o: { drift?: number; stale?: boolean; cap?: number; missing?: boolean; hang?: boolean; cross?:boolean; omitCached?:boolean; fast?:boolean } = {}) {
   const requests:string[] = []
   const send:Fetch = async (url, init) => {
     assert.equal(init.redirect, 'manual')
@@ -20,10 +20,11 @@ function server(o: { drift?: number; stale?: boolean; cap?: number; missing?: bo
     const long = message.includes('Jetty')
     requests.push(long ? message : 'short')
     if (o.hang) return new Promise((_,reject) => init.signal!.addEventListener('abort',()=>reject(new Error('cancelled'))))
-    if (long) await new Promise(r=>setTimeout(r,45))
-    const text = !long ? 'The capital of Japan is Tokyo.' : (o.stale || message.endsWith('641') ? '739 641 823' : '739 285 823')
+    if (long && !o.fast) await new Promise(r=>setTimeout(r,45))
+    const line = message.split('\n')[0]
+    const text = !long ? (o.cross ? 'The code for this desk is 153.' : line) : (o.stale || message.endsWith('641') ? '739 641 823' : '739 285 823')
     const usage = {prompt_tokens:long?250000+(o.drift??0):820, completion_tokens:5,
-      prompt_tokens_details:{cached_tokens:long?0:800}}
+      prompt_tokens_details:o.omitCached ? {} : {cached_tokens:long?0:800}}
     const lines = [{choices:[{delta:{content:text}}]}, ...(o.missing?[]:[{choices:[],usage}])]
     return new Response(lines.map(x=>'data: '+JSON.stringify(x)+'\n\n').join('')+'data: [DONE]\n\n',
       {headers:{'content-type':'text/event-stream'}})
@@ -62,9 +63,38 @@ test('a stale reply is distinct from a successful request; never print text',asy
 })
 test('mixed run measures seven actual overlaps, then revisits all histories',async()=>{
   const rows=await run(server(),'mixed')
-  assert.equal(rows.length,24)
+  assert.equal(rows.length,31)
+  assert.equal(rows.filter(r=>r.phase==="prime").length,7)
   assert.equal(new Set(rows.map(r=>r.owner)).size,8)
   assert.equal(rows.filter(r=>r.phase==='during'&&r.beforeFirst).length,7)
   assert.equal(rows.filter(r=>r.phase==='after'&&r.cached===800).length,7)
   assert.ok(rows.every(r=>r.exact))
+})
+test('one desk reply cannot stand in for seven; a fast reader does not prove overlap',async()=>{
+  const rows=await run(server({cross:true,fast:true}),'mixed')
+  assert.equal(rows.filter(r=>r.phase==='after'&&!r.exact).length,6)
+  assert.equal(rows.filter(r=>r.beforeFirst).length,0)
+})
+test('missing cache counts cannot be used to establish residency',async()=>{
+  await assert.rejects(run(server({omitCached:true})),/cache|usage/)
+})
+test('a completed run without seven overlaps or exact repeats is not evidence of both',async()=>{
+  const {evidence}=await import('./context.ts')
+  const rows=await run(server({fast:true}),'mixed')
+  const book=fixture()
+  const missed=evidence(rows,book,'mixed')
+  assert.equal(missed.overlaps,0)
+  assert.equal(missed.repeatFull,false)
+  assert.equal(missed.shortFull,0)
+  assert.equal(missed.complete,false)
+  for(const r of rows){
+    if (r.phase==='during') r.beforeFirst=true
+    if (r.phase==='repeat'||r.owner!=='reader') r.cached=r.input
+    if (r.phase==='correction') r.cached=book.shared-30
+  }
+  const ok=evidence(rows,book,'mixed')
+  assert.equal(ok.complete,true)
+  assert.equal(ok.correctionUnrestored,30)
+  rows.find(r=>r.phase==='correction')!.cached=book.shared+1
+  assert.equal(evidence(rows,book,'mixed').complete,false)
 })
