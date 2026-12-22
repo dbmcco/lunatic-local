@@ -55,3 +55,36 @@ have missed this: its last completed Lunatic call at the busy check was
 No handover, new trial process or supervisor change. Same production start,
 vision and guard, eight histories at 131072. No additional 250k evidence.
 A later gap between requests does not extend this maintenance window.
+
+## 18:26 ET (UTC-05:00) — 250k solo completed, exact-answer check failed
+
+The owner opened a new maintenance window. Production drained at 18:28:15;
+the isolated 0.6.2 server loaded at 18:28:40 (262144 × 8, vision, resident
+experts, elastic history off). All three 250000-token requests completed.
+
+| Case | Cached tokens | First content ms | Total ms | Output tokens | Exact |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Fresh | 0 | 333293 | 333494 | 13 | No |
+| Repeat | 250000 | 18 | 215 | 13 | No |
+| Middle correction | 122893 | 184116 | 184296 | 11 | Yes |
+
+The fresh stream survived the previous five-minute failure point. The repeat
+restored all tokens; the correction restored 1993 fewer than the shared prefix.
+The check compares trimmed text with the expected string. The aggregate record
+cannot distinguish a formatting mismatch from an incorrect value. At 18:37:21
+the client exited 1 for the two mismatches. No mixed or 500k test ran.
+
+No observed disconnect, panic, bank growth failure, swap growth or display
+stall. Minimum sampled system free: 43%. No Lunatic calls were recorded in
+the gateway journal between drain and production restart.
+
+Handback began at 18:37:22. Production start 18:37:46.294, launcher exit 0
+at 18:38:15 with the expected answer present and four warmups, zero failed.
+At 18:40:21 the supervisor had run twice, last exit 0. Same production start,
+one guarded 131072 × 8 server with vision, test listener closed. Production
+binary SHA-256 remained 656d7b7a151190dbecc25aef309bbc4dcb4454a259f41e483175b9a14687270d.
+At 18:40:29 a separate short Pi check via lunatic-gw answered correctly
+(HTTP 200, 525 ms). This verifies service recovery, not 250k through Pi.
+
+Evidence: target/maintenance-1222-1826/{resume.log,solo.jsonl,samples},
+aggregate server counters and read-only gateway calls journal.
