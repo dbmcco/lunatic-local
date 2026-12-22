@@ -730,3 +730,25 @@ rebuilt and restarted for other reasons every hour anyway, and the fix is one po
 
 **Wake by wake, the lane's own log is the only record of a failed request.** Nothing counts panics but a person reading.
 
+
+## 34. 22 Dec 00:07 ET (UTC-05:00) - first window with no panic, and a caller hanging up on answers it already had
+
+Wake check for 22:07-00:07: 460 chat + 115 `/v1/systemone`, 431 done, 49 `gone=1` (31 `python-httpx`, **16
+`tessera-card`**, 2 unnamed), 53 requeues, 30 dropped, 0 cancels, **0 panics** - the first window since 16:07 with none,
+which says the tokenizer defect tracks the arrival of dense card prompts rather than idling away. Decode median 67.2,
+prefill median 828. **No restart**: the 22:00 process is 2 h 07 m old, the longest stretch since 08:31.
+
+**`tessera-card` stopped finishing its reads.** 16 abandons, and every one had already been served:
+
+| prompt | cached | first_ms | gen | total_ms |
+|---|---|---|---|---|
+| 5,507 | 4,109 | 2,425 | 1 | 2,452 |
+| 5,508 | 5,493 | 301 | 1 | 329 |
+| 5,507 | 5,493 | 274 | 22 | 608 |
+| 5,509 | 5,493 | 253 | 31 | 603 |
+
+A ~600 ms answer on a warm prefix, and the caller is gone anyway. That is not the lane giving up, it is the writer
+hanging up - most likely its own deadline firing while it held a queue slot, or a duplicate-probe loop cancelling its
+siblings. It belongs to whoever owns that writer and I am not going to editorialise it into an engine fault. **Worth one
+look because a writer that discards finished answers pays for the prefill twice.**
+
