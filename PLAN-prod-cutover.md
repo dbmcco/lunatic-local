@@ -688,3 +688,20 @@ newline-followed-by-letter can fail with a panic**, and that is the one live def
 sits between request and done lines with no severity marker, so a soak that counts only `done` and `gone=1` reads green
 through five failed requests. Count panics explicitly - this window is why.
 
+
+## 33. 21 Dec 2026 — recovered the unavailable 8099 lane; launch job still needs repair
+
+All times ET (UTC-05:00). The 19:49 soak did NOT hold. Separate supervisor launches in
+server.log at 21:43:24, 21:46:18, 21:49:23, 21:52:18, 21:55:13 and 21:58:08. A successful startup check is insufficient. At 21:58:49 server PID 8321
+and supervisor PID 7636 shared PGID 7636. At 21:59:17 health still returned 200. The
+supervisor logged success and exited 21:59:18; at 21:59:19 PID 8321 was gone and HTTP
+refused. launchd.plist documents group cleanup at job exit; AbandonProcessGroup absent.
+Strong evidence, not a signal trace. Check the service after its launcher exits.
+
+No live process was interrupted. With listener and previous PID absent and supervisor idle,
+started the same serve_default.sh prod from its own session at 21:59:48. No edits to the job,
+launcher, model, weights or binary. READY, four warm completions, PID 20408 / guard 21993
+in PGID 19886; same health start 1797908400305 at 22:06. Earliest continuous day now
+**22 Dec 22:00:00.305** subject to all checks. This is a recovery, NOT a durable launchd fix.
+On the next cold start the loop can recur. Keep launcher and server lifetimes together.
+Section 32 tokenizer fix remains unshipped.
