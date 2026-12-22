@@ -843,3 +843,35 @@ issued by this wake.
 **What that means for the ledger:** from the next start line onward, a tokenizer panic is a regression, not a known
 defect, and the count should be zero.
 
+
+## 39. 22 Dec 18:07 ET (UTC-05:00) - the tokenizer fix is live and proved on production
+
+Window 16:07-18:07: 364 chat + 3 `/v1/systemone`, 336 done, 38 `gone=1` (all `python-httpx`), 25 requeues, 26 dropped,
+0 cancels, **0 panics**. Decode median 75.9, prefill median 852.
+
+**The lane restarted at 17:43:13 and picked up the staged binary.** pid 46647 runs
+`lunatic/target/release/lunatic-local`, the 10:08:53 build, and the file has not been recompiled since - the restart used
+what was on disk. So `fbbb231` is serving production now, shipped by somebody else's restart exactly as §38 said it
+would be, with no restart issued from this plan.
+
+**Proved, not assumed.** The trigger shape is a single regex span over 2 KB with no newline-followed-by-letter. Sent
+against the live lane:
+
+```
+3,610 bytes of U+201D (curly quotes, no newlines) answered in 0.3 s
+clean: no new panic
+```
+
+Before the fix that same shape panicked a worker at `lib.rs:1210`. Panic lines in the log: 11 before the restart, 11
+after.
+
+**Kept as a check, not a story.** `scripts/tokenizer_panic_probe.py` sends that shape and exits 2 if the log grows a
+panic line, so any future build can be asked the question in one command:
+
+```bash
+python3 scripts/tokenizer_panic_probe.py            # --port, --log optional
+```
+
+**Ledger note:** from 17:43:13 the panic count must stay at 11. If it moves, it is a regression, and the probe says so
+before a person has to read the log.
+
