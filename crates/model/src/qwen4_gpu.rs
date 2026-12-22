@@ -1217,6 +1217,7 @@ pub struct Qwen4Gpu {
     i_idx_pool: usize,
     kv_token_bytes: u64,
     attn_banks: Vec<AttentionBank>,
+    elastic_history: Option<ElasticHistory>,
     prefix_slots: Vec<PrefixSlot>,
     cache_tick: u64,
     live_bank_idx: Option<usize>,
@@ -1284,6 +1285,87 @@ fn check_metal_slots(slots: usize, used: u64, heap: u64, per_slot: u64) -> Resul
         bail!("Qwen4: --slots {slots} exceeds the working set ({fit} fit); reduce --slots or --ctx");
     }
     Ok(())
+}
+
+/// Accounting boundary for the resident-history experiment: only requested Metal buffer
+/// bytes are counted here, not process RSS. Metal's allocation counter is cumulative;
+/// credit only KV/pool pairs this engine actually replaced and dropped.
+#[derive(Default)]
+struct ElasticHistory {
+    retired: u64,
+}
+
+impl ElasticHistory {
+    fn peak(&self, allocated: u64, heap: u64, incoming: u64) -> Result<u64> {
+        let peak = allocated.checked_sub(self.retired)
+            .and_then(|live| live.checked_add(incoming))
+            .context("history byte accounting overflow")?;
+        if heap == 0 || peak > heap - heap.div_ceil(20) {
+            bail!("history replacement peak {peak} exceeds the working set (heap {heap})");
+        }
+        Ok(peak)
+    }
+
+    fn retire(&mut self, bytes: u64) {
+        // A peak was checked with this pair still live.
+        self.retired += bytes;
+    }
+}
+
+/// Pay for all initial banks and anchors, plus one full-depth bank growing
+/// beside its previous allocation. Do not let optional anchors consume that room.
+fn elastic_base(slots: usize, used: u64, heap: u64, initial: u64, full: u64) -> Result<u64> {
+    let extra = (slots as u64).checked_mul(initial)
+        .and_then(|n| n.checked_add(full))
+        .and_then(|n| n.checked_add(full))
+        .context("history reservation overflow")?;
+    ElasticHistory::default().peak(used, heap, extra)
+}
+
+fn resize_bank(elastic: bool, ctx: usize, old: usize, need: usize, preserve: usize) -> Option<usize> {
+    if need <= old && (!elastic || preserve != 0) {
+        return None;
+    }
+    let cap = grown_bank_capacity(need, ctx);
+    (need > old || cap < old).then_some(cap)
+}
+
+#[cfg(test)]
+mod elastic_history_tests {
+    use super::*;
+
+    #[test]
+    fn eight_small_banks_leave_room_for_old_and_new_deep_buffers() {
+        assert!(check_metal_slots(8, 500, 1000, 120).is_err());
+        assert_eq!(elastic_base(8, 500, 1000, 20, 100).unwrap(), 860);
+        assert!(elastic_base(8, 591, 1000, 20, 100).is_err());
+        assert!(elastic_base(8, 0, 0, 20, 100).is_err());
+        assert!(elastic_base(usize::MAX, 500, 1000, 20, 100).is_err());
+    }
+
+    #[test]
+    fn account_old_buffer_until_successful_publish_not_before() {
+        let mut budget = ElasticHistory::default();
+        assert_eq!(budget.peak(850, 1000, 100).unwrap(), 950);
+        assert!(budget.peak(850, 1000, 101).is_err());
+        assert!(budget.peak(850, 1000, 101).is_err()); // failed reservation earned no credit
+        budget.retire(80);
+        assert_eq!(budget.peak(950, 1000, 80).unwrap(), 950);
+        assert!(budget.peak(951, 1000, 80).is_err()); // other allocations count
+        assert!(budget.peak(79, 1000, 10).is_err());
+        assert!(budget.peak(u64::MAX, u64::MAX, 120).is_err());
+    }
+
+    #[test]
+    fn only_reclaim_obsolete_capacity_on_a_fresh_replacement() {
+        let ctx = 524288;
+        assert_eq!(resize_bank(true, ctx, ctx, 65536, 0), Some(73728));
+        assert_eq!(resize_bank(true, ctx, ctx, 65536, 12), None);
+        assert_eq!(resize_bank(false, ctx, ctx, 65536, 0), None);
+        assert_eq!(resize_bank(true, ctx, 4096, 1000, 0), None);
+        assert_eq!(resize_bank(true, ctx, 4096, 500000, 4096), Some(512000));
+        assert_eq!(resize_bank(false, ctx, 4096, 500000, 4096), Some(512000));
+    }
 }
 
 fn same_prompt_boundary(restored: usize, latest: usize) -> bool {
@@ -3416,16 +3498,34 @@ impl Qwen4Gpu {
             + (gdn_state_bytes + gdn_conv_bytes + ple_conv_bytes + hc_dim * 4) as u64
             + df2_snap_bytes.unwrap_or(0);
         let bank_bytes = keep[i_kv_cache].size + keep[i_idx_pool].size;
+        let elastic_history = if std::env::var("LUNATIC_ELASTIC_HISTORY").as_deref() == Ok("1") {
+            anyhow::ensure!(
+                cfg!(target_os = "macos") && slots > 1 && !is_moe_streaming && !full_banks(),
+                "elastic history requires explicit multiple Metal banks, resident experts and growable buffers"
+            );
+            Some(ElasticHistory::default())
+        } else {
+            None
+        };
         let mut attn_banks = Vec::new();
         let n_prefix_slots = if slots > 1 {
             let per_slot = bank_bytes + anchor_bytes;
             let used = gpu.allocated.load(std::sync::atomic::Ordering::Relaxed);
             let heap = gpu.device_local_heap_bytes();
-            check_metal_slots(slots, used, heap, per_slot)?;
-            attn_banks.reserve_exact(slots);
             let rows = (ctx as usize).next_multiple_of(4).max(64);
             let cap0 = initial_bank_capacity(rows);
             let (kv0, pool0) = bank_storage_bytes(keep[i_kv_cache].size, keep[i_idx_pool].size, rows, cap0);
+            let used_after_base = if elastic_history.is_some() {
+                // Charge both i_mtp_h (in anchor_bytes) and i_res_end.
+                let initial = kv0 + pool0 + anchor_bytes + (hc_dim * 4) as u64;
+                let reserved = elastic_base(slots, used, heap, initial, bank_bytes)?;
+                eprintln!("Qwen4: elastic history reserved={reserved} heap={heap} bank={bank_bytes}");
+                reserved
+            } else {
+                check_metal_slots(slots, used, heap, per_slot)?;
+                used.saturating_add(slots as u64 * per_slot)
+            };
+            attn_banks.reserve_exact(slots);
             for _ in 0..slots {
                 attn_banks.push(AttentionBank {
                     kv: gpu.alloc(kv0)?,
@@ -3441,7 +3541,6 @@ impl Qwen4Gpu {
             }
             // Allocate lightweight extra recurrent anchors (`~123 MiB` each in FP16 GDN, `0 B` extra KV!)
             // so conversations can branch from earlier turns or periodic 8K boundaries without re-prefilling!
-            let used_after_base = used.saturating_add(slots as u64 * per_slot);
             let soft_cap = heap.saturating_sub(heap / 10); // keep >=10% UMA headroom after bonus anchors
             let bonus_room = soft_cap.saturating_sub(used_after_base).min(BONUS_ANCHOR_CAP_BYTES);
             let bonus_anchors = if anchor_bytes > 0 {
@@ -3580,6 +3679,7 @@ impl Qwen4Gpu {
             i_idx_pool,
             kv_token_bytes: (2 * nkv * kv_head_u32 * 4) as u64,
             attn_banks,
+            elastic_history,
             prefix_slots,
             cache_tick: 0,
             live_bank_idx: None,
@@ -3980,13 +4080,17 @@ impl Qwen4Gpu {
     /// on an evicted/fresh bank), and publish at the same index only after the GPU copy succeeds.
     fn grow_bank(&mut self, gpu: &Gpu, bi: usize, need: usize, preserve_rows: usize) -> Result<()> {
         let old_cap = self.attn_banks[bi].cap;
-        if need <= old_cap {
-            return Ok(());
-        }
         let ctx = self.ctx_rows();
-        let new_cap = grown_bank_capacity(need, ctx);
+        let Some(new_cap) = resize_bank(self.elastic_history.is_some(), ctx, old_cap, need, preserve_rows) else {
+            return Ok(());
+        };
         let (kv_b, pool_b) =
             bank_storage_bytes(self.keep[self.i_kv_cache].size, self.keep[self.i_idx_pool].size, ctx, new_cap);
+        if let Some(budget) = &self.elastic_history {
+            let allocated = gpu.allocated.load(std::sync::atomic::Ordering::Relaxed);
+            let peak = budget.peak(allocated, gpu.device_local_heap_bytes(), kv_b + pool_b)?;
+            eprintln!("Qwen4: elastic resize bank={bi} old={old_cap} new={new_cap} peak={peak}");
+        }
         let kv = gpu.alloc(kv_b)?;
         let pool = gpu.alloc(pool_b)?;
         let rows = preserve_rows.min(self.attn_banks[bi].tokens.len()).min(old_cap);
@@ -4016,9 +4120,13 @@ impl Qwen4Gpu {
             gpu.run_items(&items, 1)?;
         }
         let b = &mut self.attn_banks[bi];
+        let old_bytes = b.kv.size + b.pool.size;
         b.kv = kv;
         b.pool = pool;
         b.cap = new_cap;
+        if let Some(budget) = &mut self.elastic_history {
+            budget.retire(old_bytes);
+        }
         Ok(())
     }
 
