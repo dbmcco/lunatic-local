@@ -96,8 +96,8 @@ fn main() -> Result<()> {
     let tok = tokenizer(&args.next().context("expected GGUF path")?)?;
     let size: usize = args.next().context("expected size")?.parse()?;
     ensure!(
-        matches!(size, 120000 | 250000) && args.next().is_none(),
-        "expected 120000 or 250000"
+        matches!(size, 120000 | 250000 | 500000) && args.next().is_none(),
+        "expected 120000, 250000 or 500000"
     );
     let a = build(&tok, size, false)?;
     let b = build(&tok, size, true)?;
@@ -134,7 +134,7 @@ mod tests {
     #[ignore = "needs QWEN_TEST_GGUF; CPU only"]
     fn counts_on_real_vocabulary() -> Result<()> {
         let tok = tokenizer(&std::env::var("QWEN_TEST_GGUF")?)?;
-        for size in [120_000, 250_000] {
+        for size in [120_000, 250_000, 500_000] {
             let a = build(&tok, size, false)?;
             let b = build(&tok, size, true)?;
             for case in [&a, &b] {
