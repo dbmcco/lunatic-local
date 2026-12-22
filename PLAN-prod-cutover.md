@@ -597,3 +597,30 @@ Writer hold precedence verified separately by unit test, not forced on the live 
   Follow-up still chose red, but confidence 0.972943 -> 0.990975. Check cold vs cached scores
   and repeat writer timing before broad rollout. This does not demonstrate a production percentile
   or resolve long caller deadlines. The candidate's decision timing is NOT on 8099.
+
+## 30. 21 Dec 2026 — repeated confidence and writer trials; production unchanged
+
+All times ET (UTC-05:00). Quiet drain 19:34:23; 8099 unavailable for the isolated comparison.
+Restart line 19:37:38, health start **19:37:49.414** (1797899869414). Earliest continuous
+24 hours **22 Dec 19:37:49.414** if uninterrupted; other checks still required. Restored by
+19:38:21, original §29 SHA-256, READY and answer, four openings warmed, PID 41886, guard 43125,
+18099 closed. No deployment. Local evidence: .worktrees/ctx-warm/target/eval-1932/.
+
+Four fresh Metal sessions (installed, e937296, e937296, installed). Same 17-step sequence,
+all returned answers and cache counts identical at corresponding steps. Of 40 identical
+single-question calls, all 20 cold calls chose red with confidence 0.990975 (p=0.999235);
+all 20 reusing 70 of 109 tokens chose red with 0.972943 (p=0.997285). Reversing the questions
+or priming with two different predicates on the same state produced the same warm result.
+An unrelated chat returned the next score to cold. The §29 comparison reproduced: production
+completed the 10004-token read before the decisions, leaving their prefix available for the
+follow-up; candidate completed the read after the decisions, leaving no hit. Single decision
+11657 -> 2172 ms, reader 11960 -> 12518 ms. Same answers, reader byte-identical.
+
+The split between one-pass scoring and restoring a shared prefix predates this scheduler.
+See crates/serve/src/decisions.rs:1895 and crates/model/src/qwen4_gpu.rs:5674,5725.
+The parity test in crates/model/tests/qwen4_q4km.rs:4056 primes BOTH paths. Compare a truly
+cold reference next. The first differing numerical operation and impact on close calls are unknown.
+
+All twelve 479-token writers yielded and resumed; writer and interrupt digests identical.
+Six per build: median send-to-close 7.276 -> 6.241 s (cold n=2 per build 7.411 -> 7.003;
+warm n=4 per build 6.702 -> 6.210). The earlier slowdown did not repeat; no speed guarantee.
