@@ -781,3 +781,18 @@ deadline is.
 **Still true and still unspent:** `fbbb231` fixes the panic and waits for the next rebuild, and the crontab still wakes
 this plan every two hours because nothing is pruned until a quiet day exists.
 
+
+## 36. 22 Dec 04:07 ET (UTC-05:00) - the quietest window yet; from here the wakes go to wake.log, not the plan
+
+02:07-04:07: **62 chat requests**, the quietest two hours since the cutover. 60 done, 9 `gone=1` (8 `python-httpx`, 1
+unnamed), **0 requeues**, 2 dropped, 0 cancels, **0 panics**. Decode median 70.8, prefill median 855. No restart - the 21
+Dec 22:00 process is **6 h 07 m** old.
+
+That is as close to a soak as this lane has been all day: no queue contention, nothing failing, both speed numbers at
+baseline. It is still not the 24 h the gate asks for, and the gate is 22 Dec 22:00 ET.
+
+**Editorial change, mine to make:** this plan has grown thirteen sections in a day, most of them two-hourly duplicates of
+a number that lives in `runs/lunatic/wake.log`. From here a wake appends **only to wake.log**, and adds a plan section
+only when something new is learned, decided or broken - a defect, a caller pattern, a gate change, a ship. A ledger that
+nobody can read is not a ledger, and the counts already have a home.
+
