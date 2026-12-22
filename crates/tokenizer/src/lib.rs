@@ -1172,9 +1172,9 @@ impl Tokenizer {
 
         let start_len = out.len();
 
-        // Parallel newline-boundary chunking for long single-regex spans (`PRE_QWEN35` / `PRE_GPT4O`):
-        // Splitting right after `\n` when the next byte is an ASCII letter (`a-zA-Z`) or `'#'` is 100%
-        // regex-boundary invariant because `[\r\n]+` / `[^\s\p{L}\p{N}]+[\r\n/]*` never consume a trailing letter or `'#'`!
+        // Parallel newline-boundary chunking for long single-regex spans (PRE_QWEN35 / PRE_GPT4O).
+        // parallel_splits owns both invariants: every offset is a UTF-8 char boundary and sits right
+        // after a newline the regex cannot consume, so the slices encode to the same ids as the whole span.
         let mut did_par = false;
         let par_ok = res.len() == 1
             && text.len() >= 2_048
@@ -1185,23 +1185,7 @@ impl Tokenizer {
                 .clamp(2, 32)
                 .min(text.len() / 1024);
             if n_thr >= 2 {
-                let bytes = text.as_bytes();
-                let mut splits = Vec::with_capacity(n_thr + 1);
-                splits.push(0usize);
-                for ti in 1..n_thr {
-                    let mut idx = (text.len() * ti) / n_thr;
-                    while idx + 1 < bytes.len() {
-                        if bytes[idx] == b'\n' && (bytes[idx + 1].is_ascii_alphabetic() || bytes[idx + 1] == b'#') {
-                            idx += 1;
-                            break;
-                        }
-                        idx += 1;
-                    }
-                    if idx > *splits.last().unwrap() && idx < bytes.len() {
-                        splits.push(idx);
-                    }
-                }
-                splits.push(bytes.len());
+                let splits = parallel_splits(text, n_thr);
                 if splits.len() >= 3 {
                     let parts: Result<Vec<Vec<u32>>> = std::thread::scope(|s| {
                         let handles: Vec<_> = splits
@@ -1458,9 +1442,86 @@ const fn build_extra_inv() -> [u8; 68] {
     t
 }
 
+
+/// Split points for parallel BPE of one long regex span.
+///
+/// A split is only taken right after a newline whose next byte is an ASCII letter or a hash, because
+/// both `[\r\n]+` and `[^\s\p{L}\p{N}]+[\r\n/]*` refuse to consume a trailing letter or hash, so a BPE
+/// merge can never span that point and encoding the slices separately equals encoding the whole span.
+///
+/// Every returned offset is a UTF-8 char boundary. A candidate that finds no such newline is dropped
+/// rather than used: an arbitrary byte offset can land inside a multi-byte character, and slicing the
+/// text there panics (end byte index N is not a char boundary). That was a live production panic on
+/// 21 Dec 2026 - long prompts with no newline-followed-by-letter, e.g. dense prose with curly quotes.
+fn parallel_splits(text: &str, n_thr: usize) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    let mut splits = Vec::with_capacity(n_thr + 1);
+    splits.push(0usize);
+    for ti in 1..n_thr {
+        let mut idx = (text.len() * ti) / n_thr;
+        let mut found = false;
+        while idx + 1 < bytes.len() {
+            if bytes[idx] == b'\n' && (bytes[idx + 1].is_ascii_alphabetic() || bytes[idx + 1] == b'#') {
+                idx += 1;
+                found = true;
+                break;
+            }
+            idx += 1;
+        }
+        if found && idx > *splits.last().unwrap() && idx < bytes.len() {
+            push_boundary(&mut splits, text, idx);
+        }
+    }
+    splits.push(bytes.len());
+    splits
+}
+
+/// Push a split only when it is a real char boundary, so a later edit cannot reintroduce the panic.
+fn push_boundary(splits: &mut Vec<usize>, text: &str, idx: usize) {
+    debug_assert!(text.is_char_boundary(idx), "split is not a char boundary");
+    if text.is_char_boundary(idx) && idx > *splits.last().unwrap() && idx < text.len() {
+        splits.push(idx);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_splits_never_land_inside_a_multibyte_char() {
+        // 1,000 curly quotes = 3,000 bytes, no newline anywhere: every naive split offset is mid-char.
+        let text = "\u{201d}".repeat(1_000);
+        assert!(text.len() >= 2_048);
+        for n in 2..=16 {
+            let s = parallel_splits(&text, n);
+            assert_eq!(s.first(), Some(&0));
+            assert_eq!(s.last(), Some(&text.len()));
+            for w in s.windows(2) {
+                assert!(s.iter().all(|i| text.is_char_boundary(*i)), "n={n} non-boundary split {s:?}");
+                assert!(w[0] < w[1], "n={n} splits not increasing: {s:?}");
+                let _ = &text[w[0]..w[1]]; // must not panic
+            }
+            assert_eq!(s.len(), 2, "no qualifying newline means no split, got {s:?}");
+        }
+    }
+
+    #[test]
+    fn parallel_splits_only_between_newline_and_letter() {
+        let mut text = String::new();
+        while text.len() < 8_192 {
+            text.push_str("the quick brown fox jumps over the lazy dog\nas it does every morning ");
+        }
+        for n in 2..=8 {
+            let s = parallel_splits(&text, n);
+            let b = text.as_bytes();
+            for &i in &s[1..s.len() - 1] {
+                assert!(text.is_char_boundary(i));
+                assert_eq!(b[i - 1], b'\n', "split {i} is not right after a newline");
+                assert!(b[i].is_ascii_alphabetic() || b[i] == b'#', "split {i} is not before a letter");
+            }
+        }
+    }
 
     #[test]
     fn qwen4_tiktoken_and_anti_injection_segments() -> Result<()> {
