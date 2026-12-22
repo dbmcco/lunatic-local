@@ -651,3 +651,40 @@ four openings warmed by 19:50:25. PID 4209, guard 6061; 18099 closed. Same model
   the second dropped after prefill progress). Cause not established. No claim of a deadline fix.
 - Upstream checkpoint ownership PR #146 is already open, both platform builds green. No
   duplicate or local scheduler publication. The confidence difference in §30 remains open.
+
+## 32. 21 Dec 20:07 ET (UTC-05:00) - five production panics from the parallel tokenizer; root-caused and fixed
+
+Wake check for 18:07-20:07: 563 chat + **174 `/v1/systemone`** requests (the new counter separates them, so the ratio
+from section 28 no longer reads as a fault), 541 done, 35 `gone=1` (34 `python-httpx`, one unnamed), 81 requeues, 18
+dropped, 0 cancels, health ok. Decode median **73.9**, prefill median **843**. Two starts, 19:37:38 and 19:49:40, both
+sections 29-31's work; gate **22 Dec 19:49:51.446 ET**.
+
+**Not clean. Five thread panics in the window, all the same one:**
+
+```
+thread 'tokio-rt-worker' panicked at crates/tokenizer/src/lib.rs:1210:48:
+end byte index 2684 is not a char boundary; it is inside '\u{201d}' (bytes 2682..2685 of string)
+```
+
+**Root cause.** `encode_plain` splits a long single-regex span across threads to tokenize in parallel. It walked a byte
+offset forward from `text.len() * ti / n_thr` looking for a newline followed by an ASCII letter, **and then pushed that
+offset even when it never found one**. On a long span with no such newline - dense prose with curly quotes, which is
+exactly what `tessera-card` sends - the offset sat inside a multi-byte character and `&text[w[0]..w[1]]` panicked. The
+worker thread died, the request failed, and the only trace was this line in the log.
+
+**Fix, `fbbb231` on `main` and `port/v0511`.** The split logic is now `parallel_splits(text, n_thr)`: a split exists only
+where the regex provably cannot split (right after a newline whose next byte is a letter or `'#'`), a candidate that
+finds no such newline is dropped instead of used, and `push_boundary` refuses any offset that is not a char boundary so a
+later edit cannot reintroduce this. Two unit tests, and they were checked the right way round: with the old logic pasted
+back, `parallel_splits_never_land_inside_a_multibyte_char` **fails** (`split is not a char boundary`); with the fix it
+passes. Tokenizer suite: 13 pass, 2 ignored (the model-on-disk ones).
+
+**Not shipped.** The installed executable is section 31's evaluated build (SHA-256 `9850a5f9...`), which predates
+`fbbb231`. Merging the tokenizer crate is a portable change but the running binary has to be rebuilt and the lane
+restarted, which is a soak decision and not mine to spend at this hour. Until then, **any prompt over 2 KB with no
+newline-followed-by-letter can fail with a panic**, and that is the one live defect on the lane.
+
+**One more thing the panic proves:** the lane's own log is the only place a failed request is visible here. A panic line
+sits between request and done lines with no severity marker, so a soak that counts only `done` and `gone=1` reads green
+through five failed requests. Count panics explicitly - this window is why.
+
