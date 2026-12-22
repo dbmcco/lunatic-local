@@ -34,7 +34,7 @@ fn usage() -> ! {
   lunatic-local probe [--ctx N] [--slots N] [--type llm|asr|tts] [--all] [--json]
   lunatic-local catalog [--hardware <id>] [--type llm|asr|tts] [--model <name>] [--all-quants] [--json]
   lunatic-local serve <model.gguf | ckpt_dir> [--host <ip>] [--port N] [--ctx N] [--slots N] [--reasoning-effort <level>] ...
-  lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--mode verbatim|clean] [--quant q4_1|...] [--device N|cpu]
+  lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--task transcribe|translate] [--mode verbatim|clean] [--quant q4_1|...] [--device N|cpu]
   lunatic-local speak <tts_model_dir> [<text>] [--out out.wav] [--voice <name>] [--ref-audio <wav>] [--lang auto|english|...] [--quant q8_0|f16] [--seed N] [--stdin-jsonl]
   lunatic-local info <model.gguf | nemochonk_dir> [--ctx N] [--slots N] [--tp 1|2|4]
   lunatic-local sidecar build <model.gguf> [--align N]
@@ -103,6 +103,20 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--leading-space-words") {
         // FIXME: Audit that the environment access only happens in single-threaded code.
         unsafe { std::env::set_var("LUNATIC_ASR_LEADING_SPACE_WORDS", "1") };
+    }
+    if let Some(ms) = flag_str("--moe-stream") {
+        unsafe { std::env::set_var("LUNATIC_MOE_STREAM", ms) };
+    }
+    if let Some(mc) = flag_opt("--moe-cache-mb") {
+        unsafe { std::env::set_var("LUNATIC_MOE_CACHE_MB", mc.to_string()) };
+    }
+    if let Some(cb) = flag_str("--moe-cache-bias") {
+        unsafe { std::env::set_var("LUNATIC_MOE_CACHE_BIAS", cb) };
+    }
+    if args.iter().any(|a| a == "--no-moe-profile") {
+        unsafe { std::env::set_var("LUNATIC_MOE_PROFILE", "off") };
+    } else if let Some(mp) = flag_str("--moe-profile") {
+        unsafe { std::env::set_var("LUNATIC_MOE_PROFILE", mp) };
     }
     let positional = lunatic_local::parse_positional(&args, lunatic_local::BOOL_FLAGS);
 
@@ -314,7 +328,21 @@ fn main() -> Result<()> {
                 }
             }
             if b.warn {
-                println!("  warning: over the soft limit; this may still load, but it may not");
+                if let Some(sb) = lunatic_local::budget::moe_streaming_budget(&g, &b, is_cuda) {
+                    if sb.fits_via_streaming {
+                        println!(
+                            "  moe-stream: runnable via NVMe expert streaming (pinned trunk {:.2} GiB + KV/state {:.2} GiB <= {:.2} GiB GPU heap; {:.2} GiB routed experts streamed via .moe.qsc + .moe.prof)",
+                            sb.pinned_trunk_gib,
+                            b.kv_gib + b.state_gib + b.fixed_gib,
+                            b.limit_gib,
+                            sb.routed_experts_gib
+                        );
+                    } else {
+                        println!("  warning: over the soft limit (even pinned MoE trunk {:.2} GiB + KV exceeds {:.2} GiB GPU heap)", sb.pinned_trunk_gib, b.limit_gib);
+                    }
+                } else {
+                    println!("  warning: over the soft limit; this may still load, but it may not");
+                }
             }
         }
         Some("bench") => {
@@ -412,6 +440,9 @@ fn main() -> Result<()> {
                 .with_context(|| format!("invalid --host IP address '{host_str}'"))?;
             let port = flag("--port", 8080);
             let bind_addr = std::net::SocketAddr::new(host_ip, port as u16);
+            let served_model_name = flag_str("--served-model-name")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
             {
                 let quant_opt = flag_str("--quant");
@@ -420,7 +451,8 @@ fn main() -> Result<()> {
                     let mode = flag_str("--mode").unwrap_or_else(|| "verbatim".into());
                     let max_tokens = flag("--max-tokens", 448) as usize;
                     let engine = lunatic_local::asr::load_engine(model_path, quant_opt.as_deref(), device.as_deref())?;
-                    return lunatic_local::asr_http::serve_asr_http(bind_addr, info.name, engine, mode, max_tokens);
+                    let name = served_model_name.unwrap_or(info.name);
+                    return lunatic_local::asr_http::serve_asr_http(bind_addr, name, engine, mode, max_tokens);
                 }
             }
             #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
@@ -439,7 +471,8 @@ fn main() -> Result<()> {
                             .transpose()?;
                         lunatic_tts::TtsEngine::load(model_path, quant_opt.as_deref(), device)?
                     };
-                    return lunatic_local::tts_http::serve_tts_http(bind_addr, info.name, engine);
+                    let name = served_model_name.unwrap_or(info.name);
+                    return lunatic_local::tts_http::serve_tts_http(bind_addr, name, engine);
                 }
             }
             let default_effort = flag_str("--reasoning-effort");
@@ -472,7 +505,7 @@ fn main() -> Result<()> {
             // loaded with drafting dead. Fixed there with saturating_add; the Metal path maps it explicitly in
             // serve/lib.rs. The measured-best depth is still under examination (load 12 on the box muddied it).
             let n_draft = if no_draft { 0 } else { n_draft_opt.unwrap_or(usize::MAX) };
-            let engine = {
+            let mut engine = {
                 if !model_path.is_dir() {
                     let g = gguf::Gguf::open(model_path)?;
                     if glimmer::matches(&g) {
@@ -480,7 +513,20 @@ fn main() -> Result<()> {
                         let path = draft.as_deref().map(Path::new).filter(|_| n_draft != 0);
                         glimmer::info(&g, ctx, flag("--slots", 1), path, tp as u32)?;
                     } else {
-                        open_or_build(&g, DEFAULT_SIDECAR_ALIGN)?;
+                        #[cfg(feature = "vulkan")]
+                        let skip_v1_for_moe_stream = {
+                            let arch = g.meta.get_str("general.architecture").unwrap_or("");
+                            let ws = vk::Gpu::new().map(|d| d.device_local_heap_bytes()).unwrap_or(0);
+                            let sl = flag("--slots", 1);
+                            matches!(arch, "qwen4exp" | "qwen35moe")
+                                && tp == 1
+                                && model::moe_stream::should_stream_moe_gguf(&g, ws, ctx * sl * 16_384)
+                        };
+                        #[cfg(not(feature = "vulkan"))]
+                        let skip_v1_for_moe_stream = false;
+                        if !skip_v1_for_moe_stream {
+                            open_or_build(&g, DEFAULT_SIDECAR_ALIGN)?;
+                        }
                     }
                 }
                 serve::Engine::open_with_all_opts(
@@ -498,6 +544,9 @@ fn main() -> Result<()> {
                     no_mmproj,
                 )?
             };
+            if let Some(name) = served_model_name {
+                engine.model_name = name;
+            }
             let summary = engine.backend_summary();
             let has_vision = engine.supports_vision();
             let engine = std::sync::Arc::new(std::sync::Mutex::new(engine));

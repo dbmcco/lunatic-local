@@ -789,6 +789,24 @@ Validation: on Nano's 28-clip `tests/samples.json`, `f16` verbatim **28/28 exact
 
 Skipped/unchecked: on AVX-512 CPUs, GEMM/GEMV, attention, Q/K norm+RoPE, activations, subsampler convolutions, and `avx512_vnni` Q4_1 encoder GEMM + Q4/Q5/Q8 decoder GEMV all run 512-bit kernels; SMT (`LUNATIC_ASR_THREADS=16`) was tested and is much slower with the spin-wait pool; Full with HTTP `serve`/streaming/chunking was not exercised.
 
+#### OpenAI Whisper Large v3 & Large v3 Turbo on x86_64 CPU (AMD Strix Point, AVX-512 VNNI)
+
+`openai/whisper-large-v3` (`32L+32L`, `d=1280`, `head_dim=64`, `vocab=51866`) and `openai/whisper-large-v3-turbo` (`32L+4L`) also run pure-Rust on x86_64 CPUs via `WhisperCpu` (`crates/model/src/whisper_cpu.rs`), reusing the exact `WhisperMelFrontend` log-mel frontend, GPT-2 BPE tokenizer, `.asrc` cache (`whisper-cpu-<enc>-<dec>`), 512-bit AVX-512 VNNI `Q4_1` / `Q8_0` encoder GEMMs (`LUNATIC_ASR_VNNI=auto` on `d_model >= 1024`), single-pack `Q8_0` cross-KV projection across all 32 decoder layers (`gemm_shared_x`) + IEEE FP16 cross-KV cache (`vcvtps2ph`/`vcvtph2ps`, halving cross-attention DRAM traffic), single-pass block-16 AVX-512 online FlashAttention (`dh=64`, zero heap allocation), batched 4-token prompt prefill (`gemv_batch`), and lock-free dynamic work-stealing across asymmetric Zen 5 + Zen 5c cores. See the [Whisper CPU recipe](../recipes/whisper-v3/whisper-v3-cpu.md).
+
+**AMD Ryzen AI 9 HX 370** (Strix Point, 4× Zen 5 + 8× Zen 5c, AVX-512 + AVX-512 VNNI, 60 GiB RAM), release CPU-only build, default 12 workers, warm `.asrc` cache, 5-run medians via `perf_whisper --warmup 1 --runs 5` on `jfk.wav` (11.00 s, 176,000 samples):
+
+| Model | Quant | Classic 30 s (`T=1500`) total (enc / dec) | RTFx (`T=1500`) | `WHISPER_DYNAMIC=1` (`T=640`) total (enc / dec) | RTFx (`T=640`) | Decode tok/s (`T=1500` / `T=640`) |
+|---|---|---:|---:|---:|---:|---:|
+| Large v3 (`32L+32L`) | `q4_1` | **1,685.8 ms** (1,358.4 / 323.8) | **6.5×** | **725.1 ms** (451.5 / 271.8) | **15.2×** | **77.2 / 92.0** |
+| Large v3 | `q8_0` | **1,747.7 ms** (1,321.0 / 423.0) | **6.3×** | **803.8 ms** (433.1 / 368.9) | **13.7×** | **59.1 / 67.8** |
+| Large v3 | `hybrid` (F16 enc, Q8_0 dec) | 2,863.5 ms (2,436.3 / 423.4) | 3.8× | 1,260.0 ms (890.0 / 368.1) | 8.7× | 59.1 / 67.9 |
+| Large v3 | `f16` | 3,354.6 ms (2,638.3 / 712.8) | 3.3× | — | — | 35.1 / — |
+| Large v3 Turbo (`32L+4L`) | `q4_1` | **1,262.0 ms** (1,202.6 / 55.8) | **8.7×** | **461.2 ms** (412.9 / 46.4) | **23.8×** | **466.0 / 538.9** |
+| Large v3 Turbo | `q8_0` | **1,298.2 ms** (1,216.6 / 77.8) | **8.5×** | **466.6 ms** (395.9 / 68.8) | **23.6×** | 334.3 / 377.8 |
+| Large v3 Turbo | `hybrid` | 2,426.3 ms (2,347.3 / 75.0) | 4.5× | 927.9 ms (857.4 / 68.7) | 11.9× | 346.5 / 378.3 |
+
+Parity against the Radeon 890M Vulkan engine on the same Strix Point host: exact token-for-token transcript parity across `q4_1`/`q8_0`/`f16`/`hybrid` on `jfk.wav` (11 s) and 44 s chunked JFK (both `T=1500` and `WHISPER_DYNAMIC=1`), plus **28/28 exact** on Large v3 `q4_1` (**59.8 s** total across 28 clips, **2.13×** faster than f32 encoder baseline), **27/28** on Large v3 `q8_0`, and **26/28** on Large v3 Turbo `q4_1` (**37.7 s**, **2.37×** faster) across the 14-language FLEURS validation set. Turbo `q4_1` dynamic on CPU (`461 ms`, `23.8× RT`) comes within **7%** of the RDNA 3.5 Vulkan iGPU (`429 ms`, `25.7× RT`) on the same chip.
+
 ### Qwen3.5 / 3.6 / 3.8 on AMD RDNA 3.5 (Vulkan)
 
 Wave32 devices with 16×16×16 FP16 cooperative matrices and FP32 accumulation use batched dense projections, chunked Gated DeltaNet, causal attention and grouped MoE. Large graphs are submitted in smaller batches to stay below the AMD compute-ring watchdog. Image prompts use the same prefill engine with 3D M-RoPE.
@@ -1289,6 +1307,23 @@ Measured on a **10-core Apple M4 (16.0 GiB UMA, `11.84 GiB` Metal working set, m
 | **Multi-Turn Agentic (`Turn 1` → `Turn 2 Cont.`)** | `1,052.40 → 423.34 ms` *(224/278)* | **`3.76 → 276.75 ms`** *(238/278)* | `66.4 → 77.4 tok/s` | `56.9 → 52.0 tok/s` |
 - **Multi-Chunk Prefill & UMA Oversubscription Optimizations:**
   Skips unread final-layer (`blk.39`) `Q`/FA2/256-expert MoE work on middle prefill chunks, deduplicates repeated per-chunk Layer-1 PLE n-gram rows in L1 with overlapped next-chunk `MADV_WILLNEED` / NVMe prefetch (plus automatic `exFAT` random-read filesystem warning), and slices oversized `.qsc` sidecars into `256 MiB` decayed-hotness `MTLResidencySet` windows on 16–36 GiB Macs.
+
+### MoE NVMe expert streaming on 16 GiB Apple Silicon
+
+`qwen4exp` and `qwen35moe` checkpoints can stream routed experts from NVMe instead of keeping the whole model resident. The default `--moe-stream auto` builds or opens `<model>.moe.qsc` when the full model exceeds the Metal working set but the pinned trunk + KV/state + at least 1/16 of routed experts fit; when the full model fits, it keeps the normal resident `.qsc` path. Use `--moe-stream on|off` to force it, `--moe-cache-mb <MiB>` to override the wired slot-pool budget (setting it also forces streaming under `auto`), `--moe-cache-bias <FLOAT>` for the optional tail-rank (ranks 5–8) residency tie-breaker (`0` by default and lossless), and `--moe-profile <PATH>` / `--no-moe-profile` for `<model>.moe.prof` routing telemetry. `probe` reports `streaming_moe` and `info` prints the streaming fit. Active servers emit `x-lunatic-moe-hit-rate` and `x-lunatic-moe-read-mib` response headers. The first load builds `.moe.qsc`; keep it.
+
+Measured on a **10-core Apple M4 (16.0 GiB UMA, 11.84 GiB Metal 4 working set, macOS 26, Metal 4)** with `Qwen3.6-35B-A3B-GGUF` (`--ctx 4096 --slots 1`, warm `.moe.prof`, greedy `temperature: 0`, `reasoning_effort: none`, no `mmproj`). The same streaming path is used by `Qwen4` (`qwen4exp`):
+
+| GGUF (size) | Mode | `prose` | `rust_code` | `math` | `code_edit` | MoE Hit Rate | Swapouts |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `UD-IQ1_M` (`9.36 GiB`) | 100% in RAM | `35.0 tok/s` | `35.0 tok/s` | `38.8 tok/s` | `54.8 tok/s` | 100% | `0` |
+| `UD-IQ3_S` (`12.73 GiB`) | Streamed lossless | `23.1 tok/s` | `20.8 tok/s` | `22.0 tok/s` | `27.6 tok/s` | 95.7% | `0` |
+| `UD-IQ4_XS` (`16.51 GiB`) | Streamed lossless | `17.3 tok/s` | `16.7 tok/s` | `16.0 tok/s` | `27.3 tok/s` | 85.1% | `0` |
+| `UD-IQ4_XS` (`16.51 GiB`) | `--moe-cache-bias 0.35` | `19.0 tok/s` | `19.7 tok/s` | `19.4 tok/s` | **`39.2 tok/s`** | 90.7% | `0` |
+| `UD-Q4_K_M` (`20.61 GiB`) | Streamed lossless | `16.9 tok/s` | `16.1 tok/s` | `12.4 tok/s` | — | 77.7% | `0` |
+| `UD-Q4_K_M` (`20.61 GiB`) | `--moe-cache-bias 0.40` | **`20.4 tok/s`** | **`19.6 tok/s`** | **`16.5 tok/s`** | — | 85.9% | `0` |
+
+On a 16 GiB Apple M4, streaming keeps `20.61 GiB` `Q4_K_M` at zero swapouts (`16.1–16.9 tok/s` lossless, `19.2–20.4 tok/s` with `--moe-cache-bias 0.40`). Non-zero `--moe-cache-bias` is an opt-in routing tie-breaker for tail ranks; leave it at `0` when exact greedy output is required. For a larger Qwen4 file, use `info` first: the pinned trunk + KV/state must fit the GPU working set.
 
 ### Qwen4-35B-A3B on Apple M2 Ultra (60-core GPU, 192 GB UMA) — measured on `0.5.10`
 

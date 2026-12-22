@@ -89,3 +89,11 @@ All optimizations auto-adapt at startup across `MTLGPUFamilyApple7..Apple15` and
 | **Tight (`< ple_len + 10 GiB`)** — e.g. `16–36 GiB` Base/Pro/Max, or `48 GiB` Max w/ `Q5_K_M`/`Q6_K` | Uncached 32-reader `pread` (`F_NOCACHE`) + `168 MiB` (`2,097,152`-row) 2-way cache (`0 B` UBC page pressure, zero swap) | `98,304` ranked shortlist + prompt `observe_tokens` + exact 7-step Viterbi DP + `[1.05, 1.00, 1.28..1.82]` cost curve |
 | **Medium (`ple_len + 10 GiB .. 2*ple_len + 12 GiB`)** — e.g. `48 GiB` Pro/Max w/ `21 GiB` `UD-Q4_K_M` | Zero-copy demand-paged `mmap` (`MADV_RANDOM`, no `11 GiB` pre-warm spike) + `512 MiB` `f32` cache | `98,304` shortlist + Viterbi DP + `[1.05, 1.00, 1.12..1.45]` high-BW cost curve (`>= 48 GiB` heap) |
 | **Abundant (`>= 2*ple_len + 12 GiB`)** — e.g. `64..512+ GiB` Max & Ultra (`128 GiB` M4/M5 Max) | Zero-copy `mmap` + 4-thread background `MADV_WILLNEED` full pre-warmer + `2,048 MiB` `f32` cache | **Full `248,320`-vocab zero-copy `output.weight`** (`100%` recall, `pipe_q8_m_mma` NAX) + `M=8→32→96→192` wide burst |
+
+---
+
+## 5. Larger MoE checkpoints: automatic NVMe expert streaming
+
+`lunatic-local serve` automatically switches `qwen4exp` and `qwen35moe` checkpoints to NVMe expert streaming (`<model>.moe.qsc`) when the full model exceeds the Metal working set but the pinned trunk + KV/state + at least 1/16 of routed experts fit. No flag is required: `--moe-stream auto` is the default. Use `--moe-stream off` to disable it or `--moe-stream on` to force it. `--moe-cache-mb <MiB>` changes the wired slot-pool size (and forces streaming under `auto`), `--moe-cache-bias <FLOAT>` opts into tail-rank residency tie-breaking (`0` = lossless), and `--moe-profile` / `--no-moe-profile` control `<model>.moe.prof` routing telemetry. `probe` and `info` report the streaming fit; active servers emit `x-lunatic-moe-hit-rate` and `x-lunatic-moe-read-mib` headers.
+
+See the [Qwen3.6-35B-A3B Q4 streaming benchmarks](../../docs/BENCHMARKS.md#moe-nvme-expert-streaming-on-16-gib-apple-silicon) for measured 16 GiB Apple M4 numbers (the same streaming path is used by both `qwen4exp` and `qwen35moe`). Qwen4-35B-A3B `UD-Q4_K_M` (two shards, trunk + PLE) is larger and has not been benchmarked with streaming in this recipe.

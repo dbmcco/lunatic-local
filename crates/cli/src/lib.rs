@@ -31,6 +31,7 @@ pub const BOOL_FLAGS: &[&str] = &[
     "--kv-q8",
     "--ple-gpu",
     "--ple-cpu",
+    "--no-moe-profile",
     "--all-quants",
     "--all",
     "--json",
@@ -96,7 +97,7 @@ COMMANDS:
   info <model.gguf | ckpt_dir>    Inspect model architecture & estimate GPU memory budget before loading
   sidecar build <model.gguf>      Prebuild the lossless aligned .qsc zero-copy weight cache
   bench <model.gguf>              Run raw GPU matvec bandwidth sweep across model weight formats
-  transcribe <model_dir> <wav>    Speech to text with Cohere (including x86_64 CPU), Nemotron or Whisper
+  transcribe <model_dir> <wav>    Speech to text with Cohere or Whisper (including x86_64 CPU) or Nemotron
   speak <model_dir> <text>        Text to speech with Qwen3-TTS-12Hz (Apple Silicon Metal + CPU oracle)
   help [command]                  Show general help or detailed help for a specific command
 
@@ -116,6 +117,7 @@ KEY `serve` OPTIONS:
   --n-draft <N>                   Override speculative draft depth per verification step
   --spec-margin <FLOAT>           Near-lossless top-1 logit margin overdrive (e.g. 0.7 on Inkling CUDA)
   --reasoning-effort <LEVEL>      Default reasoning effort: none | minimal | low | medium | high | xhigh | max
+  --served-model-name <NAME>      Override advertised model ID in /v1/models and API responses
   --mmproj <MMPROJ.gguf>          Explicit multimodal ViT projector GGUF (auto-discovered if sibling exists)
   --no-mmproj                     Disable automatic sibling mmproj vision loading
   --kv-bf16 | --kv-fp8            Use BF16 or FP8 KV cache compression (CUDA / supported engines)
@@ -128,6 +130,11 @@ KEY `serve` OPTIONS:
   --devices <d0[,d1,...]>         CUDA device ordinals (e.g. `0,1,2,3` for TP=4)
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table path (e.g. `ngram/*.gguf_file` or `engram/*.gguf_file`)
   --ple-gpu | --ple-cpu           Place Qwen4 Per-Layer Embeddings in GPU VRAM or host pread
+  --moe-stream <auto|on|off>      Stream routed MoE experts from NVMe (.moe.qsc) when model exceeds RAM [default: auto]
+  --moe-cache-mb <MiB>            Override wired GPU slot-pool budget for streamed MoE experts
+  --moe-cache-bias <FLOAT>        Optional tail-rank (ranks 5..8) residency tie-breaker (e.g. 0.35; 0 = lossless) [default: 0]
+  --moe-profile <PATH>            Explicit persistent MoE routing stats profile path [default: <model>.moe.prof]
+  --no-moe-profile                Disable reading and writing persistent <model>.moe.prof routing telemetry
 
 HTTP ENDPOINTS (`lunatic-local serve`):
   GET  /v1/models                 Active model ID, supported surfaces (`chat`, `decisions`, `systemone`), vision status
@@ -229,6 +236,7 @@ OPTIONS:
   --slots <N>                     KV slots [default: 1]; on Metal/Vulkan Qwen4, retains N prompt
                                   history banks + branch/turn anchors (compatible with MTP/DFlash2/BurstEdit)
   --reasoning-effort <LEVEL>      Default reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`)
+  --served-model-name <NAME>      Override advertised model ID in `/v1/models` and API responses
   --mmproj <PATH>                 Path to multimodal `mmproj-*.gguf` vision encoder (auto-detected if sibling)
   --no-mmproj                     Disable multimodal vision encoder even if sibling `mmproj` is present
   --draft <PATH>                  Draft GGUF (including Wave32 Qwen3.x DFlash and Muse Glimmer DFlash-2),
@@ -345,12 +353,14 @@ USAGE:
 MODELS:
   Cohere Transcribe 2.0 Nano / Full, NVIDIA Nemotron 3.5 ASR Streaming 0.6B,
   and Whisper Large v3 / Turbo on NVIDIA CUDA, Intel Arc XMX, AMD RDNA WMMA
-  or Apple Silicon Metal. Cohere Transcribe 2.0 Nano also runs on x86_64 CPU
-  (AVX2/FMA/AVX-512 when available, scalar fallback).
+  or Apple Silicon Metal. Cohere Transcribe 2.0 (Nano / Full) and Whisper
+  Large v3 / Turbo also run on x86_64 CPU (AVX2/FMA/AVX-512 + VNNI when
+  available, scalar fallback).
 
 OPTIONS:
-  --device <N|cpu>    Select a CUDA device, or `cpu` for Cohere on CPU
+  --device <N|cpu>    Select a CUDA device, or `cpu` for Cohere / Whisper on CPU
   --lang <code>       Language hint, e.g. en or de
+  --task <task>       transcribe (default) or translate (Whisper Large v3 to English)
   --quant <format>    q4_1 (default), q4_0, q5_0, q8_0, f16, bf16
                       Cohere / Whisper also accept hybrid (F16 encoder, Q8_0 decoder)
   --mode <mode>       Cohere: verbatim (default) or clean
@@ -457,6 +467,28 @@ mod tests {
         .collect();
         let pos = super::parse_positional(&args, super::BOOL_FLAGS);
         assert_eq!(pos, vec!["serve", "Swift-Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"]);
+    }
+
+    #[test]
+    fn parse_positional_handles_moe_streaming_and_profile_flags() {
+        let args: Vec<String> = [
+            "serve",
+            "--moe-stream",
+            "on",
+            "--moe-cache-mb",
+            "4096",
+            "--moe-cache-bias",
+            "0.35",
+            "--no-moe-profile",
+            "Qwen4-35B-A3B-Q4_K_M.gguf",
+            "--moe-profile",
+            "/tmp/qwen4.moe.prof",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let pos = super::parse_positional(&args, super::BOOL_FLAGS);
+        assert_eq!(pos, vec!["serve", "Qwen4-35B-A3B-Q4_K_M.gguf"]);
     }
 
     #[test]
