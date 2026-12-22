@@ -796,3 +796,22 @@ a number that lives in `runs/lunatic/wake.log`. From here a wake appends **only 
 only when something new is learned, decided or broken - a defect, a caller pattern, a gate change, a ship. A ledger that
 nobody can read is not a ledger, and the counts already have a home.
 
+
+## 37. 22 Dec 07:35 ET (UTC-05:00) — 250k context target; feasibility only
+
+Owner: “Yes and I would like to get to a context window of 250k tokens”. Target 262,144 per request,
+retaining eight independent histories. Aim to fit 250,000 input tokens with 12,144 left for framing and
+output combined. Not eight simultaneous GPU executions. No production change: /v1/models still says 131,072.
+
+- Read-only preflight: current 0.6.1 executable, same Mix-31G GGUF. Its qwen4exp.context_length is 1,048,576,
+  not a quality claim. Run `lunatic-local info <GGUF> --ctx 262144 --slots 8` (also 131072 × 8 for baseline).
+  Estimated 58.98 vs 45.06 GiB on 77.76 GiB Metal heap; not a reservation or actual peak. Runtime checks
+  allocations after scratch and weights; measure with vision loaded and histories populated.
+- Earlier four-history run (§S6c): prompt=260297 cached=127467 gen=78 first_ms=196519; full hits at
+  the same length first_ms=2 and 29. Real generation, not proof of recall, cold speed or eight-bank fit.
+- Preserve the current soak (§33). After a coordinated quiet handover, compare like builds at both lengths,
+  keeping the tokenizer repair, scheduling and workload constant. Use synthetic facts at start/middle/end,
+  exact token counts through the real client, a changed fact, a warm follow-up and concurrent short turns.
+  Check retrieval, first-token time, largest streaming gap, caller losses, swap growth and memory under churn.
+  Check the client too: add_pi_provider.py contains 131072; verify actual routing before changing declarations.
+  Do not advertise more than the server accepts. Retain 131072 × 8 for rollback. No window armed by this note.
