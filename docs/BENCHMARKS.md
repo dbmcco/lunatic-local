@@ -1308,6 +1308,23 @@ Measured on a **10-core Apple M4 (16.0 GiB UMA, `11.84 GiB` Metal working set, m
 - **Multi-Chunk Prefill & UMA Oversubscription Optimizations:**
   Skips unread final-layer (`blk.39`) `Q`/FA2/256-expert MoE work on middle prefill chunks, deduplicates repeated per-chunk Layer-1 PLE n-gram rows in L1 with overlapped next-chunk `MADV_WILLNEED` / NVMe prefetch (plus automatic `exFAT` random-read filesystem warning), and slices oversized `.qsc` sidecars into `256 MiB` decayed-hotness `MTLResidencySet` windows on 16–36 GiB Macs.
 
+### MoE NVMe expert streaming on 16 GiB Apple Silicon
+
+`qwen4exp` and `qwen35moe` checkpoints can stream routed experts from NVMe instead of keeping the whole model resident. The default `--moe-stream auto` builds or opens `<model>.moe.qsc` when the full model exceeds the Metal working set but the pinned trunk + KV/state + at least 1/16 of routed experts fit; when the full model fits, it keeps the normal resident `.qsc` path. Use `--moe-stream on|off` to force it, `--moe-cache-mb <MiB>` to override the wired slot-pool budget (setting it also forces streaming under `auto`), `--moe-cache-bias <FLOAT>` for the optional tail-rank (ranks 5–8) residency tie-breaker (`0` by default and lossless), and `--moe-profile <PATH>` / `--no-moe-profile` for `<model>.moe.prof` routing telemetry. `probe` reports `streaming_moe` and `info` prints the streaming fit. Active servers emit `x-lunatic-moe-hit-rate` and `x-lunatic-moe-read-mib` response headers. The first load builds `.moe.qsc`; keep it.
+
+Measured on a **10-core Apple M4 (16.0 GiB UMA, 11.84 GiB Metal 4 working set, macOS 26, Metal 4)** with `Qwen3.6-35B-A3B-GGUF` (`--ctx 4096 --slots 1`, warm `.moe.prof`, greedy `temperature: 0`, `reasoning_effort: none`, no `mmproj`). The same streaming path is used by `Qwen4` (`qwen4exp`):
+
+| GGUF (size) | Mode | `prose` | `rust_code` | `math` | `code_edit` | MoE Hit Rate | Swapouts |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `UD-IQ1_M` (`9.36 GiB`) | 100% in RAM | `35.0 tok/s` | `35.0 tok/s` | `38.8 tok/s` | `54.8 tok/s` | 100% | `0` |
+| `UD-IQ3_S` (`12.73 GiB`) | Streamed lossless | `23.1 tok/s` | `20.8 tok/s` | `22.0 tok/s` | `27.6 tok/s` | 95.7% | `0` |
+| `UD-IQ4_XS` (`16.51 GiB`) | Streamed lossless | `17.3 tok/s` | `16.7 tok/s` | `16.0 tok/s` | `27.3 tok/s` | 85.1% | `0` |
+| `UD-IQ4_XS` (`16.51 GiB`) | `--moe-cache-bias 0.35` | `19.0 tok/s` | `19.7 tok/s` | `19.4 tok/s` | **`39.2 tok/s`** | 90.7% | `0` |
+| `UD-Q4_K_M` (`20.61 GiB`) | Streamed lossless | `16.9 tok/s` | `16.1 tok/s` | `12.4 tok/s` | — | 77.7% | `0` |
+| `UD-Q4_K_M` (`20.61 GiB`) | `--moe-cache-bias 0.40` | **`20.4 tok/s`** | **`19.6 tok/s`** | **`16.5 tok/s`** | — | 85.9% | `0` |
+
+On a 16 GiB Apple M4, streaming keeps `20.61 GiB` `Q4_K_M` at zero swapouts (`16.1–16.9 tok/s` lossless, `19.2–20.4 tok/s` with `--moe-cache-bias 0.40`). Non-zero `--moe-cache-bias` is an opt-in routing tie-breaker for tail ranks; leave it at `0` when exact greedy output is required. For a larger Qwen4 file, use `info` first: the pinned trunk + KV/state must fit the GPU working set.
+
 ### Qwen4-35B-A3B on Apple M2 Ultra (60-core GPU, 192 GB UMA) — measured on `0.5.10`
 
 [@gutelius reported](https://github.com/lunaroute/lunatic-local/issues/102) these results on a **prompt-echo task**

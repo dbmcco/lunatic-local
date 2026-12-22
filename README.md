@@ -168,6 +168,8 @@ model=./Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
 
 For a smaller memory budget, see the [16 GB Mac](https://github.com/lunaroute/lunatic-local/blob/main/recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-16gb.md) or [16 GB RTX 5060 Ti](https://github.com/lunaroute/lunatic-local/blob/main/recipes/qwen4-35b-a3b/qwen4-35b-a3b-rtx5060ti.md) recipe. Match the agent’s context limit to the server’s `--ctx`.
 
+**Larger MoE models with less RAM:** for `qwen4exp` and `qwen35moe` GGUFs, `serve` enables automatic NVMe expert streaming when the full model exceeds the working set but the pinned trunk + KV/state + at least 1/16 of routed experts fit. `--moe-stream auto` is the default; no flag is required. `--moe-stream off` disables it and `on` forces it. `--moe-cache-mb <MiB>` sets the wired expert-slot budget (and forces streaming under `auto`), `--moe-cache-bias <FLOAT>` opts into tail-rank residency tie-breaking (default `0` = lossless), and `--moe-profile` / `--no-moe-profile` control `<model>.moe.prof` routing telemetry. `probe` reports `streaming_moe`; `info` prints the streaming fit. The first load builds `<model>.moe.qsc`; keep it. See the [16 GiB Apple M4 streaming benchmarks](docs/BENCHMARKS.md#moe-nvme-expert-streaming-on-16-gib-apple-silicon).
+
 **3. Run a read-only task with Claude Code.** With the `claude` CLI installed, open a second terminal in a trusted project that has a `README.md`. Check that the server lists your model, then start the agent:
 
 ```bash
