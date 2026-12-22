@@ -562,3 +562,38 @@ Two more starts, 16:25:53 and 16:35:10, both `serve_default.sh prod` from the ot
 the only number that caller cares about. Any future surface added to this lane gets a terminal line on the same day it
 lands.
 
+
+## 29. 21 Dec 2026 — one-time hardware evaluation; original 0.6.1 restored
+
+All times ET (UTC-05:00). Authorized evaluation only. Drained at **19:03:49** after checking
+recent traffic, generation balance, socket queues, competing GPU clients and the guard. Saved
+openings before stopping. No other job stopped. Production was unavailable during the comparison;
+refused connections are not counted. Isolated 18099 closed. Production start line **19:09:41**,
+health start **19:09:49.049** (1797898189049). The earliest new 24-hour mark is **22 Dec
+19:09:49.049** if uninterrupted and the other checks pass. Not a soak pass. No cutover or pruning.
+Launcher returned 0; its second export while offline kept the saved openings. Four warmed, READY,
+answer, health and guard confirmed by 19:10:27 (PID 75757, guard 76724). Same live SHA-256
+fb76941a85aff6ddb52c1290e2a5f891c616e90ccfe80a147dfded186b252250.
+
+Installed binary vs e937296, one sequential synthetic pass each, Metal 4, 131072 context, eight
+banks, editor as batch, 16-token slices. Evidence: .worktrees/ctx-warm/target/eval-1857/
+(status, full/http/park.test, live.* and candidate.*; local only). Four native tests passed:
+full banks (cold vs warm parity), both HTTP cases including intentional poison/503, and duplicate
+park ownership on ad4be49 separately. Toy sidecars and HTTP traffic confirm execution, not skips.
+Writer hold precedence verified separately by unit test, not forced on the live HTTP path.
+
+- Mixed: 13/13 exact against the earlier plain control on both, same entry credit. Worst scheduled
+  first/gap/close ms: chat 1277/916/1643 -> 1150/802/1547, edit 1886/64/1933 -> 1834/63/1891.
+  The 24k reader resumed after three yields, closed in 36.16 -> 36.45 s. Sliced writer and
+  interrupt both matched; writer gap 438 -> 483 ms, close 7.25 -> 8.21 s.
+- Eight age rotations, four waiting continuations and four idle seats, then a changed opening.
+  Short histories (208–231 reusable tokens, not the 51k CPU example). Hits 17/32 -> 32/32;
+  cached tokens 3667 -> 7024; worst first/gap/close 3350/2071/3374 -> 1804/860/1951 ms.
+  Changed opening 0/8 hits on both. All 112 paired outputs identical by label, but only 57/112
+  exactly Tokyo on each; all 55 misses reached the six-token limit. Parity, not a quality pass.
+- During a 10004-token read, client wall ms: SystemOne single 11689 -> 2242, multi 12171 -> 2517,
+  only option 12171 -> 1740, decisions predicate 11865 -> 1990. All four answer objects matched.
+  Candidate dropped cancelled waiter before scoring. Reader byte-identical, close 11.99 -> 12.80 s.
+  Follow-up still chose red, but confidence 0.972943 -> 0.990975. Check cold vs cached scores
+  and repeat writer timing before broad rollout. This does not demonstrate a production percentile
+  or resolve long caller deadlines. The candidate's decision timing is NOT on 8099.
