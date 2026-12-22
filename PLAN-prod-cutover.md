@@ -705,3 +705,28 @@ in PGID 19886; same health start 1797908400305 at 22:06. Earliest continuous day
 **22 Dec 22:00:00.305** subject to all checks. This is a recovery, NOT a durable launchd fix.
 On the next cold start the loop can recur. Keep launcher and server lifetimes together.
 Section 32 tokenizer fix remains unshipped.
+
+## 33. 21 Dec 22:07 ET (UTC-05:00) - decode reads 111 tok/s; the tokenizer panic is still live because the fix is still unshipped
+
+Wake check for 20:07-22:07: **939 chat + 1 `/v1/systemone`**, 913 done, 31 `gone=1` (22 `python-httpx`, 9 unnamed), 74
+requeues, 21 dropped, 0 cancels, health ok.
+
+**Decode median 111.1 tok/s**, up from 73.9 in the previous window, with a generation median of 65 and p90 of 65 - the
+short-answer traffic section 31's scheduler work was aimed at. Prefill median 730. Read it as the best decode figure
+this lane has ever recorded, with the caveat that it comes from short generations: the per-token rate is not the same
+measurement as a 400-token answer, and I am not going to pretend it is.
+
+**One panic, the same defect.** `end byte index 14688 is not a char boundary; it is inside '\u{201d}'` at
+`crates/tokenizer/src/lib.rs:1210`. So the rate under this traffic is about one failed request every two hours, not
+five; it is lower because fewer 5 KB `tessera-card` prompts arrived, not because anything changed. `fbbb231` fixes it
+and is committed, tested and pushed, and it is still not in the installed binary.
+
+**The decision I am not making for him, stated once:** the fix needs a rebuild and a restart. The other session's
+installed build is hash-verified evidence for its own sections 29-31, and a rebuild by me would invalidate that evidence
+and reset their gate. So the choice is between a live defect at one failure per two hours and a rebuild that costs the
+other lane's proof. My read: **ship it at their next restart, not as a restart of its own** - the binary is being
+rebuilt and restarted for other reasons every hour anyway, and the fix is one portable crate. If they rebuild from
+`main` as it stands, they get it for free.
+
+**Wake by wake, the lane's own log is the only record of a failed request.** Nothing counts panics but a person reading.
+
