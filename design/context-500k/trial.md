@@ -42,3 +42,16 @@ Sampled swapouts unchanged, no sampled WindowServer stall.
 No 250k answer, mixed 250k or 500k comparison. No change to production limits.
 Local evidence: target/bench-1222-1728/{quiet.log,control.jsonl,samples},
 aggregate trial server counters and read-only gateway calls journal.
+
+## 18:20 ET (UTC-05:00) — coordinated retry withheld
+
+Production was busy during preflight. At 18:20:19 the in-flight count was
+zero, but two more requests arrived at 18:20:58 and 18:21:09. At 18:21:11
+one was in flight. By 18:21:20 both had completed (156 → 158 requests,
+149 → 151 done, seven drops unchanged). The gateway journal alone would
+have missed this: its last completed Lunatic call at the busy check was
+18:16:57. No attribution inferred from the difference.
+
+No handover, new trial process or supervisor change. Same production start,
+vision and guard, eight histories at 131072. No additional 250k evidence.
+A later gap between requests does not extend this maintenance window.
