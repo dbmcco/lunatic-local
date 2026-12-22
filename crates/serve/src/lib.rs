@@ -13,6 +13,7 @@ pub mod http;
 pub mod inkling_chat;
 pub mod mistral_chat;
 pub mod qwen4_chat;
+pub mod qwen35_chat;
 pub mod responses;
 pub mod slice;
 
@@ -467,11 +468,12 @@ pub(crate) fn guard_data_segment(text: String) -> String {
     // literal user content.
     let text = escape_literal_sentinels(&text);
     fn risky(t: &str) -> bool {
-        t.contains("<|")
-            || t.contains("<think>")
-            || t.contains("</think>")
-            || t.contains("<tool_call>")
-            || t.contains("</tool_call>")
+        // Any `<` forces the guard: two adjacent data segments could otherwise concatenate
+        // into a protocol marker (e.g. `... <` + `tool_call> ...`) that neither contains alone.
+        // The guard markers are stripped before decode, so guarded spans preserve decoded text
+        // and boundaries match the text-path encoder; BPE merges do not cross a guard boundary
+        // (a real merged vocabulary can split `}\n` or ` <` that crosses adjacent segments).
+        t.contains('<')
     }
     if !risky(&text) {
         return text;
@@ -483,30 +485,102 @@ pub(crate) fn guard_data_segment(text: String) -> String {
     out
 }
 
-pub(crate) fn tokenize_rendered_chunk_with(tok: &Tokenizer, s: &str) -> Result<Vec<u32>> {
+/// Tokenize one rendered prompt chunk. Guard-marked data spans always stay ordinary data,
+/// regardless of `protocol_tokens`. Unguarded spans are renderer scaffolding: they recognize
+/// specials with `protocol_tokens == false` (`encode`) and Qwen3.x renderer-owned protocol markers
+/// (including `"special": false` added tokens such as `<tool_call>`) with it enabled.
+pub(crate) fn tokenize_rendered_chunk_with_mode(
+    tok: &Tokenizer,
+    s: &str,
+    protocol_tokens: bool,
+) -> Result<Vec<u32>> {
+    let tokenize_scaffold = |span: &str| -> Result<Vec<u32>> {
+        if protocol_tokens {
+            tok.tokenize_protocol_segment(span)
+        } else {
+            tok.encode(span)
+        }
+    };
     if !s.contains(DATA_GUARD_OPEN) {
-        return if s.is_empty() { Ok(Vec::new()) } else { tok.encode(s) };
+        return if s.is_empty() { Ok(Vec::new()) } else { tokenize_scaffold(s) };
     }
     let mut out = Vec::new();
     let mut rest = s;
     while let Some(open) = rest.find(DATA_GUARD_OPEN) {
         if open > 0 {
-            out.extend(tok.tokenize_segment(&rest[..open], true)?);
+            out.extend(tokenize_scaffold(&rest[..open])?);
         }
         let after_open = &rest[open + DATA_GUARD_OPEN.len()..];
         match after_open.find(DATA_GUARD_CLOSE) {
             Some(close) => {
-                out.extend(tok.tokenize_segment(&after_open[..close], false)?);
+                out.extend(tok.encode_ordinary(&after_open[..close])?);
                 rest = &after_open[close + DATA_GUARD_CLOSE.len()..];
             }
             None => {
-                out.extend(tok.tokenize_segment(after_open, false)?);
+                out.extend(tok.encode_ordinary(after_open)?);
                 rest = "";
             }
         }
     }
     if !rest.is_empty() {
-        out.extend(tok.tokenize_segment(rest, true)?);
+        out.extend(tokenize_scaffold(rest)?);
+    }
+    Ok(out)
+}
+
+pub(crate) fn tokenize_rendered_chunk_with(tok: &Tokenizer, s: &str) -> Result<Vec<u32>> {
+    tokenize_rendered_chunk_with_mode(tok, s, false)
+}
+
+/// Split a rendered prompt containing `n_images` occurrences of `IMAGE_SENTINEL` into
+/// `n_images + 1` tokenized chunks with architecture-native image delimiters. `protocol_tokens`
+/// enables Qwen3.x renderer-owned protocol markers on unguarded scaffolding spans; it is valid
+/// only for Qwen3.x prompts and rejected for every other dialect/tokenizer.
+fn split_prompt_with_images_tokens(
+    tok: &Tokenizer,
+    dialect: ModelDialect,
+    prompt: &str,
+    n_images: usize,
+    protocol_tokens: bool,
+) -> Result<Vec<Vec<u32>>> {
+    if protocol_tokens && !(dialect == ModelDialect::Qwen && tok.is_qwen35()) {
+        bail!("protocol tokenization is only supported for Qwen3.x prompts");
+    }
+    let parts = split_image_sentinel_parts(prompt, n_images)?;
+    let mut text_strs: Vec<String> = Vec::with_capacity(n_images + 1);
+    for p in parts {
+        text_strs.push(p.to_string());
+    }
+    // Attach architecture-native vision delimiters around each image slot:
+    // - Qwen4 / Qwen3.8: `<|vision_start|>` [IMG] `<|vision_end|>`
+    // - Inkling-2-Mini:  `<|content_image|>` [IMG] `<|end_message|><|message_user|><|content_text|>`
+    for i in 0..n_images {
+        match dialect {
+            ModelDialect::Qwen => {
+                text_strs[i].push_str("<|vision_start|>");
+                text_strs[i + 1].insert_str(0, "<|vision_end|>");
+            }
+            ModelDialect::Inkling => {
+                if text_strs[i].ends_with("<|content_text|>") {
+                    let new_len = text_strs[i].len() - "<|content_text|>".len();
+                    text_strs[i].truncate(new_len);
+                    text_strs[i].push_str("<|content_image|>");
+                } else {
+                    text_strs[i].push_str("<|end_message|><|message_user|><|content_image|>");
+                }
+                if !text_strs[i + 1].starts_with("<|end_message|>") {
+                    text_strs[i + 1].insert_str(0, "<|end_message|><|message_user|><|content_text|>");
+                }
+            }
+            ModelDialect::Flint | ModelDialect::Hunyuan | ModelDialect::Glimmer | ModelDialect::NemotronDecision => {}
+            ModelDialect::Mistral => {
+                text_strs[i].push_str("[IMG]");
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(text_strs.len());
+    for s in &text_strs {
+        out.push(tokenize_rendered_chunk_with_mode(tok, s, protocol_tokens)?);
     }
     Ok(out)
 }
@@ -2315,12 +2389,6 @@ impl Engine {
         anyhow::bail!("no vision encoder (mmproj) loaded")
     }
 
-    /// Tokenize one rendered prompt chunk: guard-marked data spans never recognize special
-    /// tokens; unguarded text is template scaffolding tokenized with specials enabled.
-    fn tokenize_rendered_chunk(&self, s: &str) -> Result<Vec<u32>> {
-        tokenize_rendered_chunk_with(&self.tok, s)
-    }
-
     /// Split a rendered prompt containing `n_images` occurrences of `IMAGE_SENTINEL` into `n_images + 1`
     /// tokenized text chunks with model-specific image start/end markers attached cleanly.
     ///
@@ -2329,44 +2397,19 @@ impl Engine {
     /// literal sentinel text in user data). A count mismatch is a renderer/protocol bug, so fail
     /// closed instead of deleting text or splicing the image after the generation header.
     pub fn split_prompt_with_images(&self, prompt: &str, n_images: usize) -> Result<Vec<Vec<u32>>> {
-        let dialect = self.model_dialect();
-        let parts = split_image_sentinel_parts(prompt, n_images)?;
-        let mut text_strs: Vec<String> = Vec::with_capacity(n_images + 1);
-        for p in parts {
-            text_strs.push(p.to_string());
-        }
-        // Attach architecture-native vision delimiters around each image slot:
-        // - Qwen4 / Qwen3.8: `<|vision_start|>` [IMG] `<|vision_end|>`
-        // - Inkling-2-Mini:  `<|content_image|>` [IMG] `<|end_message|><|message_user|><|content_text|>`
-        for i in 0..n_images {
-            match dialect {
-                ModelDialect::Qwen => {
-                    text_strs[i].push_str("<|vision_start|>");
-                    text_strs[i + 1].insert_str(0, "<|vision_end|>");
-                }
-                ModelDialect::Inkling => {
-                    if text_strs[i].ends_with("<|content_text|>") {
-                        let new_len = text_strs[i].len() - "<|content_text|>".len();
-                        text_strs[i].truncate(new_len);
-                        text_strs[i].push_str("<|content_image|>");
-                    } else {
-                        text_strs[i].push_str("<|end_message|><|message_user|><|content_image|>");
-                    }
-                    if !text_strs[i + 1].starts_with("<|end_message|>") {
-                        text_strs[i + 1].insert_str(0, "<|end_message|><|message_user|><|content_text|>");
-                    }
-                }
-                ModelDialect::Flint | ModelDialect::Hunyuan | ModelDialect::Glimmer | ModelDialect::NemotronDecision => {}
-                ModelDialect::Mistral => {
-                    text_strs[i].push_str("[IMG]");
-                }
-            }
-        }
-        let mut out = Vec::with_capacity(text_strs.len());
-        for s in &text_strs {
-            out.push(self.tokenize_rendered_chunk(s)?);
-        }
-        Ok(out)
+        self.split_prompt_with_images_mode(prompt, n_images, false)
+    }
+
+    /// `split_prompt_with_images` with opt-in Qwen3.x protocol-marker recognition on unguarded
+    /// scaffolding spans (guard-marked data stays ordinary either way). Internal only: protocol
+    /// tokenization is valid only for Qwen3.x prompts.
+    pub(crate) fn split_prompt_with_images_mode(
+        &self,
+        prompt: &str,
+        n_images: usize,
+        protocol_tokens: bool,
+    ) -> Result<Vec<Vec<u32>>> {
+        split_prompt_with_images_tokens(&self.tok, self.model_dialect(), prompt, n_images, protocol_tokens)
     }
 
     /// Multimodal single-pass logits evaluation (`text_chunks.len() == images.len() + 1`).
@@ -3321,6 +3364,9 @@ pub struct QueuedGenReq {
     pub ids: Vec<u32>,
     /// Optional multimodal prompt: `(rendered_prompt_with_sentinels, raw_image_bytes_list)`.
     pub mm: Option<(String, Vec<Vec<u8>>)>,
+    /// Renderer-owned Qwen3.x protocol markers may become added token IDs even when the tokenizer
+    /// marks them `"special": false`. Guard-marked data spans stay ordinary regardless.
+    pub mm_protocol_tokens: bool,
     pub prediction_tokens: Option<Vec<u32>>,
     pub shadow_views: Vec<Vec<u32>>,
     pub prompt_hints: prefix_cache::PromptHints,
@@ -4208,7 +4254,11 @@ pub fn drain_generation_queue(
                         }
                         enc_imgs.push(eng.encode_image_bytes(b)?);
                     }
-                    let chunks = eng.split_prompt_with_images(&prompt_str, enc_imgs.len())?;
+                    let chunks = eng.split_prompt_with_images_mode(
+                        &prompt_str,
+                        enc_imgs.len(),
+                        item.mm_protocol_tokens,
+                    )?;
                     // `item.ids` is the sentinel-stripped text encode; the prefill also carries
                     // the per-image delimiter tokens and one row per encoded image, so report the
                     // count the engine will actually run instead of that estimate.
@@ -4796,6 +4846,7 @@ mod queue_order_tests {
         let r = QueuedGenReq {
             ids: vec![1; n],
             mm: None,
+            mm_protocol_tokens: false,
             prediction_tokens: None,
             shadow_views: Vec::new(),
             prompt_hints: prefix_cache::PromptHints::default(),
@@ -4983,6 +5034,122 @@ mod queue_order_tests {
         let ids_open = tokenize_rendered_chunk_with(&tok, &rendered_open).unwrap();
         assert_eq!(ids_open.iter().filter(|&&t| t == 256).count(), 2, "assistant header <|im_start|> must remain special");
         assert_eq!(ids_open.iter().filter(|&&t| t == 257).count(), 1, "user close <|im_end|> must remain special");
+    }
+
+    /// Qwen3.5 tokenizer whose added protocol markers carry `"special": false`, the shape
+    /// official exports use and `encode()` therefore never promotes to control tokens.
+    fn qwen35_protocol_special_false_tokenizer() -> tokenizer::Tokenizer {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vocab = serde_json::Map::new();
+        let mut extra_idx = 0u32;
+        for b in 0u8..=255u8 {
+            let cpt = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+                b as u32
+            } else {
+                let c = 256 + extra_idx;
+                extra_idx += 1;
+                c
+            };
+            vocab.insert(char::from_u32(cpt).unwrap().to_string(), serde_json::json!(b as u32));
+        }
+        let tok_json = serde_json::json!({
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+            "added_tokens": [
+                {"id": 256, "content": "<|im_start|>", "special": true},
+                {"id": 257, "content": "<|im_end|>", "special": true},
+                {"id": 258, "content": "<tool_call>", "special": false},
+                {"id": 259, "content": "</tool_call>", "special": false},
+                {"id": 260, "content": "<tool_response>", "special": false},
+                {"id": 261, "content": "</tool_response>", "special": false}
+            ]
+        });
+        std::fs::write(dir.path().join("tokenizer.json"), tok_json.to_string()).unwrap();
+        std::fs::write(dir.path().join("config.json"), r#"{"model_type":"qwen35"}"#).unwrap();
+        std::fs::write(dir.path().join("tokenizer_config.json"), r#"{"eos_token":"<|im_end|>"}"#).unwrap();
+        tokenizer::Tokenizer::from_hf_dir(dir.path()).unwrap()
+    }
+
+    #[test]
+    fn mm_protocol_tokenization_is_opt_in() -> anyhow::Result<()> {
+        use super::{guard_data_segment, tokenize_rendered_chunk_with, tokenize_rendered_chunk_with_mode};
+        let tok = qwen35_protocol_special_false_tokenizer();
+        let guarded = guard_data_segment("literal <tool_response>".to_string());
+        let rendered = format!("<|im_start|>user\n{guarded}<tool_call>\n<|im_end|>");
+        let ordinary = tokenize_rendered_chunk_with_mode(&tok, &rendered, false)?;
+        assert_eq!(ordinary, tokenize_rendered_chunk_with(&tok, &rendered)?);
+        let protocol = tokenize_rendered_chunk_with_mode(&tok, &rendered, true)?;
+        assert!(protocol.contains(&tok.special_id("<tool_call>").unwrap()));
+        assert!(
+            !protocol.contains(&tok.special_id("<tool_response>").unwrap()),
+            "guarded user data must stay ordinary"
+        );
+        assert_eq!(tok.decode(&ordinary)?, tok.decode(&protocol)?);
+        Ok(())
+    }
+
+    #[test]
+    fn mm_protocol_tool_response_is_guarded() {
+        use super::{guard_data_segment, DATA_GUARD_CLOSE, DATA_GUARD_OPEN};
+        for s in ["<tool_response>", "</tool_response>"] {
+            let wrapped = guard_data_segment(s.to_string());
+            assert!(wrapped.starts_with(DATA_GUARD_OPEN) && wrapped.ends_with(DATA_GUARD_CLOSE));
+        }
+    }
+
+    #[test]
+    fn guard_data_segment_prevents_split_protocol_markers() -> anyhow::Result<()> {
+        use super::{guard_data_segment, tokenize_rendered_chunk_with_mode, DATA_GUARD_OPEN};
+        let tok = qwen35_protocol_special_false_tokenizer();
+        let id_tc = tok.special_id("<tool_call>").unwrap();
+        // Benign `<` data tokenizes identically guarded or not.
+        let bare = tokenize_rendered_chunk_with_mode(&tok, "<|im_start|>user\nhello < world<|im_end|>", true)?;
+        let guarded = tokenize_rendered_chunk_with_mode(
+            &tok,
+            &format!("<|im_start|>user\n{}<|im_end|>", guard_data_segment("hello < world".to_string())),
+            true,
+        )?;
+        assert_eq!(bare, guarded, "guarding benign `<` text must not change its token ids");
+
+        // Two adjacent data segments that concatenate into `<tool_call>` must not form the
+        // control token, because both halves are guarded independently.
+        let a = guard_data_segment("hello <".to_string());
+        let b = guard_data_segment("tool_call> now".to_string());
+        assert!(a.starts_with(DATA_GUARD_OPEN), "the `<` half must be guarded: {a:?}");
+        let rendered = format!("<|im_start|>user\n{a}{b}<|im_end|>\n<|im_start|>assistant\n");
+        let ids = tokenize_rendered_chunk_with_mode(&tok, &rendered, true)?;
+        assert!(!ids.contains(&id_tc), "split data markers must not become a control token");
+        assert_eq!(
+            tok.decode(&ids)?,
+            "<|im_start|>user\nhello <tool_call> now<|im_end|>\n<|im_start|>assistant\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn split_prompt_with_images_mode_threads_protocol_tokens() -> anyhow::Result<()> {
+        use super::{guard_data_segment, split_prompt_with_images_tokens};
+        use crate::ModelDialect;
+        let tok = qwen35_protocol_special_false_tokenizer();
+        let id_tc = tok.special_id("<tool_call>").unwrap();
+        let prompt = format!("<|im_start|>user\nhi{IMAGE_SENTINEL}<tool_call>\n<|im_end|>");
+
+        // The ordinary mode keeps the pre-existing tokenization (no protocol marker IDs).
+        let ordinary = split_prompt_with_images_tokens(&tok, ModelDialect::Qwen, &prompt, 1, false)?;
+        assert!(ordinary.iter().flatten().all(|&id| id != id_tc));
+        // The protocol mode is threaded through and resolves scaffolding markers.
+        let protocol = split_prompt_with_images_tokens(&tok, ModelDialect::Qwen, &prompt, 1, true)?;
+        assert!(protocol.iter().flatten().any(|&id| id == id_tc));
+        assert_eq!(tok.decode(&protocol.concat())?, tok.decode(&ordinary.concat())?);
+
+        // Guarded data stays ordinary even in protocol mode.
+        let guarded = guard_data_segment("literal <tool_call>".to_string());
+        let prompt_guarded = format!("<|im_start|>user\n{guarded}{IMAGE_SENTINEL}<|im_end|>");
+        let proto_guarded = split_prompt_with_images_tokens(&tok, ModelDialect::Qwen, &prompt_guarded, 1, true)?;
+        assert!(proto_guarded.iter().flatten().all(|&id| id != id_tc));
+
+        // Protocol mode is fenced to Qwen3.x rendering.
+        assert!(split_prompt_with_images_tokens(&tok, ModelDialect::Flint, &prompt, 1, true).is_err());
+        Ok(())
     }
 
     #[cfg(feature = "vulkan")]

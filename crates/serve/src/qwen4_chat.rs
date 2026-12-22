@@ -95,7 +95,7 @@ fn dt(segs: &mut Vec<EncodeSegment>, text: &str) {
     }
 }
 
-fn as_text(v: &Value) -> String {
+pub(crate) fn as_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         _ => serde_json::to_string(v).unwrap_or_default(),
@@ -338,7 +338,7 @@ pub fn parse_rich_messages(system_top: Option<&str>, messages_val: &Value) -> Ve
     out
 }
 
-fn normalize_tools(tools: Option<&Value>) -> Vec<Value> {
+pub(crate) fn normalize_tools(tools: Option<&Value>) -> Vec<Value> {
     let Some(Value::Array(arr)) = tools else { return Vec::new() };
     let mut out = Vec::with_capacity(arr.len());
     for t in arr {
@@ -418,7 +418,7 @@ fn reorder_tool_results(msgs: Vec<Qwen4Message>) -> Vec<Qwen4Message> {
     out
 }
 
-fn render_content_parts(segs: &mut Vec<EncodeSegment>, parts: &[Qwen4ContentPart], image_sentinel: bool) {
+pub(crate) fn render_content_parts(segs: &mut Vec<EncodeSegment>, parts: &[Qwen4ContentPart], image_sentinel: bool) {
     for part in parts {
         match part {
             Qwen4ContentPart::Text(t) => dt(segs, t),
@@ -853,8 +853,10 @@ fn parameter_close(val: &str) -> Option<usize> {
     None
 }
 
-/// Parse generated Qwen4 assistant token IDs (where `<think>` was already prefilled in the prompt
-/// when `thinking_prefilled_open == true`) into `(reasoning_content, content, tool_calls)`.
+/// Parse generated assistant token IDs for the shared Qwen4 / Qwen3.x tool protocol (where
+/// `<think>` was already prefilled in the prompt when `thinking_prefilled_open == true`) into
+/// `(reasoning_content, content, tool_calls)`. Tool-call parsing is all-or-nothing on
+/// `Tokenizer::qwen_tool_call_ids()`: without both IDs the literal markup stays content.
 pub fn parse_qwen4_generated_ids(
     tok: &Tokenizer,
     gen_ids: &[u32],
@@ -862,8 +864,12 @@ pub fn parse_qwen4_generated_ids(
 ) -> ParsedAssistantResponse {
     let id_think_o = tok.special_id(THINK_O);
     let id_think_c = tok.special_id(THINK_C);
-    let id_tc_o = tok.special_id(TOOL_CALL_O);
-    let id_tc_c = tok.special_id(TOOL_CALL_C);
+    // All-or-nothing tool-call capability: a tokenizer without both protocol IDs must keep
+    // tool-call markup as ordinary content (neither truncate content nor enter the tool parser).
+    let (id_tc_o, id_tc_c) = match tok.qwen_tool_call_ids() {
+        Some((open, close)) => (Some(open), Some(close)),
+        None => (None, None),
+    };
     let id_im_end = tok.special_id(IM_END);
     let id_eot = tok.special_id("<|endoftext|>");
 
