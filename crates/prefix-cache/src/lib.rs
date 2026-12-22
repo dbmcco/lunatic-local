@@ -79,6 +79,29 @@ pub fn session_key_from_tokens(tokens: &[u32]) -> Option<u64> {
     Some(h)
 }
 
+/// A queued writer keeps its checkpoint alive by holding this lease.
+#[must_use = "dropping the lease releases this writer's claim"]
+pub struct ParkLease {
+    _claim: std::sync::Arc<()>,
+}
+
+/// The checkpoint observes claims but never owns one.
+#[derive(Default)]
+pub struct ParkPin(std::sync::Weak<()>);
+
+impl ParkPin {
+    /// An identical second park shares the checkpoint without replacing the first claim.
+    pub fn pin(&mut self) -> ParkLease {
+        let claim = self.0.upgrade().unwrap_or_default();
+        self.0 = std::sync::Arc::downgrade(&claim);
+        ParkLease { _claim: claim }
+    }
+
+    pub fn held(&self) -> bool {
+        self.0.strong_count() != 0
+    }
+}
+
 impl PromptHints {
     /// Plan ascending `(token_pos, AnchorKind)` targets to snapshot strictly inside
     /// `(restored_len, prompt_len)` during chunked prefill.
@@ -1601,6 +1624,55 @@ impl PrefixCacheIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn park_lease_release_spares_the_overlapping_park() {
+        // Two checkpoints of one overlapping conversation: the earlier park's tokens are a
+        // prefix of the later writer's prompt, the exact shape the prefix scan matched on.
+        let mut early = ParkPin::default();
+        let mut late = ParkPin::default();
+        let lease_early = early.pin();
+        let lease_late = late.pin();
+        assert!(early.held() && late.held());
+        drop(lease_early);
+        assert!(!early.held(), "the released writer's own park must free");
+        assert!(late.held(), "an overlapping park must survive the other writer's release");
+        drop(lease_late);
+        assert!(!late.held());
+    }
+
+    #[test]
+    fn park_lease_identical_parks_share_one_pin() {
+        // Two queued writers parked the very same generation: the shared checkpoint stays
+        // pinned until both leases are gone.
+        let mut slot = ParkPin::default();
+        let first = slot.pin();
+        let second = slot.pin();
+        drop(second);
+        assert!(slot.held(), "the original writer still holds the shared park");
+        drop(first);
+        assert!(!slot.held());
+    }
+
+    #[test]
+    fn park_lease_abandonment_and_invalidation_free_the_pin() {
+        // A writer dropped with its request, without any release call, frees the pin at once.
+        let mut slot = ParkPin::default();
+        let lease = slot.pin();
+        assert!(slot.held());
+        drop(lease);
+        assert!(!slot.held(), "an abandoned park must free with its request");
+        // Engine invalidation (anchor replaced, bank overwritten, full reset) clears the
+        // checkpoint's half outright; a stale lease released afterwards must not re-pin it.
+        let stale = slot.pin();
+        slot = ParkPin::default();
+        assert!(!slot.held());
+        let again = slot.pin();
+        drop(stale);
+        assert!(slot.held(), "a stale lease must not free a replacement");
+        drop(again);
+        assert!(!slot.held());
+    }
 
     fn seq(start: u32, len: usize) -> Vec<u32> {
         (start..start + len as u32).collect()

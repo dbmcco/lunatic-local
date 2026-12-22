@@ -837,9 +837,9 @@ struct PrefixSlot {
     has_res_end: bool,
     exact_pred: Option<u32>,
     exact_logits: Option<Vec<f32>>,
-    /// A paused generation resumes from this anchor (`park_turn_end`): neither it nor its bank is evicted until
-    /// `release_park`.
-    pinned: bool,
+    /// A paused generation resumes from this anchor (`park_turn_end`): neither it nor its bank
+    /// is evicted while the request that parked it still holds its lease.
+    park: prefix_cache::ParkPin,
 }
 
 /// `QWEN4_EXACT_VERIFY=1`: batched (M>1) kernels compute every row exactly as M=1 decode does, so MTP's verify
@@ -1113,7 +1113,7 @@ fn prefix_slot_res_end_survives_logits_eviction_and_clears_on_ephemeral_reset() 
         has_res_end,
         exact_pred: Some(42),
         exact_logits: Some(vec![0.5; 4]),
-        pinned: false,
+        park: prefix_cache::ParkPin::default(),
     };
 
     // Slot 0 is oldest and has GPU `i_res_end` (`has_res_end == true`): evicting CPU `exact_logits`
@@ -2697,7 +2697,7 @@ impl Qwen4Gpu {
                 has_res_end: false,
                 exact_pred: None,
                 exact_logits: None,
-                pinned: false,
+                park: prefix_cache::ParkPin::default(),
             });
         }
 
@@ -2934,7 +2934,7 @@ impl Qwen4Gpu {
                     has_res_end: false,
                     exact_pred: None,
                     exact_logits: None,
-                    pinned: false,
+                    park: prefix_cache::ParkPin::default(),
                 });
             }
         }
@@ -2960,7 +2960,7 @@ impl Qwen4Gpu {
             ps.has_df2 = false;
             ps.kind = prefix_cache::AnchorKind::GenEnd;
             ps.session_key = None;
-            ps.pinned = false;
+            ps.park = Default::default();
             ps.last_used_tick = 0;
             ps.has_res_end = false;
             ps.exact_pred = None;
@@ -3238,7 +3238,7 @@ impl Qwen4Gpu {
         if let Some(i) = self.prefix_slots.iter().position(|s| {
             s.bank == target_bank && s.tokens.len() == len && s.tokens[..] == self.tok_hist[..len]
         }) {
-            return Some(i);
+            return (!self.prefix_slots[i].park.held()).then_some(i);
         }
         let max_pinned = if self.prefix_slots.len() >= 6 {
             2
@@ -3260,7 +3260,7 @@ impl Qwen4Gpu {
                 if let Some(i) = self
                     .prefix_slots
                     .iter()
-                    .position(|s| !s.pinned && !s.tokens.is_empty() && s.bank == AnchorBank::Ephemeral)
+                    .position(|s| !s.park.held() && !s.tokens.is_empty() && s.bank == AnchorBank::Ephemeral)
                 {
                     return Some(i);
                 }
@@ -3268,7 +3268,7 @@ impl Qwen4Gpu {
                     .prefix_slots
                     .iter()
                     .enumerate()
-                    .filter(|(_, s)| !s.pinned && !s.tokens.is_empty() && s.kind == AnchorKind::PinnedBase)
+                    .filter(|(_, s)| !s.park.held() && !s.tokens.is_empty() && s.kind == AnchorKind::PinnedBase)
                     .min_by_key(|(_, s)| s.last_used_tick)
                     .map(|(i, _)| i);
             }
@@ -3279,7 +3279,7 @@ impl Qwen4Gpu {
         if let Some((bi, sync_from)) = bank_plan {
             if sync_from < len {
                 if let Some(i) = self.prefix_slots.iter().position(|s| {
-                    !s.tokens.is_empty() && s.bank == AnchorBank::Bank(bi) && s.tokens.len() > sync_from
+                    !s.park.held() && !s.tokens.is_empty() && s.bank == AnchorBank::Bank(bi) && s.tokens.len() > sync_from
                 }) {
                     return Some(i);
                 }
@@ -3304,7 +3304,7 @@ impl Qwen4Gpu {
         if let Some(i) = self
             .prefix_slots
             .iter()
-            .position(|s| !s.pinned && !s.tokens.is_empty() && s.bank == AnchorBank::Ephemeral)
+            .position(|s| !s.park.held() && !s.tokens.is_empty() && s.bank == AnchorBank::Ephemeral)
         {
             return Some(i);
         }
@@ -3346,7 +3346,7 @@ impl Qwen4Gpu {
         };
 
         let eligible = |s: &PrefixSlot| -> bool {
-            if s.pinned {
+            if s.park.held() {
                 return false;
             }
             // An ephemeral anchor is disposable: any save may reclaim it regardless of its kind.
@@ -3417,7 +3417,7 @@ impl Qwen4Gpu {
                 let s = &self.prefix_slots[own[k].1];
                 ((s.kind != prefix_cache::AnchorKind::Periodic, own[k + 1].0 - prev, s.last_used_tick), own[k].1)
             })
-            .filter(|&(_, i)| !self.prefix_slots[i].pinned)
+            .filter(|&(_, i)| !self.prefix_slots[i].park.held())
             .min_by_key(|&(key, _)| key)
             .map(|(_, i)| i)
     }
@@ -3465,7 +3465,7 @@ impl Qwen4Gpu {
             return Ok(());
         }
         if !existing_same {
-            self.prefix_slots[slot_idx].pinned = false;
+            self.prefix_slots[slot_idx].park = Default::default();
         }
         self.prefix_slots[slot_idx].tokens.clear();
         self.prefix_slots[slot_idx].has_res_end = false;
@@ -3740,40 +3740,32 @@ impl Qwen4Gpu {
             } else {
                 // (c) Brand-new conversation OR true branch from an older turn:
                 //     allocate a free bank or evict the LRU bank (preferring `bi != live_bank_idx` so the parent stays intact!).
-                //     A bank holding a parked generation (`park_turn_end`) is taken only when every bank does.
-                let bi = self
-                    .attn_banks
-                    .iter()
-                    .position(|b| b.tokens.is_empty())
-                    .or_else(|| {
-                        (self.attn_banks.len() > 1)
-                            .then(|| {
-                                self.attn_banks
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(i, _)| Some(*i) != self.live_bank_idx && !self.pinned_bank(*i))
-                                    .min_by_key(|(_, b)| b.last_used_tick)
-                                    .map(|(i, _)| i)
-                            })
-                            .flatten()
-                    })
-                    .unwrap_or_else(|| {
-                        self.attn_banks
-                            .iter()
-                            .enumerate()
-                            .min_by_key(|(i, b)| (self.pinned_bank(*i), b.last_used_tick))
-                            .map(|(i, _)| i)
-                            .unwrap_or(0)
-                    });
+                //     Skip the save rather than evict a parked generation under saturation.
+                let Some(bi) = self.attn_banks.iter().enumerate()
+                    .filter(|(i, _)| !self.pinned_bank(*i))
+                    .min_by_key(|(i, b)| (!b.tokens.is_empty(), Some(*i) == self.live_bank_idx, b.last_used_tick))
+                    .map(|(i, _)| i)
+                else {
+                    return Ok(());
+                };
                 Some((bi, 0))
             }
         } else {
             None
         };
 
-        // Grow the target bank first if it can't hold `len` rows (copying only `[0..eff_from)` so evicted/fresh
-        // banks with `eff_from == 0` do zero dead-row GPU copies); on failure skip this save with every bank,
-        // anchor and live state left as it was.
+        // Reserve before growing: a rejected save must not replace the backing buffers.
+        let target_bank = match bank_plan {
+            Some((bi, _)) => AnchorBank::Bank(bi),
+            None => AnchorBank::Unbanked,
+        };
+        let session_key = self.prompt_hints.session_key;
+        let Some(slot_idx) = self.choose_anchor_slot(target_bank, len, kind, session_key, bank_plan) else {
+            // Low-priority GenEnd skipped when all slots hold higher-priority PromptEnd/PinnedBase anchors.
+            return Ok(());
+        };
+
+        // Grow before invalidating anything so a failed allocation leaves the cache intact.
         if let Some((bi, sync_from)) = bank_plan {
             let eff_from = if mtp_ok && self.attn_banks[bi].mtp_kv_len < sync_from {
                 0
@@ -3786,16 +3778,6 @@ impl Qwen4Gpu {
             }
         }
 
-        let target_bank = match bank_plan {
-            Some((bi, _)) => AnchorBank::Bank(bi),
-            None => AnchorBank::Unbanked,
-        };
-        let session_key = self.prompt_hints.session_key;
-        let Some(slot_idx) = self.choose_anchor_slot(target_bank, len, kind, session_key, bank_plan) else {
-            // Low-priority GenEnd skipped when all slots hold higher-priority PromptEnd/PinnedBase anchors.
-            return Ok(());
-        };
-
         // Pre-invalidate any bank prefix/anchors that are about to be overwritten so a failed GPU copy
         // can never leave a stale key pointing at partially overwritten buffers.
         if let Some((bi, sync_from)) = bank_plan {
@@ -3806,7 +3788,7 @@ impl Qwen4Gpu {
             for a in &mut self.prefix_slots {
                 if a.bank == AnchorBank::Bank(bi) && a.tokens.len() > sync_from {
                     a.tokens.clear();
-                    a.pinned = false;
+                    a.park = Default::default();
                     a.has_res_end = false;
                     a.exact_pred = None;
                     a.exact_logits = None;
@@ -3828,7 +3810,7 @@ impl Qwen4Gpu {
         let final_has_df2 = prev_has_df2 || df2_ok;
 
         if !prev_same {
-            self.prefix_slots[slot_idx].pinned = false;
+            self.prefix_slots[slot_idx].park = Default::default();
             self.prefix_slots[slot_idx].tokens.clear();
             self.prefix_slots[slot_idx].has_res_end = false;
             self.prefix_slots[slot_idx].exact_pred = None;
@@ -4861,7 +4843,7 @@ impl Qwen4Gpu {
     }
 
     fn pinned_bank(&self, bi: usize) -> bool {
-        self.prefix_slots.iter().any(|a| a.pinned && !a.tokens.is_empty() && a.bank == AnchorBank::Bank(bi))
+        self.prefix_slots.iter().any(|a| a.park.held() && !a.tokens.is_empty() && a.bank == AnchorBank::Bank(bi))
     }
 
     fn pinned_bank_count(&self) -> usize {
@@ -4876,10 +4858,11 @@ impl Qwen4Gpu {
 
     /// Park the generation that just ended so the same request can resume it later through the prefix cache
     /// (prompt + the tokens it wrote): pin its turn-end anchor, so neither it nor its history bank is evicted
-    /// while other requests run. `Some(len)` acknowledges that an anchor in a bank holds exactly the live history
-    /// (with MTP state when MTP is in use); `None` means nothing was pinned and the caller should resume at once.
-    /// `release_park` unpins it.
-    pub fn park_turn_end(&mut self) -> Option<usize> {
+    /// while other requests run. Returns the lease the parked request owns: releasing it (or dropping it with
+    /// the request) unpins the anchor and nothing else. An identical park by another queued request shares the
+    /// same pin, which then lasts until both leases are gone. `None` means nothing was pinned and the caller
+    /// should resume at once.
+    pub fn park_turn_end(&mut self) -> Option<prefix_cache::ParkLease> {
         let len = self.tok_hist.len();
         let need_mtp = self.has_mtp && self.dflash2.is_none() && self.batch_m >= 2;
         let i = self.prefix_slots.iter().position(|a| {
@@ -4888,18 +4871,7 @@ impl Qwen4Gpu {
                 && a.tokens[..] == self.tok_hist[..len]
                 && (!need_mtp || a.has_mtp)
         })?;
-        self.prefix_slots[i].pinned = true;
-        Some(len)
-    }
-
-    /// Unpin every parked point that is a prefix of `prompt`: call before running a parked request again, or when
-    /// its caller has left.
-    pub fn release_park(&mut self, prompt: &[u32]) {
-        for a in &mut self.prefix_slots {
-            if a.pinned && a.tokens.len() <= prompt.len() && prompt[..a.tokens.len()] == a.tokens[..] {
-                a.pinned = false;
-            }
-        }
+        Some(self.prefix_slots[i].park.pin())
     }
 
     fn is_cancelled(&self) -> bool {

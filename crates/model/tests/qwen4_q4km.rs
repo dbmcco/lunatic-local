@@ -688,9 +688,10 @@ fn qwen4_parked_generation_resumes_in_segments_identically_to_one_run() -> Resul
 
         let mut ids = prompt.clone();
         let mut written: Vec<u32> = Vec::new();
+        let mut park = None;
         let mut round = 0usize;
         while written.len() < TOTAL {
-            eng.release_park(&ids);
+            drop(park.take());
             let hit = eng.restore_prefix_or_reset(&gpu, &ids, use_mtp)?;
             if round > 0 {
                 assert!(hit + 1 >= ids.len(), "segment {round} should resume from the parked point, hit {hit} of {}", ids.len());
@@ -712,7 +713,10 @@ fn qwen4_parked_generation_resumes_in_segments_identically_to_one_run() -> Resul
             if written.len() == TOTAL {
                 break;
             }
-            assert!(eng.park_turn_end().is_some(), "segment {round}: the turn-end point should be in a bank");
+            park = eng.park_turn_end();
+            // An identical second writer leaves while the original still waits.
+            drop(eng.park_turn_end().expect("the checkpoint can have two writers"));
+            assert!(park.is_some(), "segment {round}: the turn-end point should be in a bank");
             // Four other prompts run to completion before the parked answer resumes: more than the three banks
             // it does not hold, so an unpinned answer would have been evicted.
             for k in 0..4 {
@@ -733,7 +737,7 @@ fn qwen4_parked_generation_resumes_in_segments_identically_to_one_run() -> Resul
         }
         assert_eq!(written, straight, "segments (mtp={use_mtp}) differ from one uninterrupted run");
         // Every pin was released by the resume: all four banks can be parked against again.
-        eng.release_park(&ids);
+        assert!(park.is_none());
         assert!(eng.can_park());
     }
     Ok(())
