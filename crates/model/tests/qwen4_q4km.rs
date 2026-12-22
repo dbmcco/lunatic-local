@@ -778,6 +778,46 @@ fn qwen4_four_warm_bases_survive_the_two_pinned_base_budget() -> Result<()> {
 }
 
 #[test]
+fn qwen4_full_banks_keep_the_waiting_history_and_match_cold_output() -> Result<()> {
+    let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_waiting_history")? else { return Ok(()) };
+    let sc = Sidecar::open(&tmp.join("toy.qsc"))?;
+    let cfg = Qwen4Config::from_gguf(&g)?;
+    let mut eng = Qwen4Gpu::new_with_slots(&g, &cfg, &sc, &gpu, 512, 2, None, false, None, 4)?;
+    eng.set_prefill_chunk_cap(Some(128));
+    let prompts: Vec<Vec<u32>> = (0..5u32)
+        .map(|a| (0..70u32).map(|i| (i * 7 + a * 13 + 1) % 120).collect())
+        .collect();
+    let mut next = prompts[0].clone();
+    next.extend([21; 10]);
+    let mut cold = Vec::new();
+    for waiting in [false, true] {
+        eng.reset_state(&gpu)?;
+        for (i, prompt) in prompts.iter().enumerate() {
+            if waiting && i == 4 {
+                let queued = next.clone();
+                eng.set_yield_probe(Some(std::sync::Arc::new(move || vec![(queued.clone(), 0)])));
+            }
+            assert_eq!(eng.restore_prefix_or_reset(&gpu, prompt, false)?, 0);
+            eng.generate_stream(&gpu, prompt, 1, None, &mut |_| true)?;
+        }
+        eng.set_yield_probe(None);
+        let hit = eng.restore_prefix_or_reset(&gpu, &next, false)?;
+        let mut out = Vec::new();
+        eng.generate_stream(&gpu, &next[hit..], 4, None, &mut |t| { out.push(t); true })?;
+        assert!(!out.is_empty());
+        if waiting {
+            assert!(hit >= prompts[0].len(), "waiting history restored only {hit}");
+            assert_eq!(out, cold);
+        } else {
+            assert_eq!(hit, 0, "control must actually evict the oldest history");
+            cold = out;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn qwen4_eight_agents_keep_branch_anchors_through_interleaved_rounds() -> Result<()> {
     let _gpu_lk = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some((gpu, tmp, g)) = toy_branch_engine("lunatic_q4_eight_agents")? else { return Ok(()) };

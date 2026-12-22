@@ -1406,6 +1406,39 @@ pub fn score_label_groups(tok: &Tokenizer, logits: &[f32], groups: &[Vec<String>
     softmax(&scores)
 }
 
+pub type DecisionResult = Result<(Vec<DecisionQuestion>, EvalMetrics, Option<f64>), DecisionErr>;
+
+/// Tokenized once outside the engine lock. Keep the branches distinct for
+/// scoring: the scheduler only uses their combined length as a work estimate.
+pub(crate) struct TextDecision {
+    shared_prefix_ids: Vec<u32>,
+    eval_items: Vec<(usize, Vec<Vec<String>>, Vec<u32>)>,
+    answers: Vec<Option<DecisionAnswer>>,
+}
+
+impl TextDecision {
+    // Only a single-question suffix belongs to a contiguous, restorable sequence.
+    pub(crate) fn work_ids(&self) -> Vec<u32> {
+        match self.eval_items.as_slice() {
+            [] => Vec::new(),
+            [(_, _, suffix)] => [self.shared_prefix_ids.as_slice(), suffix.as_slice()].concat(),
+            _ => self.shared_prefix_ids.clone(),
+        }
+    }
+
+    pub(crate) fn branch_tokens(&self) -> usize {
+        if self.eval_items.len() < 2 { 0 } else { self.eval_items.iter().map(|(_, _, s)| s.len()).sum() }
+    }
+}
+
+pub struct DecisionWork {
+    pub(crate) input: DecisionInput,
+    pub(crate) questions: Vec<DecisionQuestion>,
+    pub(crate) systemone: bool,
+    pub(crate) prepared: TextDecision,
+    pub(crate) reply: tokio::sync::oneshot::Sender<DecisionResult>,
+}
+
 pub struct EvalMetrics {
     pub model_name: String,
     pub answers: Vec<DecisionAnswer>,
@@ -1643,10 +1676,10 @@ pub fn evaluate_decisions_locked(
     questions: &[DecisionQuestion],
     is_systemone_err: bool,
 ) -> Result<EvalMetrics, DecisionErr> {
-    evaluate_decisions_body(eng, input, questions, is_systemone_err)
+    evaluate_decisions_body(eng, input, questions, is_systemone_err, None)
 }
 
-/// Unlocked wrapper for the HTTP decision routes, which have no request in the queue.
+/// Locking entry for backends and multimodal requests outside the Qwen4 text queue.
 pub fn evaluate_decisions(
     engine: &SharedEngine,
     input: &DecisionInput,
@@ -1664,7 +1697,62 @@ pub fn evaluate_decisions(
             });
         }
     };
-    evaluate_decisions_body(&mut eng, input, questions, is_systemone_err)
+    evaluate_decisions_body(&mut eng, input, questions, is_systemone_err, None)
+}
+
+impl DecisionWork {
+    pub(crate) fn prepare(
+        tok: &Tokenizer, input: DecisionInput, questions: Vec<DecisionQuestion>, systemone: bool,
+        reply: tokio::sync::oneshot::Sender<DecisionResult>,
+    ) -> Result<Self, DecisionErr> {
+        let prefix = format_shared_prefix(ModelDialect::Qwen, true, &render_state_with_image_sentinels(&input));
+        let prepared = prepare_text(tok, ModelDialect::Qwen, true, &prefix, &questions, systemone)?;
+        Ok(Self { input, questions, systemone, prepared, reply })
+    }
+
+    pub(crate) fn run(self, eng: &mut crate::Engine, wait_ms: f64) -> (usize, usize, bool) {
+        let result = evaluate_decisions_body(eng, &self.input, &self.questions, self.systemone, Some(self.prepared));
+        let (input, cached) = result.as_ref().map_or((0, 0), |m| (m.input_tokens, m.cached_tokens));
+        let ok = result.is_ok();
+        let _ = self.reply.send(result.map(|m| (self.questions, m, Some(wait_ms))));
+        (input, cached, ok)
+    }
+}
+
+fn prepare_text(
+    tok: &Tokenizer, dialect: ModelDialect, is_qwen4: bool, shared_prefix_str: &str,
+    questions: &[DecisionQuestion], systemone: bool,
+) -> Result<TextDecision, DecisionErr> {
+    let mk_err = |status, message: String| if systemone {
+        DecisionErr::systemone_bad(status, message)
+    } else {
+        DecisionErr::openai(status, message)
+    };
+    let mut answers = vec![None; questions.len()];
+    let shared_prefix_ids = tok
+        .encode(shared_prefix_str)
+        .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize prefix: {e}")))?;
+
+    let mut eval_items: Vec<(usize, Vec<Vec<String>>, Vec<u32>)> = Vec::with_capacity(questions.len());
+    for (orig_idx, q) in questions.iter().enumerate() {
+        if let Some(deg) = degenerate_answer(q) {
+            answers[orig_idx] = Some(deg);
+            continue;
+        }
+        if matches!(&q.kind, QuestionKind::Box { .. }) {
+            return Err(mk_err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "box question requires at least one image asset".into(),
+            ));
+        }
+        let (q_suffix, label_groups) = format_question_suffix(dialect, is_qwen4, q);
+        let suffix_ids = tok
+            .encode(&q_suffix)
+            .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize question: {e}")))?;
+        eval_items.push((orig_idx, label_groups, suffix_ids));
+    }
+
+    Ok(TextDecision { shared_prefix_ids, eval_items, answers })
 }
 
 fn evaluate_decisions_body(
@@ -1672,6 +1760,7 @@ fn evaluate_decisions_body(
     input: &DecisionInput,
     questions: &[DecisionQuestion],
     is_systemone_err: bool,
+    prepared: Option<TextDecision>,
 ) -> Result<EvalMetrics, DecisionErr> {
     let mk_err = |st: StatusCode, msg: String| {
         if is_systemone_err {
@@ -1794,39 +1883,15 @@ fn evaluate_decisions_body(
     };
     let image_tok_count: usize = encoded_images.iter().map(|i| i.n_tokens).sum();
 
-    let rendered_state_eff = render_state_with_image_sentinels(input);
-    let shared_prefix_str = format_shared_prefix(dialect, is_qwen4, &rendered_state_eff);
+    let render_prefix = || format_shared_prefix(dialect, is_qwen4, &render_state_with_image_sentinels(input));
 
     let mut total_input_tokens = 0usize;
     let mut total_cached_tokens = 0usize;
-    let mut answers: Vec<Option<DecisionAnswer>> = vec![None; questions.len()];
-
     if !has_images {
-        let shared_prefix_ids = eng
-            .tok
-            .encode(&shared_prefix_str)
-            .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize prefix: {e}")))?;
-
-        let mut eval_items: Vec<(usize, Vec<Vec<String>>, Vec<u32>)> = Vec::with_capacity(questions.len());
-        for (orig_idx, q) in questions.iter().enumerate() {
-            if let Some(deg) = degenerate_answer(q) {
-                answers[orig_idx] = Some(deg);
-                continue;
-            }
-            if matches!(&q.kind, QuestionKind::Box { .. }) {
-                return Err(mk_err(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "box question requires at least one image asset".into(),
-                ));
-            }
-            let (q_suffix, label_groups) = format_question_suffix(dialect, is_qwen4, q);
-            let suffix_ids = eng
-                .tok
-                .encode(&q_suffix)
-                .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("tokenize question: {e}")))?;
-            eval_items.push((orig_idx, label_groups, suffix_ids));
-        }
-
+        let TextDecision { shared_prefix_ids, eval_items, mut answers } = match prepared {
+            Some(text) => text,
+            None => prepare_text(&eng.tok, dialect, is_qwen4, &render_prefix(), questions, is_systemone_err)?,
+        };
         if eval_items.len() >= 2 && shared_prefix_ids.len() >= 16 {
             let _ = eng.prime_prefix_ephemeral(&shared_prefix_ids);
         }
@@ -1917,6 +1982,7 @@ fn evaluate_decisions_body(
         });
     }
 
+    let shared_prefix_str = render_prefix();
     let mut mm_answers = Vec::with_capacity(questions.len());
     for q in questions {
         if let Some(deg) = degenerate_answer(q) {

@@ -1248,26 +1248,53 @@ fn may_take_bank(request_batch: bool, b: BankView) -> bool {
     !request_batch || !b.protected
 }
 
-/// The bank a new conversation or true branch is saved into: a free bank, else the least recently used bank the
-/// request may take (not the live one, not pinned), interactive requests evicting batch banks first; else any bank it
-/// may take except a pinned bank. No eligible bank means this save is skipped.
-/// With no batch callers configured every bank is interactive and this is plain LRU, as before.
+/// Original replacement order. Empty first, then eligible non-live banks before the parent,
+/// batch before interactive, least recently used within a class.
 fn victim_bank(banks: &[BankView], live: Option<usize>, request_batch: bool) -> Option<usize> {
-    if let Some(i) = banks.iter().position(|b| b.empty) {
-        return Some(i);
+    banks.iter().position(|b| b.empty).or_else(|| {
+        banks.iter().enumerate()
+            .filter(|(_, b)| !b.pinned && may_take_bank(request_batch, **b))
+            .min_by_key(|(i, b)| (Some(*i) == live, !b.batch, b.tick))
+            .map(|(i, _)| i)
+    })
+}
+
+/// Compare only interchangeable victims. A holder, protected bank or live parent cannot
+/// become eligible through queue demand. A second usable copy costs no replay.
+fn victim_for_queue(
+    banks: &[BankView],
+    live: Option<usize>,
+    request_batch: bool,
+    probe: Option<&YieldProbe>,
+    restore: impl Fn(&[u32], Option<usize>) -> Option<(AnchorBank, usize)>,
+) -> Option<usize> {
+    let old = victim_bank(banks, live, request_batch)?;
+    let Some(probe) = probe else { return Some(old) };
+    if banks[old].empty || Some(old) == live {
+        return Some(old);
     }
-    let ok = |b: &BankView| !b.pinned && may_take_bank(request_batch, *b);
-    if banks.len() > 1 {
-        if let Some((i, _)) = banks
-            .iter()
-            .enumerate()
-            .filter(|(i, b)| Some(*i) != live && ok(b))
-            .min_by_key(|(_, b)| (!b.batch, b.tick))
-        {
-            return Some(i);
+    let candidate = |i: usize| {
+        let b = banks[i];
+        Some(i) != live && b.batch == banks[old].batch && !b.pinned && may_take_bank(request_batch, b)
+    };
+    if !(0..banks.len()).any(|i| i != old && candidate(i)) {
+        return Some(old);
+    }
+    // The probe releases the queue lock before any prefix comparisons. Independent
+    // question suffixes are unchanged by eviction, so they cancel in the difference.
+    let waiting = probe();
+    if waiting.is_empty() {
+        return Some(old);
+    }
+    let mut loss = vec![0usize; banks.len()];
+    for (ids, _) in waiting {
+        let Some((AnchorBank::Bank(i), hit)) = restore(&ids, None) else { continue };
+        if candidate(i) {
+            let fallback = restore(&ids, Some(i)).map_or(0, |(_, len)| len);
+            loss[i] = loss[i].saturating_add(hit.saturating_sub(fallback));
         }
     }
-    banks.iter().enumerate().filter(|(_, b)| ok(b)).min_by_key(|(_, b)| (!b.batch, b.tick)).map(|(i, _)| i)
+    (0..banks.len()).filter(|&i| candidate(i)).min_by_key(|&i| (loss[i], banks[i].tick))
 }
 
 #[cfg(test)]
@@ -1418,6 +1445,86 @@ mod bank_class_tests {
     fn an_interactive_request_evicts_batch_banks_before_its_own_class() {
         assert_eq!(victim_bank(&[bank(false, 1), bank(true, 9), bank(false, 3)], None, false), Some(1));
         assert_eq!(victim_bank(&[bank(false, 4), bank(false, 2)], None, false), Some(1));
+    }
+
+    #[test]
+    fn a_waiting_long_turn_keeps_its_only_deep_restore() {
+        let banks = [bank(false, 1), bank(false, 2), bank(false, 3)];
+        let probe: YieldProbe = std::sync::Arc::new(|| vec![(vec![7; 51_580], 0)]);
+        let restore = |ids: &[u32], omit| {
+            assert_eq!(ids.len(), 51_580);
+            Some(if omit == Some(0) { (AnchorBank::Bank(2), 627) } else { (AnchorBank::Bank(0), 51_000) })
+        };
+        assert_eq!(victim_for_queue(&banks, None, false, None, restore), Some(0));
+        assert_eq!(victim_for_queue(&banks, None, false, Some(&probe), restore), Some(1));
+        assert_eq!(banks.map(|b| b.tick), [1, 2, 3]);
+    }
+
+    #[test]
+    fn charge_only_missing_work_and_total_it_across_waiters() {
+        let banks = [bank(false, 1), bank(false, 2), bank(false, 3)];
+        // The same 12k restore is needed twice. Its 4k backup makes loss 16k.
+        // Dropping bank 1 costs 15k, not 25k: 10k remain in the live parent.
+        let probe: YieldProbe = std::sync::Arc::new(|| vec![(vec![0], 0), (vec![0], 0), (vec![1], 100_000)]);
+        let victim = victim_for_queue(&banks, Some(2), false, Some(&probe), |ids, omit| {
+            let i = ids[0] as usize;
+            Some(if omit == Some(i) {
+                (AnchorBank::Bank(2), [4_000, 10_000][i])
+            } else {
+                (AnchorBank::Bank(i), [12_000, 25_000][i])
+            })
+        });
+        assert_eq!(victim, Some(1));
+    }
+
+    #[test]
+    fn equal_fallbacks_and_unrestorable_waiters_do_not_change_lru() {
+        let banks = [bank(false, 1), bank(false, 2)];
+        let probe: YieldProbe = std::sync::Arc::new(|| vec![(vec![0], 0)]);
+        let choice = |hit: Option<(AnchorBank, usize)>| {
+            victim_for_queue(&banks, None, false, Some(&probe), |_, omit| {
+                if omit == Some(0) { Some((AnchorBank::Bank(1), 12_000)) } else { hit }
+            })
+        };
+        assert_eq!(choice(Some((AnchorBank::Bank(0), 12_000))), Some(0));
+        assert_eq!(choice(Some((AnchorBank::Ephemeral, 16_000))), Some(0));
+        assert_eq!(choice(None), Some(0));
+    }
+
+    #[test]
+    fn saturated_rotation_saves_three_chats_and_an_editor_without_more_banks() {
+        // Four histories have waiting continuations, four are idle. A ninth
+        // history needs a bank. Rotate every bank through the oldest position.
+        let active = [51_000, 33_000, 18_000, 4_000];
+        let probe: YieldProbe = std::sync::Arc::new(|| (0..4).map(|i| (vec![i], 0)).collect());
+        let empty: YieldProbe = std::sync::Arc::new(Vec::new);
+        let mut extra_reads = [0, 0];
+        for oldest in 0..8 {
+            let banks: [BankView; 8] = std::array::from_fn(|i| bank(false, ((i + 8 - oldest) % 8) as u64));
+            for (mode, snapshot) in [&empty, &probe].into_iter().enumerate() {
+                let evict = victim_for_queue(&banks, None, false, Some(snapshot), |ids, omit| {
+                    let i = ids[0] as usize;
+                    (omit != Some(i)).then_some((AnchorBank::Bank(i), active[i]))
+                }).unwrap();
+                if mode == 0 || oldest >= 4 {
+                    assert_eq!(evict, oldest);
+                }
+                extra_reads[mode] += active.get(evict).copied().unwrap_or(0);
+            }
+        }
+        assert_eq!(extra_reads, [106_000, 0]);
+    }
+
+    #[test]
+    fn no_competing_victim_does_not_scan_the_queue() {
+        let probe: YieldProbe = std::sync::Arc::new(|| panic!("no choice to make"));
+        let pinned = BankView { pinned: true, ..bank(false, 2) };
+        let free = BankView { empty: true, ..bank(true, 0) };
+        let b = bank(false, 1);
+        for banks in [[pinned, b], [b, free], [pinned; 2], [b, bank(true, 4)]] {
+            let choice = victim_for_queue(&banks, None, false, Some(&probe), |_, _| unreachable!());
+            assert_eq!(choice, victim_bank(&banks, None, false));
+        }
     }
 
     #[test]
@@ -4150,10 +4257,17 @@ impl Qwen4Gpu {
                 // (b) Same conversation with a re-serialized assistant reply on its latest turn (`r == last_prompt_len`):
                 Some((bi, self.live_restored_len))
             } else {
-                // (c) Brand-new conversation OR true branch from an older turn (`> 1024` tokens prior to bank tip):
-                //     a free bank or the LRU one this request may take (`victim_bank`; the live bank last, so the
-                //     parent stays intact). A batch request that finds only interactive banks saves nothing.
-                let Some(bi) = victim_bank(&views, self.live_bank_idx, self.request_batch) else {
+                // (c) New history or older branch. Prefer free space, then minimize
+                // replay for current waiters within the usual replacement class.
+                // Only relative prefill installs a full live queue probe. The batch-only
+                // probe is deliberately incomplete and must not influence residency.
+                let probe = if self.yield_any { None } else { self.yield_probe.as_ref() };
+                let need_mtp = self.dflash2.is_none() && self.has_mtp && self.batch_m >= 2;
+                let choice = victim_for_queue(&views, self.live_bank_idx, self.request_batch, probe, |ids, omit| {
+                    self.best_prefix_with_report(ids, need_mtp, false, false, omit)
+                        .0.map(|(slot, len, _)| (self.prefix_slots[slot].bank, len))
+                });
+                let Some(bi) = choice else {
                     eprintln!("Qwen4: no eligible history bank; prompt not saved");
                     return Ok(());
                 };
@@ -4338,7 +4452,7 @@ impl Qwen4Gpu {
     pub fn reusable_prefix_len_with_mtp(&self, prompt: &[u32], need_mtp: bool) -> usize {
         // Length-only: skip the full-bank LCP attribution pass (`build_simple_report`) that
         // the scheduling probe discards.
-        self.best_prefix_with_report(prompt, need_mtp, false, false)
+        self.best_prefix_with_report(prompt, need_mtp, false, false, None)
             .0
             .map(|(_, l, _)| l)
             .unwrap_or(0)
@@ -4356,7 +4470,7 @@ impl Qwen4Gpu {
         allow_exact_state_only: bool,
     ) -> Result<usize> {
         self.clear_restored_exact();
-        let (best, report) = self.best_prefix_with_report(prompt, need_mtp, allow_exact_state_only, true);
+        let (best, report) = self.best_prefix_with_report(prompt, need_mtp, allow_exact_state_only, true, None);
         self.last_prefix_report = report;
         let restored = self.restore_best(gpu, prompt, best)?;
         if let Some(t) = self.trial {
@@ -4373,6 +4487,7 @@ impl Qwen4Gpu {
         need_mtp: bool,
         allow_exact_state_only: bool,
         build_report: bool,
+        omit_bank: Option<usize>,
     ) -> (Option<(usize, usize, bool)>, prefix_cache::PrefixReport) {
         let need_df2 = self.dflash2.is_some();
         let mut best_aux: Option<(usize, usize)> = None; // (slot_idx, len)
@@ -4381,6 +4496,9 @@ impl Qwen4Gpu {
         let mut had_kv_evicted = false;
 
         for (si, ps) in self.prefix_slots.iter().enumerate() {
+            if matches!(ps.bank, AnchorBank::Bank(i) if omit_bank == Some(i)) {
+                continue;
+            }
             let l = ps.tokens.len();
             if l == 0 || l > prompt.len() {
                 continue;
@@ -5395,7 +5513,9 @@ impl Qwen4Gpu {
             return !probe().is_empty();
         }
         let margin = yield_margin();
-        probe().iter().any(|p| p.len() - self.reusable_prefix_len(p).min(p.len()) + margin < own_remaining)
+        probe().iter().any(|(ids, branches)| {
+            ids.len() - self.reusable_prefix_len(ids).min(ids.len()) + branches + margin < own_remaining
+        })
     }
 
     /// Save the live prefix to a bank for a yield, with a lease only if an anchor now
