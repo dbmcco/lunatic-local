@@ -37,6 +37,9 @@ const run = (s:ReturnType<typeof server>, mode:'solo'|'mixed'='solo',timeout=300
 test('no 250k on the 131k process or unknown context pair',async()=>{
   assert.throws(()=>validateCase(131072,250000))
   assert.throws(()=>validateCase(524288,250000))
+  validateCase(524288,500000)
+  assert.throws(()=>validateCase(262144,500000))
+  assert.throws(()=>validateCase(524288,500001))
   validateCase(131072,120000)
   validateCase(262144,120000)
   const s=server({cap:131072})

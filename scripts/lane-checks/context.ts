@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 import { setTimeout as pause } from 'node:timers/promises'
+import { trialFetch } from './trial-fetch.ts'
 import { proveIsolated } from './mixed.ts'
 import { streamProvider, loadTessera, type Fetch } from './stream-provider.ts'
 
@@ -15,6 +16,7 @@ type Row = {
 }
 
 export function validateCase(ctx:number, size:number) {
+  if (ctx===524288 && size===500000) return
   if (![131072,262144].includes(ctx) || ![120000,250000].includes(size) || size+32 > ctx)
     throw Error('unsupported context/input pair')
 }
@@ -116,7 +118,8 @@ async function main() {
   if(book.size!==size)throw Error('fixture size drift')
   console.log(JSON.stringify({mode,ctx,size,positions:book.positions,shared:book.shared}))
   if(mode==='prepare')return
-  const rows=await trial(book,ctx,mode==='solo'?'solo':'mixed',{send:fetch,report:r=>console.log(JSON.stringify(r))})
+  const timeout = size===500000 ? 1800000 : 900000
+  const rows=await trial(book,ctx,mode==='solo'?'solo':'mixed',{send:trialFetch,timeout,report:r=>console.log(JSON.stringify(r))})
   const result=evidence(rows,book,mode==='solo'?'solo':'mixed')
   console.log(JSON.stringify(result))
   if(!result.answersExact)process.exitCode=1

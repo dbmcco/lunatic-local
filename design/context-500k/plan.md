@@ -1,0 +1,6 @@
+# Long-context trial — 22 Dec 2026
+Goal: measure useful context without changing the live defaults. See essence.md and findings.md.
+1. Test a request-scoped, fixed-loopback HTTP stream with the existing Tessera deadline; prove cancellation, error stage, redirect refusal, no retry and a real 310 s silence. Keep 900 s for the matched 250k experiment; allow a declared 1800 s for the 500k measurement only.
+2. Prove the new length pair, renderer, reported usage and case isolation. No shared client settings.
+3. Add a default-off resident experiment to qwen4_gpu.rs. Test the initial and growth budget on CPU before wiring it into allocation. Charge real live buffers, projected anchors, all existing allocations and the entire replacement before release. Preserve claims, class and exact copy semantics. Never claim a refused save. Verify that stock stays unchanged.
+4. Build two comparable paths from the same source. Check model, eight banks, working set and restore binary. Only an exclusive, guarded window may exercise the GPU. First validate 250k solo then mixed. Stop on measurement or safety failure. Compare resident vs stock NVMe 500k only after that gate, with fresh processes and unchanged math. No retry loops. Restore original service settings in all cases; verify after the supervisor exits. No promotion from synthetic evidence.
