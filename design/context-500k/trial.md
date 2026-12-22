@@ -22,6 +22,9 @@ listener did not serve normal requests. The gateway continued to receive them.
 - 17:45:09 a new, tool-free Pi request via lunatic-gw returned exactly Tokyo.
   Gateway journal: HTTP 200, two output tokens, 524 ms. This was an independent
   check, not a replay of any user's turn.
+- 17:46:29 second supervisor run exited 0. Same production start, one
+  server at 131072 × 8 with vision, one matching guard, test port closed.
+  No successful retry from the affected session observed at this check.
 
 No further exclusive run based on observed quiet. Coordinate a real outage
 window or use separate hardware. Do not silently move local requests elsewhere.
