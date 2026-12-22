@@ -752,3 +752,32 @@ hanging up - most likely its own deadline firing while it held a queue slot, or 
 siblings. It belongs to whoever owns that writer and I am not going to editorialise it into an engine fault. **Worth one
 look because a writer that discards finished answers pays for the prefill twice.**
 
+
+## 35. 22 Dec 02:07 ET (UTC-05:00) - the abandons are caller budgets, counted properly at last
+
+Wake check for 00:07-02:07: 521 chat, 450 done, 36 `gone=1`, **168 requeues** (up from 53), 68 dropped, 0 cancels, **0
+panics**, health ok. Decode median 77.0, prefill median 811. **No restart**: the 21 Dec 22:00 process is now **4 h 07 m**
+old, the longest uninterrupted stretch since the cutover.
+
+**I split the abandons by whether the caller left before or after the first token, and the split is the whole story:**
+
+| class | count | total_ms median | min | max |
+|---|---|---|---|---|
+| left before first token | 28 | 2,067 | 100 | 4,780 |
+| left after tokens | 8 | 1,485 | 24 | 2,641 |
+
+28 of 36 left before a single token arrived, most of them at 2-4.8 s. Those are callers with a three-to-five second
+budget colliding with a queue that is now serving 168 prefill yields a window. **The lane is not failing them; they are
+leaving first.** The 8 that left mid-stream are the ones from section 34 - answers already paid for and thrown away.
+
+Five of the 36 are `companion-evelyn`, on a 13k prompt with 13,131 tokens cached: warm, fast, and still abandoned, which
+fits the same reading.
+
+**What this closes.** Every `gone=1` this lane has produced today now has a cause, and none of them is an engine fault:
+caller budgets too short for the queue (28), callers discarding finished answers (8), one 51.6k prompt larger than its
+own window (§23), and the tokenizer panic (§32). The lane's health number is not the interesting one; the caller's
+deadline is.
+
+**Still true and still unspent:** `fbbb231` fixes the panic and waits for the next rebuild, and the crontab still wakes
+this plan every two hours because nothing is pruned until a quiet day exists.
+
