@@ -11,6 +11,7 @@ use tokenizer::Tokenizer;
 pub mod decisions;
 pub mod http;
 pub mod inkling_chat;
+mod logprobs;
 pub mod mistral_chat;
 pub mod qwen4_chat;
 pub mod qwen35_chat;
@@ -2892,6 +2893,21 @@ impl Engine {
         cached_out: Option<&std::sync::atomic::AtomicUsize>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<(usize, usize)> {
+        self.chat_tokens_inner(ids, max_new, sample, prediction_tokens, shadow_views, cached_out, None, sink)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn chat_tokens_inner(
+        &mut self,
+        ids: &[u32],
+        max_new: usize,
+        sample: Option<(&SampleCfg, u64)>,
+        prediction_tokens: Option<&[u32]>,
+        shadow_views: &[Vec<u32>],
+        cached_out: Option<&std::sync::atomic::AtomicUsize>,
+        scores: Option<(&logprobs::Capture, &[u32])>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(usize, usize)> {
         let max_new = max_new.min(self.max_model_len as usize);
         publish_cached_out(cached_out, self.reusable_prefix_len(ids));
         let _ = (prediction_tokens, shadow_views);
@@ -2900,6 +2916,23 @@ impl Engine {
             count += 1;
             sink(t)
         };
+        // Scored requests take one target step at a time. Speculation only
+        // exposes verified IDs and cannot supply every predicting distribution.
+        if let Some((capture, stops)) = scores {
+            #[cfg(feature = "vulkan")]
+            if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), gpu, .. } = &mut self.backend {
+                let cached = q4.restore_prefix_or_reset(gpu, ids, false)?;
+                publish_cached_out(cached_out, cached);
+                q4.generate_stream_observed(
+                    gpu, &ids[cached..], max_new, sample,
+                    Some(&mut |id, logits| capture.record(id, logits, stops)),
+                    &mut s,
+                )?;
+                return Ok((count, cached));
+            }
+            let _ = (capture, stops);
+            bail!("token scores require the native Qwen4 backend");
+        }
         let _ = (ids, max_new, sample, &mut s);
         #[allow(unreachable_code)]
         {
@@ -3421,20 +3454,28 @@ fn exit_if_device_lost(e: &anyhow::Error) {
 
 pub enum QueueReply {
     Tokens(tokio::sync::mpsc::UnboundedSender<u32>),
+    Scored(tokio::sync::mpsc::UnboundedSender<u32>, logprobs::Capture),
     Decision(Box<decisions::DecisionWork>),
 }
 
 impl QueueReply {
+    fn scores(&self) -> Option<&logprobs::Capture> {
+        match self {
+            Self::Scored(_, scores) => Some(scores),
+            _ => None,
+        }
+    }
+
     fn is_closed(&self) -> bool {
         match self {
-            Self::Tokens(tx) => tx.is_closed(),
+            Self::Tokens(tx) | Self::Scored(tx, _) => tx.is_closed(),
             Self::Decision(work) => work.reply.is_closed(),
         }
     }
 
     fn tokens(&self) -> &tokio::sync::mpsc::UnboundedSender<u32> {
         match self {
-            Self::Tokens(tx) => tx,
+            Self::Tokens(tx) | Self::Scored(tx, _) => tx,
             Self::Decision(_) => unreachable!("decision took a generation-only path"),
         }
     }
@@ -3495,7 +3536,7 @@ impl QueuedGenReq {
 
     fn branch_tokens(&self) -> usize {
         match &self.tx {
-            QueueReply::Tokens(_) => 0,
+            QueueReply::Tokens(_) | QueueReply::Scored(..) => 0,
             QueueReply::Decision(work) => work.prepared.branch_tokens(),
         }
     }
@@ -4619,13 +4660,14 @@ pub fn drain_generation_queue(
             } else {
                 None
             };
-            let res = eng.chat_tokens_with_opts_and_cached(
+            let res = eng.chat_tokens_inner(
                 &item.ids,
                 item.max_new,
                 sample_ref,
                 item.prediction_tokens.as_deref(),
                 &item.shadow_views,
                 first_seg_cached_out,
+                item.tx.scores().map(|scores| (scores, stops.as_slice())),
                 &mut |t| {
                     if stops.contains(&t) || cancel.load(std::sync::atomic::Ordering::Acquire) {
                         return false;
@@ -5212,6 +5254,27 @@ mod queue_order_tests {
             slice: None,
         };
         (r, rx)
+    }
+
+    #[test]
+    fn logprobs_queue_retains_sender_and_request_scoped_scores() {
+        let (mut turn, mut rx) = req("scored", 5);
+        let cap = crate::logprobs::Capture::new(1);
+        turn.tx = super::QueueReply::Scored(turn.tx.tokens().clone(), cap.clone());
+        assert!(turn.live());
+        assert_eq!(turn.branch_tokens(), 0);
+        let mut q = std::collections::VecDeque::from([turn]);
+        for id in [65,66] {
+            let item = q.pop_front().unwrap();
+            item.tx.scores().unwrap().record(id, &[0.; 265], &[]).unwrap();
+            item.tx.tokens().send(id).unwrap();
+            assert_eq!(rx.try_recv().unwrap(),id);
+            q.push_back(item);
+        }
+        let tok = crate::http::tests::test_tokenizer("qwen4");
+        assert_eq!(cap.render(&tok,&[65,66],0..2).unwrap()["content"][1]["token"], "B");
+        drop(rx);
+        assert!(!q[0].live());
     }
 
     #[cfg(feature = "vulkan")]
