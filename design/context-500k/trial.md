@@ -167,3 +167,16 @@ verifies recovery only. The 200k result is direct, not a new Pi limit.
 
 Evidence: target/maintenance-1222-2116/{rung.log,solo.jsonl,mixed.jsonl,samples},
 aggregate server timing counters and the read-only gateway calls journal.
+
+## 22:00 ET (UTC-05:00) — 225k held before launch
+
+The 200k handback held: same production start, supervisor exit 0 after
+14 runs, one guarded server, vision on, test listener closed. After a
+burst of eight direct arrivals in two minutes the lane drained. At 22:02:01
+the preflight saw zero unmatched requests and 95 seconds without log
+activity. The final pre-launch idle check then refused with inflight.
+At 22:02:19 two more requests had arrived and one was still active. No
+controller PID, taken marker, supervisor change, outage or 225k inference.
+Do not reuse target/maintenance-1222-2200. The gateway journal alone did
+not show this demand. Next capacity test remains 225k original in a new
+window; use this one for offline changed-answer latency work.
