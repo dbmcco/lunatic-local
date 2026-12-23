@@ -70,3 +70,18 @@ The first parallel Node run during Rust compilation failed the old
 mixed.test.ts:258 timer test (unknown vs read). The unchanged test and
 suite passed serially and on a standalone parallel rerun. No timeout or
 assertion was relaxed. No inference, production launch or remote push.
+
+### Launch receipt, not overnight evidence
+
+At 14:12:13 ET (UTC-05:00) on 23 Dec, both detached observers were
+waiting at nice 15. Verified the six file pins on the original 27300a1
+and twelve on the companion b3f6bfb. Same production epoch and guard.
+The companion staged copy completed all 3504 cells in a six-window
+fake-clock rehearsal. No nightly cells claimed yet. Report destination
+target/plus-1223/run/morning.md, separate from target/night-1223/run/morning.md.
+Observe 22:00–04:00 ET (UTC-05:00); companion analyzes at +90 seconds
+after each closed hour. STOP in its directory stops further rounds.
+Neither observer wakes the host or survives reboot.
+
+Final validation: 109 Node, 38 Python, 131 serve library and 9 example
+Rust tests passed; strict ESM type check, rustfmt and codesign passed.
