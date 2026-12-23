@@ -894,3 +894,26 @@ panic. Nothing was restarted from this plan; the window belongs to the session t
 **For the record, so a future wake does not mistake it:** a missing `server.pid` plus a listener on 18099 plus a
 `port-*` worktree process is an experiment window. A missing `server.pid` with **no** listener anywhere is an outage.
 
+
+## 41. 23 Dec 00:07 ET (UTC-05:00) - the one arithmetic every caller on this lane needs
+
+22:07-00:07 was quiet: 92 chat, 88 done, **1 requeue**, 4 dropped, 0 panics, decode median 80.5, prefill median 864, no
+restart (the 21:33:20 process, 2 h 34 m, fixed binary, panic count still 11).
+
+**And 30 abandons anyway** - 24 of them before the first token, median wait 4.2 s, worst 62.6 s. With one requeue in
+the whole window there is no queue to blame. The caller's own prompt is the queue:
+
+| cold prompt | prefill at ~860 tok/s | caller's budget |
+|---|---|---|
+| 5,154 tokens (measured 5,322 ms) | 6.0 s | ~5 s |
+| 51,580 tokens (§23) | 60 s | 60 s |
+
+**The rule, in one line:** a caller's deadline must exceed `prompt_tokens / 850 + queue wait`, or it will hang up on its
+own request every time. At this lane's speed that means **about 1.2 ms per 1,000 cold prompt tokens**, so a 5 s budget
+fits ~4,000 tokens cold and nothing larger. Anything that sends 5k+ cold and waits 5 s is measuring its own impatience
+and calling it a slow model.
+
+**This has now been the same cause in four windows** (§23, §35, and twice tonight). The engine has not failed a request
+in thirteen hours. The next person who says "the lane is slow" should be asked for their prompt size and their deadline
+first, because those two numbers have explained every failure this soak has produced.
+
