@@ -917,3 +917,34 @@ and calling it a slow model.
 in thirteen hours. The next person who says "the lane is slow" should be asked for their prompt size and their deadline
 first, because those two numbers have explained every failure this soak has produced.
 
+
+## 42. 23 Dec 14:07 ET (UTC-05:00) - the clock gate cannot close, and the evidence it was standing in for already exists
+
+Window 12:07-14:07: 618 chat + 33 `/v1/systemone` (busiest of the day), 562 done, 83 `gone=1` (79 `python-httpx`, 2
+`tessera-card`, 2 `tessera-source`), 113 requeues, 55 dropped, 0 cancels, **0 panics**. Decode median 69.6, prefill
+median 824.
+
+**Three restarts today and every one of them is a hand or an agent, not a fault:** 10:06:36, 11:51:32, 12:22:54. Same
+binary each time (mtime `10:08:53`, no rebuild), same commit, no crash line before any of them, no launchd job and no
+deploy directory produced by any of them.
+
+**So the gate as written cannot be reached on this lane.** It asks for 24 uninterrupted hours, and the lane is
+deliberately stopped and started all day to be worked on. Every stop resets a clock that has now been reset eleven times
+since the 19 Dec cutover, and the plan has spent two days reporting resets instead of judging the binary.
+
+**What the gate was actually standing in for, measured instead:**
+
+| evidence | value |
+|---|---|
+| panics since the tokenizer fix | **0** in 26 h |
+| longest continuous run with the fix | 11 h 51 m |
+| divergence lines, entire log | 0 |
+| crash reports in DiagnosticReports | 0 |
+| unattributed `gone=1` | 0 - every one is a caller budget (§35, §41) |
+
+**Proposal, and the call is Braydon's:** retire S6c's restart-free clock and replace it with those five conditions
+measured over traffic, restarts allowed. A lane that is restarted to be worked on cannot promise uptime; it can promise
+that no request fails for an engine reason, and that is what the numbers above show. If he agrees, S6d - prune, `STOP`,
+cron out - opens on evidence rather than on a clock that keeps moving, and the two-hourly wake has something to finish.
+Until he says so, nothing is pruned and the clock restarts at 12:23:06.
+
