@@ -196,6 +196,7 @@ struct SrvCtx {
     supports_tools: bool,
     decision_only: bool,
     is_qwen4: bool,
+    native_qwen4: bool,
     extra_stops: Vec<u32>,
     default_effort: Option<String>,
     queue: Mutex<VecDeque<QueuedGenReq>>,
@@ -219,6 +220,7 @@ impl SrvCtx {
             supports_vision,
             decision_only,
             is_qwen4,
+            native_qwen4,
             extra_stops,
         ) = {
             let eng = engine.lock().unwrap_or_else(|p| p.into_inner());
@@ -232,6 +234,12 @@ impl SrvCtx {
                 eng.supports_vision(),
                 eng.is_decision_only(),
                 eng.is_qwen4(),
+                match &eng.backend {
+                    #[cfg(feature = "vulkan")]
+                    crate::Backend::Vulkan { graph: crate::ModelGraph::Qwen4(..), .. } => true,
+                    #[allow(unreachable_patterns)]
+                    _ => false,
+                },
                 eng.extra_stops.clone(),
             )
         };
@@ -252,6 +260,7 @@ impl SrvCtx {
             supports_tools,
             decision_only,
             is_qwen4,
+            native_qwen4,
             extra_stops,
             default_effort,
             queue: Mutex::new(VecDeque::new()),
@@ -2107,6 +2116,7 @@ fn enqueue_prepared(
     prepared: PreparedPrompt,
     max_new: usize,
     sample: Option<(model::sample::SampleCfg, u64)>,
+    scores: Option<crate::logprobs::Capture>,
 ) -> Result<(Arc<Job>, mpsc::UnboundedReceiver<u32>), (StatusCode, String)> {
     // Reject an over-context prompt here instead of letting the worker's Err collapse into a 200
     // with empty output: the engines refuse `prompt.len() > ctx`, and a prompt filling ctx leaves
@@ -2174,6 +2184,7 @@ fn enqueue_prepared(
         max_new,
         sample,
         stops: prepared.stops,
+        scores,
         tx,
         agent: REQUEST_AGENT.try_with(|a| a.clone()).unwrap_or_else(|_| "-".into()),
         slice: None,
@@ -3303,7 +3314,7 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
         shadow_views: Vec::new(),
         prompt_hints: prefix_cache::PromptHints::default(),
     };
-    let (job, rx) = match enqueue_prepared(ctx, prepared, max_new, sample_of(&v)) {
+    let (job, rx) = match enqueue_prepared(ctx, prepared, max_new, sample_of(&v), None) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -3518,6 +3529,19 @@ pub async fn collect_anthropic_text_message(
     })
 }
 
+fn with_chat_scores(
+    mut body: Value,
+    scores: Option<&crate::logprobs::Capture>,
+    tok: &tokenizer::Tokenizer,
+    ids: &[u32],
+    content: std::ops::Range<usize>,
+) -> anyhow::Result<Value> {
+    if let Some(scores) = scores {
+        body["choices"][0]["logprobs"] = scores.render(tok, ids, content)?;
+    }
+    Ok(body)
+}
+
 async fn chat_completions(
     ctx: Arc<SrvCtx>,
     body: &Bytes,
@@ -3546,6 +3570,12 @@ async fn chat_completions(
     let stop_seqs = match parse_stop_sequences(v.get("stop"), true) {
         Ok(s) => s,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
+    };
+    let scores = match crate::logprobs::options(
+        &v, ctx.is_qwen4 && ctx.native_qwen4, !images.is_empty(), !stop_seqs.is_empty(),
+    ) {
+        Ok(k) => k.map(crate::logprobs::Capture::new),
+        Err(msg) => return Ok(err_resp(msg, StatusCode::BAD_REQUEST)),
     };
     let req = GenReq {
         messages: msgs,
@@ -3580,7 +3610,7 @@ async fn chat_completions(
     if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
         prepared.prompt_hints.session_key = Some(sk);
     }
-    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample) {
+    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, scores.clone()) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -3622,8 +3652,8 @@ async fn chat_completions(
         if let Some(msg) = take_gen_error(&job) {
             return Ok(gen_error_resp(&msg));
         }
-        let mut parsed =
-            crate::qwen4_chat::parse_qwen4_generated_ids(&job.tok, &ids, job.qwen4_thinking_open);
+        let (mut parsed, content_range) =
+            crate::qwen4_chat::parse_with_content_range(&job.tok, &ids, job.qwen4_thinking_open);
         if !stop_seqs.is_empty() {
             if let Some(c) = parsed.content.take() {
                 if let Some((pos, _)) = find_earliest_stop(&c, &stop_seqs) {
@@ -3671,7 +3701,7 @@ async fn chat_completions(
         };
         let cached = job.cached_tokens.load(Ordering::Acquire);
         let rep = job.prefix_report.lock().unwrap().clone();
-        Ok(full_json_with_prefix(json!({
+        let body = json!({
             "id": id,
             "object": "chat.completion",
             "created": unix_now(),
@@ -3681,7 +3711,11 @@ async fn chat_completions(
                       "total_tokens": job.prompt_tokens() + ids.len(),
                       "prompt_tokens_details": {"cached_tokens": cached},
                       "completion_tokens_details": {"reasoning_tokens": reasoning_tokens}}
-        }), rep.as_ref()))
+        });
+        match with_chat_scores(body, scores.as_ref(), &job.tok, &ids, content_range) {
+            Ok(body) => Ok(full_json_with_prefix(body, rep.as_ref())),
+            Err(e) => Ok(gen_error_resp(&e.to_string())),
+        }
     } else if job.is_inkling || job.is_mistral {
         use crate::inkling_chat::{InklingPhase, InklingStep};
         use crate::mistral_chat::{MistralPhase, MistralStep};
@@ -4027,7 +4061,7 @@ async fn responses_openai(
     if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
         prepared.prompt_hints.session_key = Some(sk);
     }
-    let (job, rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample) {
+    let (job, rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, None) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -4437,7 +4471,7 @@ async fn messages(
     if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
         prepared.prompt_hints.session_key = Some(sk);
     }
-    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample) {
+    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, None) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -4937,11 +4971,11 @@ async fn decisions_systemone(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Real byte-level tokenizer with the Qwen3.5 special set, built via `from_hf_dir`.
-    fn test_tokenizer(model_type: &str) -> tokenizer::Tokenizer {
+    pub(crate) fn test_tokenizer(model_type: &str) -> tokenizer::Tokenizer {
         test_tokenizer_flags(model_type, true, true)
     }
 
@@ -6152,6 +6186,34 @@ mod tests {
         )
         .unwrap();
         tokenizer::Tokenizer::from_hf_dir(dir.path()).unwrap()
+    }
+
+    #[test]
+    fn logprobs_buffered_wire_projects_answer_and_preserves_default() {
+        let tok = test_tokenizer("qwen4");
+        let ids = [65, 260, 66, 67, 261, 68, 262];
+        let (parsed, span) = crate::qwen4_chat::parse_with_content_range(&tok, &ids, true);
+        let body = json!({"choices":[{"index":0,"message":{"content":parsed.content}}]});
+        assert_eq!(body["choices"][0]["message"]["content"], "BC");
+        assert_eq!(with_chat_scores(body.clone(), None, &tok, &ids, span.clone()).unwrap(), body);
+        let scores = crate::logprobs::Capture::new(2);
+        assert!(with_chat_scores(body.clone(), Some(&scores), &tok, &ids, span.clone()).is_err());
+        for &id in &ids {
+            let mut logits = [0.; 265];
+            logits[id as usize] = 2.;
+            scores.record(id, &logits, &[]).unwrap();
+        }
+        let output = with_chat_scores(body, Some(&scores), &tok, &ids, span).unwrap();
+        let wire: Value = serde_json::from_slice(&serde_json::to_vec(&output).unwrap()).unwrap();
+        let rows = wire["choices"][0]["logprobs"]["content"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        for (row, token) in rows.iter().zip(["B", "C"]) {
+            assert_eq!(row["token"], token);
+            assert_eq!(row["top_logprobs"].as_array().unwrap().len(), 2);
+            assert_eq!(row["top_logprobs"][0]["token"], token);
+            let p = row["logprob"].as_f64().unwrap().exp();
+            assert!((p - 1. / (1. + 264. * (-2.0_f64).exp())).abs() < 1e-12);
+        }
     }
 
     #[test]

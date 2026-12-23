@@ -6285,6 +6285,20 @@ impl Qwen4Gpu {
         sample: Option<(&SampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<SpecStats> {
+        self.generate_stream_observed(gpu, prompt, max_new, sample, None, sink)
+    }
+
+    /// Single-step target decode. The borrowed distribution predicts the token passed
+    /// to the sink, before any temperature or sampling filters, including exact hits.
+    pub fn generate_stream_observed(
+        &mut self,
+        gpu: &Gpu,
+        prompt: &[u32],
+        max_new: usize,
+        sample: Option<(&SampleCfg, u64)>,
+        mut observe: Option<&mut dyn FnMut(u32, &[f32]) -> Result<()>>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<SpecStats> {
         let exact_hit = if prompt.is_empty() {
             self.take_restored_exact()
         } else {
@@ -6296,19 +6310,16 @@ impl Qwen4Gpu {
         }
         let _ple_ka = self.ple_table.as_ref().map(|p| p.enter_active());
         let mut stats = SpecStats::default();
-        let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
-        let mut rng = sample.map(|(_, seed)| Rng::new(seed));
-        let mut logits_buf = if !greedy { vec![0.0f32; self.cfg.vocab_size as usize] } else { Vec::new() };
-
+        let mut sampler = sample.filter(|(sc, _)| !(sc.temp <= 0.0)).map(|(sc, seed)| (sc, Rng::new(seed)));
+        let scored = observe.is_some();
+        let need_logits = scored || sampler.is_some();
+        let mut logits_buf = Vec::new();
         let t0 = std::time::Instant::now();
         let (mut next_tok, mut pos) = if let Some((ep, _, elog)) = exact_hit {
-            let nt = if greedy {
-                ep
-            } else {
-                let (sc, _) = sample.unwrap();
-                let lo = self.materialize_restored_logits(gpu, elog)?;
-                sample_logits(&lo, sc, rng.as_mut().unwrap())
-            };
+            let nt = pick_target(ep, &mut sampler, scored, &mut logits_buf, |buf| {
+                *buf = self.materialize_restored_logits(gpu, elog)?;
+                Ok(())
+            })?;
             (nt, self.tok_hist.len() as u32)
         } else {
             let pos0 = self.tok_hist.len() as u32;
@@ -6319,7 +6330,7 @@ impl Qwen4Gpu {
                 let mut off = 0usize;
                 let mut nt = 0u32;
                 let m = self.batch_m;
-                let keep_last_m1 = !greedy;
+                let keep_last_m1 = need_logits;
                 if m > 1 && self.cmd_batch.is_some() {
                     while off + m <= prompt.len() - usize::from(keep_last_m1) {
                         let slice = &prompt[off..off + m];
@@ -6341,14 +6352,11 @@ impl Qwen4Gpu {
                 nt
             };
             let end_pos = pos0 + prompt.len() as u32;
-            let nt = if !greedy {
-                let (sc, _) = sample.unwrap();
-                self.read_full_logits(gpu, &mut logits_buf)?;
-                sample_logits(&logits_buf, sc, rng.as_mut().unwrap())
-            } else {
-                raw_pred
-            };
-            let cap_logits = self.capture_m1_exact_logits(gpu, (!greedy).then_some(&logits_buf)).unwrap_or(None);
+            let nt = pick_target(raw_pred, &mut sampler, scored, &mut logits_buf, |buf| {
+                buf.resize(self.cfg.vocab_size as usize, 0.);
+                self.read_full_logits(gpu, buf)
+            })?;
+            let cap_logits = self.capture_m1_exact_logits(gpu, need_logits.then_some(&logits_buf)).unwrap_or(None);
             let _ = self.save_prefix_ckpt_exact(
                 gpu,
                 false,
@@ -6362,19 +6370,18 @@ impl Qwen4Gpu {
 
         let prompt_end_len = pos as usize;
         for i in 0..max_new {
+            if let Some(callback) = observe.as_deref_mut() {
+                callback(next_tok, &logits_buf)?;
+            }
             if !sink(next_tok) || i + 1 >= max_new || pos >= self.ctx {
                 break;
             }
             let (arg, secs) = self.step(gpu, next_tok, pos)?;
             stats.verify_secs += secs;
             stats.rounds += 1;
-            next_tok = if greedy {
-                arg
-            } else {
-                let (sc, _) = sample.unwrap();
-                self.read_full_logits(gpu, &mut logits_buf)?;
-                sample_logits(&logits_buf, sc, rng.as_mut().unwrap())
-            };
+            next_tok = pick_target(arg, &mut sampler, scored, &mut logits_buf, |buf| {
+                self.read_full_logits(gpu, buf)
+            })?;
             pos += 1;
         }
         // Save a distinct turn-end bonus anchor (never allowed to evict PromptEnd/PinnedBase!).
@@ -8135,4 +8142,47 @@ impl Qwen4Gpu {
         }
         Ok(stats)
     }
+}
+
+/// One read for sampling and observation together. Do not replace the greedy
+/// prediction with a second argmax or derive a probability from a filtered draw.
+fn pick_target(
+    greedy_id: u32,
+    sampler: &mut Option<(&SampleCfg, Rng)>,
+    scored: bool,
+    buf: &mut Vec<f32>,
+    read: impl FnOnce(&mut Vec<f32>) -> Result<()>,
+) -> Result<u32> {
+    if scored || sampler.is_some() {
+        read(buf)?;
+    }
+    Ok(match sampler {
+        Some((cfg, rng)) => sample_logits(buf, cfg, rng),
+        None => greedy_id,
+    })
+}
+
+#[test]
+fn logprobs_greedy_reads_only_on_request_and_sampled_reads_once() -> Result<()> {
+    let mut buf = Vec::new();
+    let mut sampler = None;
+    assert_eq!(pick_target(7, &mut sampler, false, &mut buf, |_| panic!("ordinary greedy read"))?, 7);
+    let mut calls = 0;
+    let mut load = |buf: &mut Vec<f32>| { calls += 1; *buf = vec![1., 2.]; Ok(()) };
+    // The decoder's chosen ID, not the rank of the re-materialized logits, is authoritative.
+    assert_eq!(pick_target(0, &mut sampler, true, &mut buf, &mut load)?, 0);
+    assert_eq!(buf, [1., 2.]);
+    let cfg = SampleCfg { temp: 1., top_k: 1, ..SampleCfg::default() };
+    let mut sampler = Some((&cfg, Rng::new(1)));
+    assert_eq!(pick_target(0, &mut sampler, true, &mut buf, &mut load)?, 1);
+    assert_eq!(pick_target(0, &mut sampler, false, &mut buf, &mut load)?, 1);
+    assert_eq!(calls, 3);
+    let mut restored = Some(vec![2., 1.]);
+    assert_eq!(pick_target(1, &mut sampler, true, &mut buf, |b| {
+        *b = restored.take().unwrap();
+        Ok(())
+    })?, 0);
+    assert_eq!(buf, [2.,1.]);
+    assert!(pick_target(1, &mut sampler, true, &mut buf, |_| bail!("read failed")).is_err());
+    Ok(())
 }
