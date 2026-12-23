@@ -35,4 +35,4 @@ Independent arms. A cold start must not vote twice; never count a stopped reader
 - [x] Red: count boundaries, bad/absent data, scope, schedule, private output, timeout and one-shot claims. Prove six rounds and closing output on a short synthetic clock.
 - [x] Green: existing local log only; fixed timestamps and bounded reads. Open observation at 22:00 and run a fresh CPU replay at each hour-end, publish hourly totals and a morning comparison. No request content on disk.
 - [x] Check with Python unittest, full lane Node tests, ESM type-check, review, commit selected paths. Rehearse six accelerated windows.
-- [ ] Pin committed code and verify the detached process separately in the private run directory.
+- [x] Pinned 27300a1, matched both preview tables and verified the detached process separately at 13:38:24 ET (UTC-05:00). Overnight results pending.
