@@ -295,3 +295,80 @@ serve.log}; prior mixed.server counters in maintenance-1222-{2003,2116}.
 All 30 modeled resumption cases checked; 3 model and 6 serve CPU tests
 passed (chunk splits, ring, MoE tiles, plain and interactive anchor plans).
 No measured speedup or new model answers.
+
+## 00:35 ET (UTC-05:00), 23 Dec — the short readers waited to start
+
+CPU only. No launch, interruption or handback. Production unchanged at
+131072 × 8 with vision, same start, guard and binary; supervisor 93 runs,
+last exit 0, no test listener. Active demand: at 00:40:03 ET (UTC-05:00)
+the preceding seven minutes had 35 direct arrivals, 12 dropped before
+running and 23 done lines (five marked gone). No inference about why.
+Do not interrupt returning traffic on the strength of an idle snapshot.
+
+### Measured queue delay, not an assumption about memory bandwidth
+
+Matched all 14 synthetic concurrent full hits to their server events in
+the 160k and 200k mixed trials, including out-of-order completions. For
+these short answers wall_ms minus total_ms estimates time before the
+first run. A sliced answer's total starts at its first segment and includes
+subsequent pauses. Run to first generated token was 0–1 ms. Adding wait
+plus first_ms matched client first content to within 8 ms on every probe.
+
+| Long read | Pre-run median / max ms | Sum before group started / sum pre-run ms |
+| --- | ---: | ---: |
+| 160k | 1257 / 2209 | 8785 / 9039 |
+| 200k | 1111 / 2062 | 7739 / 7988 |
+
+17.027 of 17.104 summed client seconds were spent before running. Of
+that wait, 97.0% preceded even the first short start in each group of
+2, 3 and 2 after the three yields. Estimate group opening by earliest
+done timestamp minus total_ms; enqueue by done minus wall_ms. These
+are summed waits, not elapsed GPU time. Intervals from long arrival or
+previous group finish to next opening: 2494/2467/2498 and 2411/2407/2433
+ms. They include overhead and are not isolated Metal kernel timings.
+
+For the long reads first_ms restarts after prefill requeue, unlike the
+client clock. The final segments excluded 8306 / 8063 ms of wall time.
+Use the client's full first-content clock, not that server field, for
+matched throughput (serve/src/lib.rs:3490,4601,4670–4703,4727,4749–4753).
+
+### What a smaller chunk can and cannot buy
+
+The 1024 cap adds a possible yield inside each 2048 interval. Holding
+observed arrivals and interval ends fixed, only 3/7 short requests per
+run were enqueued by each respective midpoint. At 40% and 60%, counts
+were 2 and 5 at 160k, 2 and 4 at 200k. This sensitivity check is not a
+latency prediction. Earlier saves and service move later boundaries.
+The work-margin test had ample room even charging all 1736 tokens plus
+1024; an actual yield still needs a probe, banks and an acknowledged
+save (qwen4_gpu.rs:5962–5983,6116–6150). Prefer the matched 160k mixed
+test over changing restore code. Keep the fixed stride and check actual
+resume phase as above; compare throughput, strict replies and edit hits.
+The trials sampled only early traffic, not a short call deep into a read.
+
+### Restore cost model, checked against the GGUF and copy path
+
+Q8, FP16 recurrent state, inline MTP, exact residual and MTP restored:
+34,778,112 bytes of fixed copy payload. Switching back when live KV no
+longer matches adds 11 × (1088 × n + 256 × floor(n/4)) bytes. Total
+54.15 MiB at 1736, 1.921 GiB at 160k, 2.393 GiB at 200k. Matching live
+KV skips the attention copy. These are conditional payloads, not measured
+bandwidth or an assertion about which checkpoints were present. See
+model/src/qwen4_gpu.rs:2339–2370,4133–4178,5148–5204; vk/src/metal.rs:1104
+and vk/objc/metal_rt.mm:1192,1369–1405. The 200k client repeat took
+15 ms solo and 108 ms following seven revisits; subtracting them does
+not isolate the copy. The 141834 ms solo edit still read 101683 tokens.
+
+Unit correction to inner main 6945c04 §41 (not edited): 850 tokens/s
+means 1.176 **seconds** per thousand, not milliseconds. Across the five
+160/200/250k cold runs here the client took 1.326–1.406 s per thousand
+including contention where present. Neither a timeout nor a memory limit
+explains the completed 250k strict mismatch on this evidence. A longer
+deadline alone cannot repair a wrong answer. Next capacity case: 225k
+original only in a safe window.
+
+Evidence: target/offline-1223-0035/{sensitivity.py,sensitivity,traffic.rs,
+bytes} against target/maintenance-1222-{2003,2116}/mixed.{server,jsonl}
+and solo client rows including 1826. Checked 11 payload sizes. CPU tests:
+54 portable serve, 1 Metal-feature queue test (no device), 23 model,
+13 Node context. No new inference, GPU timings or measured speedup.
