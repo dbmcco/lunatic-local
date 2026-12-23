@@ -105,7 +105,8 @@ def publish(path,content):
     pending.unlink()
 
 
-def run(root,log,day,now=lambda:time.time_ns()//1000000,sleep=time.sleep):
+def run(root,log,day,now=lambda:time.time_ns()//1000000,sleep=time.sleep,*,
+        experiment=None,summary=None,settle_ms=5000):
     (root/'claimed').touch(exist_ok=False)
     start,end = schedule(day)
     def until(target):
@@ -124,7 +125,7 @@ def run(root,log,day,now=lambda:time.time_ns()//1000000,sleep=time.sleep):
     print('observing',flush=True)
     for i in range(6):
         lo = start+i*HOUR
-        if not until(lo+HOUR+5000):
+        if not until(lo+HOUR+settle_ms):
             return
         if not os.path.samestat(ident,log.stat()) or log.stat().st_size < ident.st_size:
             raise ValueError('log replaced')
@@ -132,12 +133,12 @@ def run(root,log,day,now=lambda:time.time_ns()//1000000,sleep=time.sleep):
         seed = 1200+i*12
         if closed(now()+90000,end,root):
             return
-        report = simulate(seed,windows)
+        report = (experiment or simulate)(seed,windows)
         slot = dict(start=lo,seed=seed,counts=counts,**report)
         publish(root/f'hour-{i}.json',json.dumps(slot,allow_nan=False))
         print('hour',i+1,'observed',counts['request'],'requests',flush=True)
     if not closed(now(),end,root):
-        publish(root/'morning.md',summarize(reports(root)))
+        publish(root/'morning.md',(summary or summarize)(reports(root)))
         print('complete',flush=True)
 
 
