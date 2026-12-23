@@ -633,3 +633,38 @@ Original 0.6.1 intact, production settings unchanged. No second take.
   10:09:34, 14 arrivals including checks, 13 done (three gone=1 with zero
   generated), one dropped. Cannot attribute these to the outage from this
   evidence. Only the short probe appeared in the gateway over that period.
+
+## 23 Dec 2026, 10:31 ET (UTC-05:00) — renewed attempt stopped for live impact
+
+**Hold 131072.** After renewed approval at 10:27, used a fresh operator
+and independent sidecar in target/maintenance-1223-1031 at 9d26eda.
+Same candidate, rollback dependencies and absolute 10:50 cutoff. Scope:
+continue from smoke, not repeat earlier passed groups. The remaining
+time did not guarantee the full battery. No other callers were paused.
+
+The private smoke fixture reproduced the old failure, then passed the
+five synthetic answers including the one-option shortcut, ten rejection
+paths and a separate nonzero shortcut cache rejection. It now requires
+zero input and output for that case, zero cache when reported, the same
+exact winner, and positive input for scored cases. See http.rs:4799–4805.
+26 operator tests passed. This is offline evidence only.
+
+All times ET (UTC-05:00). Drain at 10:31:07, released at 10:31:12. The
+test server was starting when two live gateway calls failed at 10:31:18
+and 10:31:20 (HTTP 502, connect-error, 1 ms each, no output). Direct
+refusals are not visible in this journal. The operator stopped for
+gateway impact. No trial request, no completed live smoke, no new 200k
+solo, mixed, append or Pi measurement. No inference about model quality.
+
+Return started 10:31:28; original 0.6.1 started 10:32:02.167, answer and
+four warm-ups verified 10:32:41, supervisor restored 10:32:47. One
+precheck at 10:32:57 found traffic and sent nothing. After drain, the
+only short Pi probe matched exactly at 10:33:15 (HTTP 200, no fallback,
+two tokens, 532 ms). No further attempt. A safe repeat needs a confirmed
+pause covering gateway and direct callers or separate hardware.
+
+At 10:34:45 the second supervisor run had exited 0, same start, one
+original 131072 × 8 server and guard, vision enabled, test listener and
+trial group gone. Through that check: 13 requests since restart including
+checks, 13 done, one marked gone=1; cause unknown. Do not repeat the
+post check or start another operator from either directory.
