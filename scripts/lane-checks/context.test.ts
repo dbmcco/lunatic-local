@@ -8,7 +8,7 @@ function fixture() {
     first: 'Jetty = 641', changed: 'Jetty = 285'}
 }
 
-function server(o: { drift?: number; stale?: boolean; cap?: number; missing?: boolean; hang?: boolean; cross?:boolean; omitCached?:boolean; fast?:boolean } = {}) {
+function server(o: { answer?: string; drift?: number; stale?: boolean; cap?: number; missing?: boolean; hang?: boolean; cross?:boolean; omitCached?:boolean; fast?:boolean } = {}) {
   const requests:string[] = []
   const send:Fetch = async (url, init) => {
     assert.equal(init.redirect, 'manual')
@@ -22,7 +22,7 @@ function server(o: { drift?: number; stale?: boolean; cap?: number; missing?: bo
     if (o.hang) return new Promise((_,reject) => init.signal!.addEventListener('abort',()=>reject(new Error('cancelled'))))
     if (long && !o.fast) await new Promise(r=>setTimeout(r,45))
     const line = message.split('\n')[0]
-    const text = !long ? (o.cross ? 'The code for this desk is 153.' : line) : (o.stale || message.endsWith('641') ? '739 641 823' : '739 285 823')
+    const text = !long ? (o.cross ? 'The code for this desk is 153.' : line) : o.answer ?? (o.stale || message.endsWith('641') ? '739 641 823' : '739 285 823')
     const usage = {prompt_tokens:long?250000+(o.drift??0):820, completion_tokens:5,
       prompt_tokens_details:o.omitCached ? {} : {cached_tokens:long?0:800}}
     const lines = [{choices:[{delta:{content:text}}]}, ...(o.missing?[]:[{choices:[],usage}])]
@@ -97,7 +97,42 @@ test('a completed run without seven overlaps or exact repeats is not evidence of
   }
   const ok=evidence(rows,book,'mixed')
   assert.equal(ok.complete,true)
+  const cold=rows.find(r=>r.phase==='fresh')!
+  cold.cached=1
+  assert.equal(evidence(rows,book,'mixed').complete,false)
+  cold.cached=0
   assert.equal(ok.correctionUnrestored,30)
   rows.find(r=>r.phase==='correction')!.cached=book.shared+1
   assert.equal(evidence(rows,book,'mixed').complete,false)
+})
+
+test('the length ladder allows measured steps and matched controls only',()=>{
+  for(const [ctx,n] of [[262144,121000],[262144,160000],[262144,225000],
+    [393216,250000],[393216,275000],[393216,375000],[524288,375000],[524288,450000]])
+    validateCase(ctx,n)
+  for(const [ctx,n] of [[262144,119000],[262144,160001],[131072,160000],
+    [262144,251000],[393216,376000],[524288,501000],[262144,NaN],[300000,250000]])
+    assert.throws(()=>validateCase(ctx,n))
+})
+test('diagnostics report digit order without accepting or saving a nonliteral answer',async()=>{
+  for(const [answer,runs,matches] of [
+    ['note: 739, 641, 823.',3,[true,true,true]],
+    ['739 285 823',3,[true,false,true]],
+    ['739 0641 823',3,[true,false,true]],
+    ['739 641',2,null],
+    ['739 641 823 123',4,null],
+    ['no digits',0,null],
+  ] as const){
+    const rows=await run(server({fast:true,answer}))
+    assert.equal(rows[0].exact,false)
+    assert.deepEqual(rows[0].digits,{runs,matches})
+    assert.ok(!JSON.stringify(rows[0].digits).includes(answer))
+  }
+})
+test('reverse order tests the very same correction cold, with its own expected answer',async()=>{
+  const s=server({fast:true})
+  const rows=await trial(fixture(),262144,'solo',{send:s.send,order:'reverse'})
+  assert.deepEqual(s.requests,['Jetty = 285','Jetty = 285','Jetty = 641'])
+  assert.ok(rows.every(r=>r.exact))
+  assert.ok(rows.every(r=>r.digits?.matches?.every(Boolean)))
 })

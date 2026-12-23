@@ -91,13 +91,17 @@ fn tokenizer(path: &str) -> Result<Tokenizer> {
     Ok(tok)
 }
 
+fn supported(size: usize) -> bool {
+    (120_000..=500_000).contains(&size) && size % 1000 == 0
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let tok = tokenizer(&args.next().context("expected GGUF path")?)?;
     let size: usize = args.next().context("expected size")?.parse()?;
     ensure!(
-        matches!(size, 120000 | 250000 | 500000) && args.next().is_none(),
-        "expected 120000, 250000 or 500000"
+        supported(size) && args.next().is_none(),
+        "expected 120000 through 500000 in steps of 1000"
     );
     let a = build(&tok, size, false)?;
     let b = build(&tok, size, true)?;
@@ -114,6 +118,16 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ladder_bounds() {
+        for size in [120_000, 121_000, 160_000, 250_000, 499_000, 500_000] {
+            assert!(supported(size));
+        }
+        for size in [0, 119_000, 160_001, 500_001, 501_000, usize::MAX] {
+            assert!(!supported(size));
+        }
+    }
 
     #[test]
     fn unique_records_and_one_correction() {
@@ -134,7 +148,10 @@ mod tests {
     #[ignore = "needs QWEN_TEST_GGUF; CPU only"]
     fn counts_on_real_vocabulary() -> Result<()> {
         let tok = tokenizer(&std::env::var("QWEN_TEST_GGUF")?)?;
-        for size in [120_000, 250_000, 500_000] {
+        for size in [
+            120_000, 121_000, 140_000, 160_000, 200_000, 225_000, 250_000, 275_000, 375_000,
+            450_000, 500_000,
+        ] {
             let a = build(&tok, size, false)?;
             let b = build(&tok, size, true)?;
             for case in [&a, &b] {
