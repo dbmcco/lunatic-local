@@ -372,3 +372,57 @@ bytes} against target/maintenance-1222-{2003,2116}/mixed.{server,jsonl}
 and solo client rows including 1826. Checked 11 payload sizes. CPU tests:
 54 portable serve, 1 Metal-feature queue test (no device), 23 model,
 13 Node context. No new inference, GPU timings or measured speedup.
+
+## 01:30 ET (UTC-05:00), 23 Dec — measured CPU win too small to ship
+
+No exclusive run. At 01:30:12 ET (UTC-05:00) the current log had 357
+requests, 299 done and 57 dropped: one unaccounted for despite inflight
+reporting zero. At 01:30:28 the preceding hour had 175 direct arrivals,
+traffic in every five-minute bin, 47 drop events and 128 done lines.
+No corresponding Lunatic rows in the gateway journal. At 01:34:47 the
+same production start was healthy with vision and guard, supervisor 121
+runs / last exit 0, test listener closed. No takeover or deployment.
+
+### Is the host scanning redundant checkpoints on a long restore?
+
+Yes in a controlled layout, but do not confuse this with the queue delay.
+Qwen4 chooses the restore **before** calling build_simple_report; the
+scheduler's length-only lookup skips that report (qwen4_gpu.rs:4995–5005,
+5130–5145; prefix-cache/src/lib.rs:305–357). Benchmarked just that CPU
+report against two isolated alternatives, not a server or cache policy:
+
+1. Compare exact blocks of 64 token IDs, then find the first difference
+   within a differing block and handle the tail normally.
+2. After a nonempty candidate, skip comparisons whose maximum possible
+   match (shorter input length) cannot strictly beat the current best.
+   Ties keep the first entry. Do not stop at restored length: a later
+   entry can explain a longer overlap. That negative control failed.
+
+Same binary per comparison, rustc opt-level 3, alternating order, two
+warmup pairs then 22 timed pairs of batches per direction. Real vocabulary,
+synthetic 200k original/revised and 200069 append, seven 1736-token short
+histories. Modeled 8 banks plus 7 short and 16 deep checkpoint entries,
+not a captured GPU layout. Median microseconds per report in original
+order, current / combined; parentheses show reverse:
+
+| Case | Current | Both changes |
+| --- | ---: | ---: |
+| Repeat | 559.179 (578.883) | 19.267 (19.504) |
+| Append | 562.387 (560.062) | 19.375 (19.604) |
+| Middle edit | 401.362 (405.421) | 86.317 (87.733) |
+| Short hit | 1.317 (1.342) | 0.244 (0.232) |
+| Cold, only seven short entries | 0.078 (0.077) | 0.109 (0.108) |
+
+On append the block comparison alone was about 3× and the length bound
+alone about 9× faster in this layout. Combined saved ~0.54 ms; on an
+exact repeat without checkpoint entries it saved only ~0.04 ms. All
+22 combined pairs won in each direction for the long hits, all 22 lost
+on cold divergence. No end-to-end gain measured. Leave the shared library
+alone; this cannot explain seconds of waiting. Next engineering comparison
+is still the matched 160k prefill test if demand genuinely clears.
+
+Scratch only: target/offline-1223-0130/{compile.py,arms.py,check.rs,
+coverage.rs,candidate.rs,measure.rs,prune,measure,bound-results,both-results}.
+Compared all report fields, not just lengths: 106632 boundary/flag and
+357504 ordered comparisons passed for the combined candidate; 34 stock
+prefix-cache unit tests passed. No model inference, no server code change.
