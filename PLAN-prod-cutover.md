@@ -875,3 +875,22 @@ python3 scripts/tokenizer_panic_probe.py            # --port, --log optional
 **Ledger note:** from 17:43:13 the panic count must stay at 11. If it moves, it is a regression, and the probe says so
 before a person has to read the log.
 
+
+## 40. 22 Dec 20:07 ET (UTC-05:00) - prod is down, and it is a scheduled stop, not a crash
+
+Window 18:07-20:03: 177 requests, 164 done, 38 `gone=1` (all `python-httpx`), 5 requeues, 13 dropped, **0 panics**,
+decode median 68.4, prefill median 856. Then **last activity 20:03:20 and 8099 refused connections from 20:04 onward**,
+still refusing at 20:09.
+
+**Not a crash.** `lsof` shows pid 57554, 4 minutes old, running
+`.worktrees/port-062/target/release/lunatic-local serve ...` and listening on **18099**. The other session drained
+production for a port-062 evaluation and has not restored it yet. `server.pid` is gone with the drain, as it was on
+every previous stop.
+
+**What this costs:** prod inference for however long the evaluation runs, and the soak clock again. The last clean start
+was 18:37:26 on the fixed binary, panic count still 11, so the tokenizer fix has now served two restarts without a
+panic. Nothing was restarted from this plan; the window belongs to the session that opened it.
+
+**For the record, so a future wake does not mistake it:** a missing `server.pid` plus a listener on 18099 plus a
+`port-*` worktree process is an experiment window. A missing `server.pid` with **no** listener anywhere is an outage.
+
