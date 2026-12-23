@@ -668,3 +668,65 @@ original 131072 × 8 server and guard, vision enabled, test listener and
 trial group gone. Through that check: 13 requests since restart including
 checks, 13 done, one marked gone=1; cause unknown. Do not repeat the
 post check or start another operator from either directory.
+
+## 23 Dec 2026, 11:10–12:00 ET (UTC-05:00) — 200k continuation
+
+**Hold 131072.** All 38 direct context answers were exact. The warm
+follow-up reported 200011 cached, not the predeclared 200000. The last
+case therefore exited 3 (incomplete), not 1 (wrong answer). Long Pi was
+not run. No promotion or second attempt. All times ET (UTC-05:00).
+
+One approved continuation at f28c40a; private target/maintenance-1223-1110.
+Same candidate bde10c9c…, separate sidecar, 262144 × 8, vision, resident,
+elastic off. Fresh processes per case. Earlier native and regression
+groups not repeated. The new operator records but does not stop on
+zero-output connection refusals for the intentionally offline model.
+29 operator and 53 client tests passed. Controller started 11:10:53 with
+one outstanding, waited for drain at 11:11:02, released 11:11:07.
+
+- Smoke 5/5 live: choice, typed, multi, singleton and blue image.
+  The singleton returned the correct choice with zero input/output/cache.
+- Solo 3/3, mixed 31/31; first content/close ms below, client clock.
+  All six reader replies matched all three digit positions. Middle edit
+  restored 98317 of 99896 shared tokens in both (1579 short).
+
+| Reader | Cold | Repeat | Middle edit |
+| --- | ---: | ---: | ---: |
+| Solo | 267830/268000 | 17/184 | 142536/142706 |
+| Mixed | 261203/261371 | 89/250 | 134932/135092 |
+| Cached tokens, both | 0 | 200000 | 98317 |
+
+Seven distinct 1736-token histories had full hits before/during/after.
+All seven arrived +1000–7000 ms and completed by +7877 ms within cold
+prefill. Median/worst first ms before 6/8, during 902/1851, after 5/5;
+worst concurrent gap 246, close 2209. Early overlap only.
+
+Append cold 1/1, warm sequence 3/3 exact, with matched server usage
+and identical final POST hashes. Final 200069-token transcript: cold
+first/close 260320/260500 ms, cached 0. Warm sequence first/close
+265519/265709, 16/181, 356/530 ms; cached 0/200000/200011. Only 58
+tokens remained on the final request. All four replies matched three
+digit positions. This uses a canonical prior answer, not a live replay.
+
+scripts/lane-checks/context.ts:166–176 requires the original prompt
+boundary. context.test.ts:169–176 explicitly rejects the assistant-end
+case. The extra 11 coincide with the rendered canonical assistant tokens
+(crates/serve/examples/context_register.rs:118–132) and repeat output
+length. Count alone cannot identify the checkpoint. Offline replay of
+the frozen validator reproduced both results; changing only the count to
+200000 in memory flips complete (append-analysis.log). Do not rescore.
+Next: distinguish verified assistant-prefix reuse from prompt-only reuse
+with direct checkpoint evidence; finish the isolated long Pi comparison
+before changing either installed limit. No 200k gateway evidence.
+
+Across 1161 server samples, minimum free 34%, peak process RSS 31.20 GiB
+(not GPU allocation), swap used and swapouts unchanged, no sampled display
+stall. No trial panic, disconnected request or generation error observed.
+At 11:34:49 append exited 3. Handback began 11:34:50, fixed 0.6.1 started
+11:35:14.175; answer and four warm-ups verified 11:35:42, supervised
+11:35:48. Original hash, vision, eight slots, guard, 131072 context,
+closed trial port and worker exit verified. Same start after supervisor
+run 3, exit 0. Short Pi exact at 11:39:37, HTTP 200, 524 ms, no fallback.
+No Lunatic gateway rows from controller start through supervised return;
+direct refusals can be invisible. Restart to 11:40:00: 13 requests, 13
+done including two gone=1, cause unknown.
