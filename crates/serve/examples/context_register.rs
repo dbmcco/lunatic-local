@@ -95,10 +95,41 @@ fn supported(size: usize) -> bool {
     (120_000..=500_000).contains(&size) && size % 1000 == 0
 }
 
+// The canonical prior answer is fixed synthetic content. Use precisely the same
+// transcript for the independent cold reference and the appended warm request.
+fn follow_up(tok: &Tokenizer, first: &Case, reverse: bool) -> Result<serde_json::Value> {
+    use serve::qwen4_chat::{parse_rich_messages, render_qwen4_tokens_with_hints};
+    let (old, new) = if reverse {
+        ("285", "641")
+    } else {
+        ("641", "285")
+    };
+    let assistant = format!("739 {old} 823");
+    let user = format!(
+        "Correction to the register: Jetty = {new}. All other codes are unchanged. {QUESTION}"
+    );
+    let raw = json!([{"role":"user","content":first.text},
+        {"role":"assistant","content":assistant},{"role":"user","content":user}]);
+    let rich = parse_rich_messages(None, &raw);
+    let ids = render_qwen4_tokens_with_hints(tok, &rich, None, None, Some("none"), true)?.0;
+    let shared = common(&first.ids, &ids);
+    ensure!(
+        ids.len() > first.ids.len() && shared > first.positions[2],
+        "follow-up rendering drift"
+    );
+    Ok(json!({"assistant":assistant,"user":user,"size":ids.len(),"shared":shared}))
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let tok = tokenizer(&args.next().context("expected GGUF path")?)?;
     let size: usize = args.next().context("expected size")?.parse()?;
+    let follow = match args.next().as_deref() {
+        None => None,
+        Some("append-original") => Some(false),
+        Some("append-reverse") => Some(true),
+        _ => anyhow::bail!("expected append-original or append-reverse"),
+    };
     ensure!(
         supported(size) && args.next().is_none(),
         "expected 120000 through 500000 in steps of 1000"
@@ -107,11 +138,12 @@ fn main() -> Result<()> {
     let b = build(&tok, size, true)?;
     let shared = common(&a.ids, &b.ids);
     ensure!(a.positions == b.positions && shared >= a.positions[1] && shared < a.positions[1] + 12);
-    println!(
-        "{}",
-        json!({"size": size, "positions": a.positions, "shared": shared,
-                           "first": a.text, "changed": b.text})
-    );
+    let mut book = json!({"size": size, "positions": a.positions, "shared": shared,
+                           "first": a.text, "changed": b.text});
+    if let Some(reverse) = follow {
+        book["follow"] = follow_up(&tok, if reverse { &b } else { &a }, reverse)?;
+    }
+    println!("{book}");
     Ok(())
 }
 
@@ -142,6 +174,34 @@ mod tests {
             assert!(!b.contains("Jetty = 641"));
             assert_ne!(a, b);
         }
+    }
+
+    #[test]
+    #[ignore = "needs QWEN_TEST_GGUF; CPU only"]
+    fn follow_up_uses_the_rendered_transcript_in_both_directions() -> Result<()> {
+        let tok = tokenizer(&std::env::var("QWEN_TEST_GGUF")?)?;
+        for reverse in [false, true] {
+            let original = build(&tok, 160_000, reverse)?;
+            let f = follow_up(&tok, &original, reverse)?;
+            let (old, new) = if reverse {
+                ("285", "641")
+            } else {
+                ("641", "285")
+            };
+            assert_eq!(f["assistant"], format!("739 {old} 823"));
+            let user = f["user"].as_str().unwrap();
+            assert!(user.contains(&format!("Jetty = {new}")) && !user.contains(old));
+            let raw = json!([{"role":"user","content":original.text},
+                {"role":"assistant","content":f["assistant"]},{"role":"user","content":user}]);
+            let rich = serve::qwen4_chat::parse_rich_messages(None, &raw);
+            let ids =
+                serve::qwen4_chat::render_qwen4_tokens(&tok, &rich, None, None, Some("none"))?.0;
+            assert_eq!(f["size"], ids.len());
+            assert_eq!(f["shared"], common(&ids, &original.ids));
+            assert!(ids.len() > original.ids.len());
+            assert!(common(&ids, &original.ids) >= original.positions[2]);
+        }
+        Ok(())
     }
 
     #[test]

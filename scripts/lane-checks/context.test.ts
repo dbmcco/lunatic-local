@@ -8,13 +8,15 @@ function fixture() {
     first: 'Jetty = 641', changed: 'Jetty = 285'}
 }
 
-function server(o: { answer?: string; drift?: number; stale?: boolean; cap?: number; missing?: boolean; hang?: boolean; cross?:boolean; omitCached?:boolean; fast?:boolean } = {}) {
+function server(o: { hits?:number[]; answer?: string; drift?: number; stale?: boolean; cap?: number; missing?: boolean; hang?: boolean; cross?:boolean; omitCached?:boolean; fast?:boolean } = {}) {
   const requests:string[] = []
+  const bodies:string[]=[]
   const send:Fetch = async (url, init) => {
     assert.equal(init.redirect, 'manual')
     if (url === TEST_BASE+'/v1/models')
       return Response.json({data:[{id:MODEL, owned_by:'lunatic-local', max_model_len:o.cap ?? 262144}]})
     assert.equal(url, TEST_CHAT)
+    bodies.push(String(init.body))
     const req = JSON.parse(String(init.body))
     const message = req.messages.at(-1).content
     const long = message.includes('Jetty')
@@ -23,13 +25,13 @@ function server(o: { answer?: string; drift?: number; stale?: boolean; cap?: num
     if (long && !o.fast) await new Promise(r=>setTimeout(r,45))
     const line = message.split('\n')[0]
     const text = !long ? (o.cross ? 'The code for this desk is 153.' : line) : o.answer ?? (o.stale || message.endsWith('641') ? '739 641 823' : '739 285 823')
-    const usage = {prompt_tokens:long?250000+(o.drift??0):820, completion_tokens:5,
-      prompt_tokens_details:o.omitCached ? {} : {cached_tokens:long?0:800}}
+    const usage = {prompt_tokens:long?250000+(req.messages.length===3?52:0)+(o.drift??0):820, completion_tokens:5,
+      prompt_tokens_details:o.omitCached ? {} : {cached_tokens:o.hits?.[requests.length-1] ?? (long?0:800)}}
     const lines = [{choices:[{delta:{content:text}}]}, ...(o.missing?[]:[{choices:[],usage}])]
     return new Response(lines.map(x=>'data: '+JSON.stringify(x)+'\n\n').join('')+'data: [DONE]\n\n',
       {headers:{'content-type':'text/event-stream'}})
   }
-  return {send, requests}
+  return {send, requests, bodies}
 }
 const run = (s:ReturnType<typeof server>, mode:'solo'|'mixed'='solo',timeout=3000) =>
   trial(fixture(),262144,mode,{send:s.send,step:1,timeout})
@@ -135,4 +137,47 @@ test('reverse order tests the very same correction cold, with its own expected a
   assert.deepEqual(s.requests,['Jetty = 285','Jetty = 285','Jetty = 641'])
   assert.ok(rows.every(r=>r.exact))
   assert.ok(rows.every(r=>r.digits?.matches?.every(Boolean)))
+})
+
+test('same follow-up cold and warm, in both directions, with a changed answer',async()=>{
+  const {appendEvidence}=await import('./context.ts')
+  for(const order of ['original','reverse'] as const){
+    const f=fixture(), reverse=order==='reverse'
+    const follow={assistant:reverse?'739 285 823':'739 641 823',user:reverse?f.first:f.changed,
+      size:250052,shared:249998}
+    const b={...f,follow}
+    const cold=server({fast:true}), warm=server({fast:true,hits:[0,250000,249998]})
+    const one=await trial(b,262144,'append-cold',{send:cold.send,order})
+    const three=await trial(b,262144,'append',{send:warm.send,order})
+    assert.deepEqual(three.map(r=>r.phase),['fresh','repeat','append'])
+    assert.equal(cold.bodies.length,1)
+    assert.equal(cold.bodies[0],warm.bodies[2])
+    assert.deepEqual(JSON.parse(cold.bodies[0]).messages,[
+      {role:'user',content:reverse?f.changed:f.first},
+      {role:'assistant',content:follow.assistant},{role:'user',content:follow.user}])
+    for(const [rows,mode] of [[one,'append-cold'],[three,'append']] as const){
+      const result=appendEvidence(rows,b,mode)
+      assert.ok(result.complete && result.answersExact)
+      assert.equal(result.uncached,mode==='append'?54:250052)
+      assert.doesNotMatch(JSON.stringify({rows,result}),/Jetty|739 641|739 285/)
+    }
+    for(const n of [249997,249999,0]){
+      three[2].cached=n
+      assert.equal(appendEvidence(three,b,'append').complete,false)
+    }
+    one[0].cached=1
+    assert.equal(appendEvidence(one,b,'append-cold').complete,false)
+  }
+})
+test('reject stale follow-ups, bad counts and missing transcript metadata',async()=>{
+  const {appendEvidence}=await import('./context.ts')
+  const b={...fixture(),follow:{assistant:'739 641 823',user:'Jetty = 285',size:250052,shared:250000}}
+  const s=server({fast:true,stale:true})
+  const rows=await trial(b,262144,'append-cold',{send:s.send})
+  assert.equal(appendEvidence(rows,b,'append-cold').answersExact,false)
+  await assert.rejects(trial(b,262144,'append-cold',{send:server({fast:true,drift:-1}).send}),/usage/)
+  const none=server({fast:true})
+  await assert.rejects(trial(fixture(),262144,'append',{send:none.send}),/follow/)
+  await assert.rejects(trial(b,262144,'append',{send:none.send,order:'reverse'}),/follow/)
+  assert.equal(none.requests.length,0)
 })

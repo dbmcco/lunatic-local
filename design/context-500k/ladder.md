@@ -75,3 +75,33 @@ load, other histories and recovery. Allow about 20 minutes for the pair,
 including time to restore. This is not a prediction of linear scaling.
 At 19:55 ET (UTC-05:00) production had 74 requests in the preceding hour,
 longest interval without an arrival 136 seconds. Wait for coordinated use.
+
+## Changed-answer follow-up — separate latency diagnostic
+
+The operator compares a fixed three-message input on two independent fresh
+servers. In append-cold send only that transcript. In append, first read the
+unmodified register, then repeat, then send the same transcript. Its first
+message is the register, its second the canonical prior assistant answer,
+and its third a user amendment to the middle code plus the original question.
+Reverse swaps which code is current. The canonical answer is synthetic in
+both arms. No live answer text is persisted. The local reader decides what
+the updated codes are; code checks strict answers and token accounting only.
+
+Per the design challenge, measure the two HTTP-rendered token sequences
+including chat framing. Report the literal common input prefix, not just
+the UTF-8 or user-text prefix. Require zero cold hits and full repeat.
+For warm append compare actual reuse to that shared input prefix. Anything
+short is a miss; anything above it needs attribution to generation state.
+Neither is credited as the matched prefix case. Hold weights, math, anchor
+settings, chunk size and history count constant. Keep the original middle
+edit separate. The prior answer is visible and the new value is recent;
+this cannot prove long-range recall, change a length gate or replace mixed.
+
+CPU check: `node scripts/lane-checks/context.ts prepare-append 262144 200000 "$GGUF" original`
+and repeat with `reverse`. Measurement modes `append-cold` (one request)
+and `append` (fresh, repeat, follow-up) are for separate, coordinated
+test processes only. A pair uses the same order and settings. Do not mix
+the two orders when computing a time difference. Standard solo and mixed
+retain their original middle edit. No client duration limit has changed.
+The final append evidence row reports uncached tokens and shared input
+separately. Read strict matches, cache counts and per-phase time as well.

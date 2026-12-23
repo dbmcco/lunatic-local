@@ -180,3 +180,22 @@ controller PID, taken marker, supervisor change, outage or 225k inference.
 Do not reuse target/maintenance-1222-2200. The gateway journal alone did
 not show this demand. Next capacity test remains 225k original in a new
 window; use this one for offline changed-answer latency work.
+
+### 22:06 ET (UTC-05:00) — offline follow-up evidence, not hardware inference
+
+At 200k, the normal middle rewrite shares 99896 input tokens and restored
+98317 in the prior run. The synthetic three-message follow-up instead
+renders to 200069 tokens with all 200000 original input tokens in common,
+in both directions. Only 69 new input tokens **if** the full common prefix
+is restored. This is an opportunity to measure, not a cache or speed claim.
+The earlier answer and recent correction make the question different.
+
+The CPU renderer used the actual vocabulary and HTTP message rules. A
+network-disabled mock through Tessera compared cold and warm final request
+bodies: identical 267264 bytes within each direction. Response counts and
+cache hits in that mock were simulated. Standard 225k preparation still
+gave positions 11264 / 112387 / 213495 and shared 112391. No new GPU run.
+53 Node tests and 4 Rust example tests passed (including the two real
+vocabulary checks); TypeScript and rustfmt checks passed. See ladder.md
+for modes. Next offline work: independently check the control and assess
+the prefill chunk/anchor interaction. Next capacity case is still 225k.

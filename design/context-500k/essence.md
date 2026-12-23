@@ -14,6 +14,7 @@ Find the largest demonstrated usable input on the 96 GiB M3 Max alongside seven 
 - reuse: reuse requires identical tokens and matching state. Measure uncached suffix, checkpoint bytes restored, time until first content, maximum gap and completion separately.
 - workload: one deep history is the first workload, not a permanent assignment. Measure fully cold, repeated, corrected and growing histories separately. Contention needs a warm control and observed overlap.
 - comparison: change one factor at a time. Measure the original and edited register in both orders. Count literal digit runs and position matches separately from the exact reply. Neither replaces the exact test.
+- append: compare one fixed three-message transcript cold vs after a matched read and repeat. Count exact rendered input, common prompt tokens, actual hits, remaining input and changed answer separately. A copied prior answer fails.
 
 ## Blocks
 - have kernel: Tessera grants, meters and revocation on synthetic calls.
@@ -31,13 +32,14 @@ Find the largest demonstrated usable input on the 96 GiB M3 Max alongside seven 
 - policy window: one exclusive GPU process only under a coordinated handover, eight histories, no lost live claims. Stop on swap growth or display stalls.
 
 ## Language
-A CPU register command selects vocabulary and wrapped length (120000 to 500000 by 1000) and the direction of the single-code edit; later trial rows pair a valid window, load, history edit and expert placement with exact answers, usage, timings and failures.
+A CPU register command selects vocabulary and wrapped length (120000 to 500000 by 1000) and the direction of the single-code edit; later trial rows pair a valid window, load, history edit and expert placement with exact answers, usage, timings and failures; optional append and append-cold modes measure the same changed-answer transcript.
 
 ## Forbids
 - Silent shortening, summaries in place of source text, fabricated progress, implicit retries or moving a caller deadline to hide a failure.
 - Replacing seven histories with fewer slots, assuming eight full histories fit or discarding a pinned checkpoint to save space.
 - Live prompts, uncoordinated GPU starts, production changes or a claim about Pi from a direct test.
 - Logging replies, treating a substring as a correct answer, assuming failures are monotonic in length or calling a warm start cold.
+- Crediting a late correction as a middle rewrite, treating a canonical prior reply as proof of live conversation fidelity or equating the common token count with an actual restore.
 
 ## Example
 ```sh
