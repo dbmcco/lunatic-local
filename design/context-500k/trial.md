@@ -483,3 +483,40 @@ Evidence: target/offline-1223-0225/{extract-cuts.py,cuts,constant.rs,
 per-run.rs,sweep.rs,scenarios,serve.log}; inputs bench-1222-1728/control
 and maintenance-1222-{2003,2116}/mixed under target. 56 CPU queue/slice
 tests passed with Metal features compiled. No engine or scheduler edits.
+
+## 03:15 ET (UTC-05:00), 23 Dec — experiments closed for the night
+
+No final launch. At 03:15:15 ET (UTC-05:00) production was healthy,
+unchanged since 21:33:20.107 ET (UTC-05:00), guarded with vision on
+8099 at 131072 × 8. Supervisor 171 runs / last exit 0. Test port closed,
+no active operator, no pending handback. A direct request arrived 12
+seconds before the check. Leave production up through the morning.
+
+**Why not wait for 90 quiet seconds?** From 22:00 ET on the 22nd to
+03:15:15 ET on the 23rd (UTC-05:00) there were 394 arrivals and 73
+intervals with zero outstanding log events for at least 90 seconds.
+Only three then had another 674.91 seconds, twice the measured 160k
+mixed client span. They would have left 97, 21 and 3 seconds for both
+model loads, transitions, recovery and any slowdown. None had room for
+even the two 200k client spans (850.32 seconds) after the 90 seconds.
+This is retrospective demand, not a probability or a claim of future
+availability. Depth from the current banner reconciled at the cutoff:
+443 requests, 383 done lines, 60 drops; done is not a success count.
+
+Final cross-check of saved timings and strict results: 120k mixed 31/31;
+160k and 200k each 3/3 solo and 31/31 mixed. At 200k the seven concurrent
+full hits finished within 8.121 s of the long arrival. The 250k solo
+read and repeat failed exact matching despite complete transport; only
+the edit passed. No digit breakdown for that run, no mixed 250k, no
+225k inference and no 500k claim. No measured GPU gain from the follow-up
+or chunk hypotheses. The scheduling model missed the 120k timing control;
+the CPU reporting improvement was sub-millisecond and regressed short
+prefix divergence. No serving code or settings promoted.
+
+Next: arrange a genuinely quiet interval before testing 225k original
+or the paired 160k mixed chunk comparison. No additional starts tonight.
+Audit and report only. Evidence: target/offline-1223-0315/{activity,
+exposure,results} and matching .py extractors; aggregates reproduced.
+53 Node and four real-vocabulary-enabled Rust fixture suite tests passed
+(57 reruns, not new cases); TypeScript, rustfmt and provisional card
+checks passed. Trial release digest unchanged. All evidence retained.
