@@ -426,3 +426,60 @@ coverage.rs,candidate.rs,measure.rs,prune,measure,bound-results,both-results}.
 Compared all report fields, not just lengths: 106632 boundary/flag and
 357504 ordered comparisons passed for the combined candidate; 34 stock
 prefix-cache unit tests passed. No model inference, no server code change.
+
+## 02:25 ET (UTC-05:00), 23 Dec — seven-history scheduling sensitivity
+
+No exclusive window. One request in flight at 02:25:13, confirmed by
+414 arrivals less 353 done and 60 dropped. At 02:25:23 ET (UTC-05:00)
+14 arrivals in ten minutes, three in two minutes. No takeover or test
+listener. Production retained its original start, guard, vision and hash;
+supervisor 148 runs, last exit 0 at the 02:29:22 check. Rechecked both
+160k and 200k: 34/34 exact each, two uncached starts and seven overlapping
+full hits each. Highest confirmed remains 200k. No new GPU evidence.
+
+### Shorter prefill intervals: test the trade, do not change the default
+
+Offline only. Used the three historical mixed trials, observed enqueue
+times, and the measured gaps between short groups, including the initial
+gap from the long arrival. Used the real slice.rs pick_classed and
+Waiter::needs_turn with all seven warm, one cold reader and decode slice
+16. Modeled each 11-token short answer with 160k first-group service
+times: 50 ms to hand off after four tokens, 115 ms uninterrupted, 87 ms
+for a resumed tail. Interpolated within segments. Assumes successful
+parking, no cancellations and no new inputs beyond those seven. This
+models queue timing, not the whole dispatcher, Metal or recall.
+
+Control checks: same groups and slice counts, maximum start and finish
+errors below 50 ms against the original server events. At 160k errors
+were 3/7 ms; at 200k 15/23 ms. **120k failed** (66/216 ms), excluded.
+The first extraction counted slice lines rather than cuts; three lines at
+120k represented four cuts. Corrected that and accounted for pending stop
+discovery after a last visible token. Even fitting service times separately
+from each first group missed 120k (69/70 ms). No claim of general fit.
+
+Split each measured 2048 interval in two and let intervening short work
+move subsequent openings. With equal time per token and no extra overhead,
+modeled worst pre-run wait fell from 2209 to 1165 ms at 160k and from
+2065 to 1157 ms at 200k. Six rather than three prefill handoffs; **three
+and four individual callers respectively waited longer**. These are
+counterfactuals, not measured improvements.
+
+Shifted all seven arrivals together from −500 to +500 ms by 50 ms at
+three assumed interval cost / extra midpoint handoff cost pairs: unchanged
+/ 0 ms, +10% / 25 ms and +20% / 50 ms. In all 63 scenarios at each size,
+peak and summed waits fell; in none did every caller do as well. This is
+one early arrival pattern, not independent samples or a probability.
+
+At the unshifted equal-rate assumption, summed waits fell by 4835 and
+3519.5 ms. If all eight first responses count equally and other costs
+stay fixed, slowing the long reader by just 2.28% of 212087 ms or 1.31%
+of 269166 ms respectively consumes the entire gain. Compare each caller,
+long first content, edit hits and actual yield positions on hardware
+before choosing. Keep 160k matched mixed as the first engineering test;
+225k original remains the capacity step. Neither warrants interrupting
+current demand.
+
+Evidence: target/offline-1223-0225/{extract-cuts.py,cuts,constant.rs,
+per-run.rs,sweep.rs,scenarios,serve.log}; inputs bench-1222-1728/control
+and maintenance-1222-{2003,2116}/mixed under target. 56 CPU queue/slice
+tests passed with Metal features compiled. No engine or scheduler edits.
