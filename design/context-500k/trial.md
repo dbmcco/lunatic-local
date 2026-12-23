@@ -234,3 +234,64 @@ more chances to yield, not guaranteed shorter waits: middle chunk ends,
 available banks, pins and queued work matter, and saving can fail
 (model/src/qwen4_gpu.rs:5750–5817,5933–5986,6116–6130). Do not assume
 identical anchor positions, numerical parity or throughput.
+
+## 23:40 ET (UTC-05:00) — live demand; CPU-only comparison
+
+No outage or 225k inference. Same guarded production start, vision on,
+supervisor 64 runs / last exit 0, no competing operator or test listener.
+At 23:40:47 ET (UTC-05:00), 52 direct arrivals in the prior hour occupied
+11 of 12 five-minute bins; 18 in 20 minutes. No corresponding Lunatic
+rows in the gateway journal for that hour. An established connection and
+zero in flight were not a quiet window. At 23:43:51 and 23:46:26 ET
+(UTC-05:00) one was in flight. Next capacity case stays 225k original.
+
+### Fixed stride does not guarantee matched edit work
+
+Offline diagnostic on d541ab5: real GGUF vocabulary and metadata, HTTP
+renderer, seven synthetic short prompts, serve::qwen4_anchor_plan (non-plain),
+source split_chunk and safe_idx_ring_chunk. Simulated uninterrupted spans,
+not GPU dispatch or checkpoint retention. At 120/160/200/225/250k the
+2048 and 1024 caps with stride 2048 give the same candidate positions
+without interruption. The nearest candidate before each edit agrees with
+all four prior measured hits (59405, 79885, 98317, untested, 122893).
+The 225k candidate is 110605 of 112391 shared, not a measured hit.
+
+Both prior mixed 160k and 200k server logs show three yields: 2061, 4109,
+6157. At resume, last_periodic_pos starts at the restored cursor
+(qwen4_gpu.rs:5755,5948–5960; serve/src/lib.rs:4680–4702). For each size
+we simulated six possible last resumes at 13 + k × 1024, k=1..6. An odd
+k shifts the subsequent periodic grid by 1024 even with stride fixed.
+At 160k this moves the pre-edit candidate from 79885 to 78861 (1025 shared
+tokens to reread instead of 1); at 200k from 98317 to 99341 (555 vs 1579).
+Actual yield timing, thinning and restoration remain unknown.
+
+Prefer 160k mixed for a separate 2048 vs 1024 comparison. Both caps
+leave a 238-row tile before the five-token tail. At 200k this changes
+from 1326 to 302, crossing the 512-row reduction threshold. Even at 160k
+the first eligible sparse tile starts at 13 vs 1037 (end > 2050;
+qwen4_prefill.rs:1022,1268,1280). No parity assumption. Record yield
+positions and actual hits; compare concurrent waits and cold throughput
+separately from edit time. Existing segmented scoring shares one prefix
+and treats suffix KV as scratch (qwen4_gpu.rs:6365–6389,6597–6610);
+it cannot simply carry seven independent live decodes.
+
+### Input checks
+
+At all five sizes, both renderings differ in exactly three consecutive
+tokens inside the middle fact. At 250k no target line crosses either
+cold grid; at 160k the middle line crosses both and recall passed. This
+does not explain the 250k miss. Keep the strict digit diagnostics.
+
+The initial append analysis failed its no-structural-hint assumption.
+Both 200k directions mark 200013 after the assistant message delimiters
+(qwen4_chat.rs:632–634,709–713). That incoming hint differs from text end
+200011 and prompt end 200000. It does not prove any prior checkpoint.
+For an exact 200000 restore, the 69 new tokens would divide into 13, 51
+and a five-token scalar tail; the cold transcript instead reaches 200013
+from 199995 in 18. Match bodies, not assumptions about identical math.
+
+Local evidence: target/offline-1222-2340/{phase.rs,phase-evidence,model.log,
+serve.log}; prior mixed.server counters in maintenance-1222-{2003,2116}.
+All 30 modeled resumption cases checked; 3 model and 6 serve CPU tests
+passed (chunk splits, ring, MoE tiles, plain and interactive anchor plans).
+No measured speedup or new model answers.
