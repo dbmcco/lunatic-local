@@ -1369,7 +1369,7 @@ mod tests {
     }
 
     #[test]
-    fn diariser_is_runnable_on_apple_silicon_and_blackwell() {
+    fn diariser_is_runnable_on_apple_intel_and_blackwell() {
         let mac = evaluate_fit(&mock_mac(16.0, 11.5), &ProbeOptions::default());
         let row = mac.iter().find(|e| e.model.id == "nemotron-3-diarization").expect("diariser on apple-silicon");
         assert!(row.status.runnable());
@@ -1401,6 +1401,10 @@ mod tests {
         host.gpus[0].vendor = GpuVendor::Intel;
         host.gpus[0].backend = BackendKind::Vulkan;
         host.gpus[0].supports_asr = true;
+        let rows = evaluate_fit(&host, &ProbeOptions { show_all: true, ..Default::default() });
+        assert!(rows.iter().any(|e| e.model.id == "nemotron-3-diarization" && e.status.runnable()));
+        host.matched_target_id = Some("amd-rdna-apu");
+        host.gpus[0].vendor = GpuVendor::Amd;
         let rows = evaluate_fit(&host, &ProbeOptions { show_all: true, ..Default::default() });
         assert!(!rows.iter().any(|e| e.model.id == "nemotron-3-diarization"));
         for (target, cc) in [("nvidia-ampere", (8, 6)), ("nvidia-dgx-spark", (12, 1))] {

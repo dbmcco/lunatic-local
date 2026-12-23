@@ -284,7 +284,7 @@ This measures warmed, single-request end-to-end tokens/s including prefill and H
 
 ### Nemotron-3-Diarization (speaker diarisation) on Apple Silicon Metal
 
-`nvidia/Nemotron-3-Diarization` labels who spoke when, up to 8 speakers, over whole recordings of any length (offline mode: 340-frame chunks, 40 frames of look-ahead, 264-frame speaker cache). It does not transcribe. `lunatic-local diarize` writes RTTM or JSON, and `transcribe --diarizer` / `serve --diarizer` attach its speakers to Cohere Transcribe 2.0 or Nemotron 3.5 ASR words. Runs on Apple Silicon Metal ([Apple Silicon recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-apple-silicon.md)) and NVIDIA Blackwell CUDA ([Blackwell CUDA recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-blackwell.md)).
+`nvidia/Nemotron-3-Diarization` labels who spoke when, up to 8 speakers, over whole recordings of any length (offline mode: 340-frame chunks, 40 frames of look-ahead, 264-frame speaker cache). It does not transcribe. `lunatic-local diarize` writes RTTM or JSON, and `transcribe --diarizer` / `serve --diarizer` attach its speakers to Cohere Transcribe 2.0 or Nemotron 3.5 ASR words. Runs on Apple Silicon Metal ([Apple Silicon recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-apple-silicon.md)), [Intel Arc Vulkan](#nemotron-3-diarization-on-arc-b390) and NVIDIA Blackwell CUDA ([Blackwell CUDA recipe](../recipes/nemotron-3-diarization/nemotron-3-diarization-blackwell.md)).
 
 All figures below are **measured** on an Apple M4 Max (64 GB, `hw.memsize` 68,719,476,736 B) with `lunatic-local` built `--release --features metal`. Each states the commit it was measured on, named as it is on this branch (based on lunatic-local `c30cd85`); `2916c7d` is the diariser as submitted. The `2916c7d` speed row and the timings, memory, DER and parity that follow it were measured on `2916c7d` on `c30cd85`, in one session with nothing else on the GPU. The other speed rows and the step profile were measured during tuning, on earlier lunatic-local bases.
 
@@ -1040,6 +1040,19 @@ notes, Intel Xe3 fixes & multi-context-length sweeps (`512 → 125K`) in
 [`docs/superpowers/specs/2026-12-13-intel-panther-lake-arc-b390-architecture-and-benchmarks.md`](./superpowers/specs/2026-12-13-intel-panther-lake-arc-b390-architecture-and-benchmarks.md)
 and step-by-step recipes ([Qwen4 / Swift-Qwen4 / DFlash 2](../recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md),
 [Qwen 3.5 / 3.6 + Vision](../recipes/qwen35-qwen36/qwen35-qwen36-arc-b390.md)).
+
+### Nemotron-3-Diarization on Arc B390
+
+[Standalone F16 diarization](../recipes/nemotron-3-diarization/nemotron-3-diarization-arc-b390.md), excluding model load and WAV decode. Compared the initial Vulkan port (`b2e1528`) with the tuned build (`43a7b35`) in two A–B–B–A rounds. Each cell reports the median of four process medians (`perf_diar --warmup 2 --runs 11 --parity <ref_clip_dir> --json`).
+
+| Local 16 kHz mono input | Original | Tuned | Transformers FP32 comparison (original → tuned) |
+|---|---:|---:|---|
+| 120 s, alternating English and Spanish speakers, five steps | 98.99 ms (1,212×) | 75.83 ms (1,582×) | 99.98% → 99.98% speech-frame agreement |
+| 10 s, one English speaker | 10.59 ms | 10.44 ms | 0.00332 → 0.00259 max probability difference |
+
+The longer clip repeated 11 s of JFK, 0.5 s of silence, 10 s of Spanish speech and 0.5 s of silence, truncated at 120 s. These are local test clips, not the Apple benchmark recordings. Agreement measures parity with the [reference model](../tools/diar_reference/), not diarization error rate against human labels. The short-clip timing difference was within run-to-run variation.
+
+The Intel path uses 128×128 XMX tiles with 256 threads, two split-K slices for both residual projections, fused FC1 bias/GELU after F16 rounding, and register-resident attention queries and probabilities. Metal keeps its existing dispatches.
 
 ### Nemotron on Arc B390
 

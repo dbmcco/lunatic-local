@@ -1,12 +1,12 @@
-//! Benchmark, profile and reference-parity check for Nemotron-3-Diarization on Apple Silicon Metal and NVIDIA CUDA.
+//! Benchmark, profile and reference-parity check for Nemotron-3-Diarization on Apple Silicon Metal, Intel Arc Vulkan and NVIDIA CUDA.
 
-#[cfg(not(any(feature = "cuda", all(feature = "vulkan", target_os = "macos"))))]
+#[cfg(not(any(feature = "cuda", feature = "vulkan")))]
 fn main() {
-    eprintln!("perf_diar needs Apple Silicon Metal or NVIDIA CUDA");
+    eprintln!("perf_diar needs Apple Silicon Metal, Intel Arc Vulkan or NVIDIA CUDA");
     std::process::exit(2);
 }
 
-#[cfg(any(feature = "cuda", all(feature = "vulkan", target_os = "macos")))]
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
 fn main() {
     match run() {
         Ok(code) => std::process::exit(code),
@@ -17,14 +17,14 @@ fn main() {
     }
 }
 
-#[cfg(any(feature = "cuda", all(feature = "vulkan", target_os = "macos")))]
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
     v[v.len() / 2]
 }
 
 /// Peak resident set size of this process in bytes (`ru_maxrss` is bytes on macOS, KiB on Linux).
-#[cfg(any(feature = "cuda", all(feature = "vulkan", target_os = "macos")))]
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
 fn peak_rss_bytes() -> u64 {
     let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
@@ -38,50 +38,40 @@ fn peak_rss_bytes() -> u64 {
     }
 }
 
-#[cfg(any(feature = "cuda", all(feature = "vulkan", target_os = "macos")))]
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
 enum PerfEngine {
     #[cfg(feature = "cuda")]
     Cuda(cuda::Nemotron3DiarCuda),
-    #[cfg(all(feature = "vulkan", target_os = "macos", not(feature = "cuda")))]
-    Metal(model::nemotron3_diar_gpu::Nemotron3DiarGpu, vk::Gpu),
+    #[cfg(feature = "vulkan")]
+    Gpu(model::nemotron3_diar_gpu::Nemotron3DiarGpu, vk::Gpu),
 }
 
-#[cfg(any(feature = "cuda", all(feature = "vulkan", target_os = "macos")))]
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
 impl PerfEngine {
     fn load(dir: &std::path::Path, device: Option<usize>) -> anyhow::Result<Self> {
         #[cfg(feature = "cuda")]
-        {
-            let ord = match device {
-                Some(d) => Some(d),
-                None if std::env::var_os("LUNATIC_CUDA_DEVICE").is_some() => None,
-                None => {
-                    let n = cuda::runtime::Device::count().unwrap_or(0);
-                    (0..n).find(|&i| {
-                        cuda::runtime::Device::get(i)
-                            .and_then(|d| d.compute_capability())
-                            .is_ok_and(|cc| matches!(cc, (12, 0 | 1) | (8, 6)))
-                    })
-                }
-            };
-            Ok(Self::Cuda(cuda::Nemotron3DiarCuda::load(dir, ord)?))
+        if let Some(ord) = lunatic_asr::diar::cuda_diar_device(device)? {
+            return Ok(Self::Cuda(cuda::Nemotron3DiarCuda::load(dir, Some(ord))?));
         }
-        #[cfg(all(feature = "vulkan", target_os = "macos", not(feature = "cuda")))]
+        #[cfg(feature = "vulkan")]
         {
             if let Some(d) = device.filter(|&d| d != 0) {
-                anyhow::bail!("device {d} not found: Metal exposes one device (0)");
+                anyhow::bail!("device {d} not found: Metal and Vulkan support only device 0");
             }
             let gpu = vk::Gpu::new()?;
             let eng = model::nemotron3_diar_gpu::Nemotron3DiarGpu::load(&gpu, dir)?;
-            Ok(Self::Metal(eng, gpu))
+            Ok(Self::Gpu(eng, gpu))
         }
+        #[cfg(not(feature = "vulkan"))]
+        anyhow::bail!("no supported CUDA device for diarization")
     }
 
     fn max_step_frames(&self) -> usize {
         match self {
             #[cfg(feature = "cuda")]
             Self::Cuda(e) => e.config().max_step_frames(),
-            #[cfg(all(feature = "vulkan", target_os = "macos", not(feature = "cuda")))]
-            Self::Metal(e, _) => e.config().max_step_frames(),
+            #[cfg(feature = "vulkan")]
+            Self::Gpu(e, _) => e.config().max_step_frames(),
         }
     }
 
@@ -93,8 +83,8 @@ impl PerfEngine {
         match self {
             #[cfg(feature = "cuda")]
             Self::Cuda(e) => e.diarize(pcm, opts),
-            #[cfg(all(feature = "vulkan", target_os = "macos", not(feature = "cuda")))]
-            Self::Metal(e, gpu) => e.diarize(gpu, pcm, opts),
+            #[cfg(feature = "vulkan")]
+            Self::Gpu(e, gpu) => e.diarize(gpu, pcm, opts),
         }
     }
 
@@ -102,8 +92,8 @@ impl PerfEngine {
         match self {
             #[cfg(feature = "cuda")]
             Self::Cuda(e) => e.profile_step(l),
-            #[cfg(all(feature = "vulkan", target_os = "macos", not(feature = "cuda")))]
-            Self::Metal(e, gpu) => e.profile_step(gpu, l),
+            #[cfg(feature = "vulkan")]
+            Self::Gpu(e, gpu) => e.profile_step(gpu, l),
         }
     }
 
@@ -111,13 +101,13 @@ impl PerfEngine {
         match self {
             #[cfg(feature = "cuda")]
             Self::Cuda(e) => (e.gpu_mem_bytes, e.gpu_mem_bytes),
-            #[cfg(all(feature = "vulkan", target_os = "macos", not(feature = "cuda")))]
-            Self::Metal(e, gpu) => (gpu.allocated.load(std::sync::atomic::Ordering::Relaxed), e.gpu_mem_bytes),
+            #[cfg(feature = "vulkan")]
+            Self::Gpu(e, gpu) => (gpu.allocated.load(std::sync::atomic::Ordering::Relaxed), e.gpu_mem_bytes),
         }
     }
 }
 
-#[cfg(any(feature = "cuda", all(feature = "vulkan", target_os = "macos")))]
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
 fn run() -> anyhow::Result<i32> {
     use anyhow::Context;
     use model::cohere_audio::load_wav_16k_mono;
@@ -270,7 +260,7 @@ fn run() -> anyhow::Result<i32> {
     Ok(code)
 }
 
-#[cfg(all(test, any(feature = "cuda", all(feature = "vulkan", target_os = "macos"))))]
+#[cfg(all(test, any(feature = "cuda", feature = "vulkan")))]
 mod tests {
     use super::peak_rss_bytes;
 

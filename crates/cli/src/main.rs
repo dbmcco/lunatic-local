@@ -51,10 +51,10 @@ Run 'lunatic-local --help' or 'lunatic-local <command> --help' for full options 
 /// (`None`: `asr_dir` is not an ASR checkpoint). Runs before anything is loaded.
 #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
 fn check_diarizer(asr_dir: &Path, info: Option<&lunatic_asr::ModelInfo>, diar_dir: &Path, device: Option<&str>) {
-    let refusal = if !cfg!(any(feature = "cuda", all(feature = "vulkan", target_os = "macos"))) {
-        Some("diarisation needs Apple Silicon Metal or NVIDIA CUDA".to_string())
+    let refusal = if !cfg!(any(feature = "cuda", feature = "vulkan")) {
+        Some("diarisation needs Apple Silicon Metal, Intel Arc Vulkan or NVIDIA CUDA".to_string())
     } else if device.is_some_and(|d| d.trim().eq_ignore_ascii_case("cpu")) {
-        Some("--diarizer needs Apple Silicon Metal or NVIDIA CUDA (not --device cpu)".to_string())
+        Some("--diarizer needs Apple Silicon Metal, Intel Arc Vulkan or NVIDIA CUDA (not --device cpu)".to_string())
     } else if let Some(info) = info {
         lunatic_asr::diarization_support(info).err().or_else(|| {
             (!lunatic_asr::is_diarizer_dir(diar_dir))
@@ -684,7 +684,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        #[cfg(any(feature = "cuda", all(feature = "vulkan", target_os = "macos")))]
+        #[cfg(any(feature = "cuda", feature = "vulkan"))]
         Some("diarize") => {
             let model_dir = Path::new(positional.get(1).context("diarizer model directory required")?);
             let audio = Path::new(positional.get(2).context("audio path required")?);
@@ -706,9 +706,9 @@ fn main() -> Result<()> {
             let probs_out = flag_str("--probs-out");
             lunatic_local::diar::run(model_dir, audio, &format, &opts, probs_out.as_deref().map(Path::new), device)?;
         }
-        #[cfg(not(any(feature = "cuda", all(feature = "vulkan", target_os = "macos"))))]
+        #[cfg(not(any(feature = "cuda", feature = "vulkan")))]
         Some("diarize") => {
-            eprintln!("diarize needs Apple Silicon Metal or NVIDIA CUDA");
+            eprintln!("diarize needs Apple Silicon Metal, Intel Arc Vulkan or NVIDIA CUDA");
             std::process::exit(2);
         }
         #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]

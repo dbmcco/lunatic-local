@@ -1,10 +1,10 @@
-//! Live tests of the Nemotron-3-Diarization Metal engine against the f32 Transformers reference.
+//! Live tests of the Nemotron-3-Diarization GPU engine against the f32 Transformers reference.
 //! Teacher forcing: every step of the reference run is replayed with the reference's own speaker-cache
 //! and FIFO rows, and the step's 10 ms probabilities must match within 0.02. Free running: `diarize`
 //! over whole clips must match within 0.02 on the short clips and agree on at least 98% of speech
 //! frames on the long ones (the speaker cache can diverge over a long file).
 //! Skips unless `NEMOTRON_DIAR_DIR` (model) and `NEMOTRON_DIAR_REF` (reference data) are set.
-#![cfg(all(feature = "vulkan", target_os = "macos"))]
+#![cfg(feature = "vulkan")]
 
 use model::cohere_audio::{load_wav_16k_mono, mel_frame_count};
 use model::nemotron3_diar::parity::{frame_agreement, max_abs_diff};
@@ -263,7 +263,9 @@ fn profile_step_kinds_sum_to_step() {
         let p = eng.profile_step(&gpu, l).unwrap();
         // gather_ln; ln, qkv_gemm, rope_split, attn, o_gemm, fc1_gemm, gelu, fc2_gemm per layer; then
         // final_ln, proj_gemm, proj_bias, im2col, conv_gemm, conv_bias_relu, dense_gemm, head_out.
-        assert_eq!(p.kinds.len(), 17, "L {l}: {:?}", p.kinds);
+        let separate_gelu = cfg!(target_os = "macos");
+        assert_eq!(p.kinds.iter().any(|(name, _)| name == "gelu"), separate_gelu);
+        assert_eq!(p.kinds.len(), 16 + usize::from(separate_gelu), "L {l}: {:?}", p.kinds);
         assert!(p.kinds.iter().all(|(_, ms)| ms.is_finite() && *ms >= 0.0), "{:?}", p.kinds);
         assert!(p.step_ms.is_finite() && p.step_ms > 0.0 && p.baseline_ms.is_finite());
         let sum: f64 = p.kinds.iter().map(|k| k.1).sum();

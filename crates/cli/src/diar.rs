@@ -117,7 +117,7 @@ pub fn parse_diar_device(device: Option<&str>) -> std::result::Result<Option<usi
 
 /// The `diarize` command body: decode `audio` (any format `transcribe` accepts), diarise, print.
 /// `format`, `opts`, and `device` come from [`check_args`] / [`parse_diar_device`].
-#[cfg(any(feature = "cuda", all(feature = "vulkan", target_os = "macos")))]
+#[cfg(any(feature = "cuda", feature = "vulkan"))]
 pub fn run(
     model_dir: &Path,
     audio: &Path,
