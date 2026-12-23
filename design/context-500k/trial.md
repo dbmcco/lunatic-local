@@ -587,3 +587,49 @@ separate: confirm framing, output reserve, actual deadline, no truncation
 or fallback and end-to-end Pi completion before raising either limit.
 Abort on live impact or a failed gate. Restore and verify service,
 supervision and a real routed reply. No automatic promotion.
+
+## 23 Dec 2026, 10:00 ET (UTC-05:00) — 200k battery stopped before long cases
+
+**Hold at 131072.** One approved attempt, 4ff0ceb (candidate bde10c9c…).
+Private evidence: target/maintenance-1223-1000. All times ET (UTC-05:00).
+Original 0.6.1 intact, production settings unchanged. No second take.
+
+- At 10:00:58, 1250 arrivals = 1123 done + 126 dropped + 1 served since
+  the banner. Zero outstanding, one known gateway socket pair. Verified
+  seal 7fe0bb2a…, original epoch, guard, sole server and recovery tests.
+  Operator started 10:01:05, confirmed drain 10:01:08, released 10:01:13.
+- Native: HTTP 2, ordinary 1, exact 9, Flint 1 passed serially. HTTP
+  activity and 1/9/1 fixture witnesses. At 262144 × 8, resident, elastic
+  off, vision loaded: control and plain 13/13 each, short 12/12 plus four
+  primes each, historical digests matched. This is the plain edit, not a
+  rerun of the prior wording miss. Cancellation: one intentional drop,
+  three completions, sibling save and survivor restore at 4109. Writer
+  2/2: short finished at +461 ms, writer continued to +7177 ms (479 tokens).
+  259 server samples: min free 42%, swap used 4850.62 MiB and swapouts
+  unchanged, no sampled display stall. No trial server panic or gone=1.
+- 10:06:31 smoke exited 1 on the single-option case. First three answer
+  checks passed (choice, typed predicate, multi); four served ok=1,
+  gone=0, prompt counts 109/97/204/0. No completed client usage file.
+  crates/serve/src/decisions.rs:1628–1634,1738–1740,1888–1895,1957–1982
+  resolves one option without scoring. smoke.mjs:33 requires input > 0.
+  Tessera masks provider exceptions as provider_failed. Offline only,
+  changing the fourth mock input count 1 → 0 reproduced the exact failure
+  with a correct answer. The live fourth answer was not persisted. This
+  points to my test assertion, not evidence of a wrong model answer.
+- Not run: blue image, 200000 solo, mixed with seven histories, append
+  cold and warm, long isolated Pi. No long gateway evidence. No retuning.
+  Next: test exact zero usage for the sole-option shortcut with answer
+  and server accounting intact; require positive input on scored cases.
+  A new exclusive window is required to rerun the battery.
+- Recovery started 10:06:31. Fixed 0.6.1 (656d7b7a…) started 10:06:56.452,
+  answer and four warm-ups verified 10:07:31. Supervised by 10:07:36;
+  trial worker failure reported after handback. Original 131072 × 8,
+  vision, one guard and server, trial port closed, trial group gone.
+  Short routed Pi probe at 10:07:53 matched exactly, HTTP 200, two tokens,
+  548 ms, no fallback. Same epoch after supervisor run 2, exit 0, checked
+  10:09:43. This verifies the short route only.
+- Impact: no Lunatic gateway rows from drain through supervised return.
+  Direct refusals while down may be invisible. From original restart to
+  10:09:34, 14 arrivals including checks, 13 done (three gone=1 with zero
+  generated), one dropped. Cannot attribute these to the outage from this
+  evidence. Only the short probe appeared in the gateway over that period.
