@@ -15,5 +15,5 @@ Compare token IDs with the nonthinking prompt plus literal input. Require stable
 - [x] Test whitespace, ordinary markers, prior turns, empty prefix, incompatible requests and default-off. Run serve library tests red.
 - [x] Implement in crates/serve/src/http.rs; run CPU and Metal-enabled tests. Check diff and commit.
 ### Task 2: Live qualification
-- [ ] Build isolated release and verify signature. Test pinned launcher and rollback, drain, deploy and verify.
-- [ ] Check the two examples, empty prefix, long prefix and a forced non-argmax step, with independent raw-prompt controls. Verify supervisor and unchanged observers.
+- [x] Build isolated release and verify signature. Test pinned launcher and rollback, drain, deploy and verify.
+- [x] Check the two examples, empty prefix, long prefix and a forced non-argmax step, with independent raw-prompt controls. Verify supervisor and unchanged observers.
