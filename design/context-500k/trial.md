@@ -777,3 +777,100 @@ two requests. All times ET (UTC-05:00).
   At 11:55:00, same start after supervisor run 2, exit 0. Original
   binary and launcher pins, one server and guard, 131072 × 8 with vision,
   closed test port and exited trial group verified.
+
+## 23 Dec 2026, 12:22 ET (UTC-05:00) — production 200k and the shared route
+
+**Installation.** Outer local main 977a0f7 (includes 7d5a4c2), signed 0.6.2
+bde10c9cd32426f177465ba925d740e279a596580f4e15ced2478d40b3ba3653.
+Drained 12:22:44; launched 12:22:50; four warm openings and answer check
+by 12:24:00; supervisor restored 12:24:06. Neither calls nor legs recorded
+Lunatic traffic in that 82 s interval. This is not proof of zero impact
+on direct callers. The initial verifier expected adjacent flags and failed
+after launch. Corrected the verifier, not the running command; verified
+the exact flag values, executable, model limit, vision, guard and ownership.
+No second switch. Epoch 1798046586580, 262144 × 8, resident, elastic off.
+The original launcher, fixed 0.6.1 binary and client backup remain pinned or
+retained. Restoring the previous default requires a coordinated drain,
+launcher and client rollback, not just a one-off v061 start.
+
+Only the two Pi limit pairs changed against the backup. Both list as
+216.4K / 32.8K: 216384 less the 16384 default reserve gives 200000;
+216384 + 32768 = 249152 < 262144. This is a working budget including
+framing, not a latency guarantee. No gateway or global timeout edits.
+Rechecked zsh syntax, five scoped outer suites (30 passed), three
+operator tests and pin checks. Private evidence: target/cutover-1223-1210.
+
+**Installed gateway route.** Synthetic, isolated Pi clients, retries off.
+Below, other arrivals and terminal counts use the open interval from
+server terminal minus wall_ms to terminal. A completion can include work
+started earlier; done includes gone. Never sum wall times as GPU time.
+
+- 12:24:51 first attempt: Pi exited zero without an answer. Gateway 504
+  first-token-timeout after 300002 ms (leg headers 200), no retry.
+  Server dropped 200096 at 304794 ms wall after 36 yields. Other traffic:
+  72 arrivals, 62 done (3 gone), 6 decisions served, 2 other drops.
+  The 62 had 432089 input, 395258 cached and 5121 generated tokens.
+- 12:31:07 independent client, same input: exact answer, stop, 200,
+  requested model, no failover/retry. Gateway 115928 ms to first content,
+  116102 ms total. Server 116046 ms wall, 200096 input, **131181 cached**,
+  68915 read, 11 generated, one further yield. The reported usage agrees
+  with the server and the previous last yield. The last segment's 48283 ms
+  first_ms is not the end-to-end wait. Three other arrivals, three done
+  (one gone). Less traffic and reuse both changed; no isolated speedup claim.
+- 12:36:25 changed opening, 200107 tokens. The launch check was idle;
+  the run was not. Gateway estimate 63430, HTTP 504 at 300002 ms,
+  first-token-timeout, one leg, zero gateway queue, no answer. Server
+  dropped at 310673 ms wall. No cache count on drop: **not** a verified
+  zero-hit control. 37 arrivals during server wall, 27 done (7 gone,
+  135692 input, 34528 cached, 3315 generated), 10 other drops. Of the
+  26 done with wall_ms, median 5208, worst 43280. These counts do not
+  attribute bystander cancellations or latency to the trial.
+
+**A lost checkpoint, distinct from the deadline.** The 13 yield positions
+for 200107 were 2157, 4205, 8301, 12397, 14445, 18541, 32877, 34925,
+36973, **86125, 6253**, 8301, 10349. Between the two requeues: the
+only first-image encoder initialization of the epoch, one completed
+12420-input / 49-output multimodal call (no wall_ms), six drops.
+One 200107 terminal in the drained epoch at the end of this probe.
+Yield lines are keyed by length, not a trace ID. The ordering plus the
+code strongly supports loss of progress; it does not measure the exact
+restore length, lost seconds or the outcome without that interruption.
+
+At qualification source 84d3d5f, crates/serve/src/lib.rs:4550–4594 and
+2553 dispatch image chat to Qwen4 generate_stream_mm. In
+crates/model/src/qwen4_gpu.rs:6780ff that calls prefill_fast_mm, which
+calls reset_state at 6701. Lines 3982–4005 clear **all** bank histories,
+checkpoint tokens and pins, including a reader queued with a lease
+(serve/lib.rs:4700; model/qwen4_gpu.rs:6132–6145). This is not normal
+replacement pressure. No backwards yield in the earlier timeout and
+no image initialization before it; preserving text alone is insufficient.
+
+**Timing.** Both 200096 legs were estimated at 63416. The deployed gateway
+uses ceil(chars/4) (server.mjs:523–524); scheduler.mjs:121ff selects the
+measurement band from that estimate. The synthetic register skews the
+ratio. Do not rescale all calls by 3.16. The observed 300000 ms gate was
+the same on all three long calls; mis-sizing is not proof of a shorter
+deadline here. The isolated 267863 ms Pi run left only ~32 s for other
+work. A short post-check at 12:41:51 was exact, 124/2, 524 ms total,
+500 ms to content, deadline 90000 ms, no retry or fallback.
+
+At 12:43:33 same epoch and pins, one model and guard, no test listener,
+supervisor run 10 exit 0. Swap 4682.62 MiB and 29569970 swapouts unchanged
+at sampled checks during the controls; WindowServer not stalled on samples.
+Since drain, 12 exact-route HTTP 200s and the two probe 504s in the gateway
+journal. Direct service has separate traffic and drops.
+
+**Priorities for a separate experiment, not live edits:**
+1. Replay a parked reader with a matched text vs image interruption. Keep
+   committed text banks independent of image scratch state. Never let an
+   image embedding or its placeholder tokens match text or another image.
+   Verify the saved and restored positions, answer, second distinct image,
+   cancellation, later text hit and bystander latency under real pressure.
+2. Measure actual uncached work, competing reads and writes, and progress
+   across requeues. Compare fair shares against the current shortest-read
+   policy with the same arrivals. Time since last progress resets at each
+   requeue (serve/lib.rs:4249); that alone cannot bound completion.
+3. Use observed progress and remaining work for a caller-specific wait
+   estimate within its budget. No fake content, blind retries, or global
+   timeout increase. Profile cold prefill by position if service time itself
+   remains limiting. Wider context does not shorten the read.
