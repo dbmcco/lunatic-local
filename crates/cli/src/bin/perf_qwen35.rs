@@ -45,21 +45,40 @@ fn main() -> Result<()> {
         let do_niah = has("--niah");
         let ppl_file = flag_s("--ppl");
         let max_ppl = flag_u("--max-tokens", 256);
+        let do_sampled = has("--sampled");
+        let verify_mtp = has("--verify-mtp-parity");
+        let sample_cfg = cuda::CudaSampleCfg { temp: 0.6, top_k: 20, top_p: 0.95, min_p: 0.0 };
+        let sample = do_sampled.then_some((&sample_cfg, 42u64));
 
         let t0 = Instant::now();
-        let g = gguf::Gguf::open(&model_path)?;
-        let sc_path = model_path.with_extension("qsc");
-        let sc = match sidecar::Sidecar::open(&sc_path) {
-            Ok(s) if !s.needs_rebuild(&g) => s,
-            _ => {
-                println!("building sidecar {} ...", sc_path.display());
-                let ts = Instant::now();
-                let h = sidecar::build(&g, &sc_path, 4096)?;
-                println!("built sidecar: {} tensors in {:.1}s", h.tensors.len(), ts.elapsed().as_secs_f64());
-                sidecar::Sidecar::open(&sc_path)?
-            }
+        let is_hf_dir = model_path.is_dir();
+        let (g, sc) = if is_hf_dir {
+            let (g, sc) = cuda::qwen35_hf::open_or_build_hf_cache(&model_path, has("--bf16"))?;
+            (g, sc)
+        } else {
+            let g = gguf::Gguf::open(&model_path)?;
+            let sc_path = model_path.with_extension("qsc");
+            let sc = match sidecar::Sidecar::open(&sc_path) {
+                Ok(s) if !s.needs_rebuild(&g) => s,
+                _ => {
+                    println!("building sidecar {} ...", sc_path.display());
+                    let ts = Instant::now();
+                    let h = sidecar::build(&g, &sc_path, 4096)?;
+                    println!("built sidecar: {} tensors in {:.1}s", h.tensors.len(), ts.elapsed().as_secs_f64());
+                    sidecar::Sidecar::open(&sc_path)?
+                }
+            };
+            (g, sc)
         };
-        let tok = tokenizer::Tokenizer::from_gguf(&g)?;
+        let tok = if is_hf_dir {
+            tokenizer::Tokenizer::from_hf_dir(&model_path)?
+        } else {
+            tokenizer::Tokenizer::from_gguf(&g)?
+        };
+        // Qwen 3.x ChatML prompts carry protocol markers; `<think>` / `</think>` are
+        // `"special": false` in the HF tokenizers, so only the protocol-segment encoder maps
+        // them to their single IDs (raw `encode` splits them into BPE subtokens).
+        let enc_proto = |s: &str| if tok.is_qwen35() { tok.tokenize_protocol_segment(s) } else { tok.encode(s) };
         let mut eng = cuda::CudaEngine::open_qwen35_from_loaded(&g, &sc, ctx, chunk, n_draft, tp_size, devices_spec.as_deref())?;
         if let Some(ref dp) = dflash_path {
             if !verify_dflash {
@@ -86,12 +105,12 @@ fn main() -> Result<()> {
             let mut plain_outs = Vec::new();
             let mut plain_tps = Vec::new();
             for p in &prompts {
-                let ids = tok.encode(p)?;
+                let ids = enc_proto(p)?;
                 eng.reset()?;
                 let _ = eng.generate_stream(&ids[..ids.len().min(8)], 2, None, &mut |_| true)?;
                 eng.reset()?;
                 let tw0 = Instant::now();
-                let (out_ids, st) = eng.generate_stream(&ids, iters, None, &mut |_| true)?;
+                let (out_ids, st) = eng.generate_stream(&ids, iters, sample, &mut |_| true)?;
                 let wall_dec = (tw0.elapsed().as_secs_f64() - st.prefill_secs).max(1e-9);
                 plain_tps.push(out_ids.len().saturating_sub(1) as f64 / wall_dec);
                 plain_outs.push(out_ids);
@@ -99,12 +118,12 @@ fn main() -> Result<()> {
             eng.attach_dflash(dp, &g, &sc)?;
             println!("Attached DFlash: {} | VRAM={:.2} GiB", eng.backend_summary(), eng.vram_used_bytes() as f64 / (1u64 << 30) as f64);
             for (pi, p) in prompts.iter().enumerate() {
-                let ids = tok.encode(p)?;
+                let ids = enc_proto(p)?;
                 eng.reset()?;
                 let _ = eng.generate_stream(&ids[..ids.len().min(8)], 2, None, &mut |_| true)?;
                 eng.reset()?;
                 let tw0 = Instant::now();
-                let (df_ids, st) = eng.generate_stream(&ids, iters, None, &mut |_| true)?;
+                let (df_ids, st) = eng.generate_stream(&ids, iters, sample, &mut |_| true)?;
                 let wall_dec = (tw0.elapsed().as_secs_f64() - st.prefill_secs).max(1e-9);
                 let df_tps = df_ids.len().saturating_sub(1) as f64 / wall_dec;
                 let exact = df_ids.iter().zip(&plain_outs[pi]).take_while(|(a, b)| a == b).count();
@@ -126,6 +145,51 @@ fn main() -> Result<()> {
             return Ok(());
         }
 
+        if verify_mtp {
+            anyhow::ensure!(
+                eng.has_mtp(),
+                "--verify-mtp-parity requires a model with MTP (`blk.*.nextn.*` or external `mtp*.gguf`)"
+            );
+            let prompts = [
+                "<|im_start|>user\nDerive the sum of the first n squares concisely.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                "<|im_start|>user\nWrite a Python function `quicksort(xs)` cleanly.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+                "<|im_start|>user\nReturn a JSON array of 10 planets with name, mass_earth, and moons.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n",
+            ];
+            let n_gen = iters.min(64);
+            let mut spec_outs = Vec::new();
+            let mut spec_tps = Vec::new();
+            for p in &prompts {
+                let ids = enc_proto(p)?;
+                eng.reset()?;
+                let tw0 = Instant::now();
+                let (out_ids, st) = eng.generate_stream(&ids, n_gen, sample, &mut |t| t != tok.eos())?;
+                let wall_dec = (tw0.elapsed().as_secs_f64() - st.prefill_secs).max(1e-9);
+                spec_tps.push(out_ids.len().saturating_sub(1) as f64 / wall_dec);
+                spec_outs.push(out_ids);
+            }
+            drop(eng);
+            let mut plain =
+                cuda::CudaEngine::open_qwen35_from_loaded(&g, &sc, ctx, chunk, 0, tp_size, devices_spec.as_deref())?;
+            for (pi, p) in prompts.iter().enumerate() {
+                let ids = enc_proto(p)?;
+                plain.reset()?;
+                let tw0 = Instant::now();
+                let (plain_ids, st) = plain.generate_stream(&ids, n_gen, sample, &mut |t| t != tok.eos())?;
+                let wall_dec = (tw0.elapsed().as_secs_f64() - st.prefill_secs).max(1e-9);
+                let plain_tps = plain_ids.len().saturating_sub(1) as f64 / wall_dec;
+                let exact = plain_ids == spec_outs[pi];
+                println!(
+                    "MTP Parity #{pi}: exact={exact} ({}/{}) | plain={plain_tps:.2} tok/s | mtp={:.2} tok/s ({:.2}x)",
+                    spec_outs[pi].len(),
+                    plain_ids.len(),
+                    spec_tps[pi],
+                    spec_tps[pi] / plain_tps.max(1e-9)
+                );
+                anyhow::ensure!(exact, "MTP parity diverged on prompt #{pi}");
+            }
+            return Ok(());
+        }
+
         if do_niah {
             let target_len = prompt_len.max(4096);
             let needle = " [ARCHIVE RECORD 7741: The secret project passphrase is AMBER-QUARTZ-94812.] ";
@@ -139,7 +203,7 @@ fn main() -> Result<()> {
             text.push_str(needle);
             for _ in 0..n_hay_half { text.push_str(hay_unit); }
             text.push_str(suffix);
-            let ids = tok.encode(&text)?;
+            let ids = enc_proto(&text)?;
 
             eng.reset()?;
             let tw0 = Instant::now();
@@ -166,11 +230,11 @@ fn main() -> Result<()> {
         if do_prefix_test {
             let filler = tok.encode("In software systems engineering, caching intermediate representations avoids redundant computation across multi-turn sessions. ")?;
             let plen = prompt_len.max(1024);
-            let mut base = tok.encode("<|im_start|>user\nRead this technical background carefully.\n")?;
+            let mut base = enc_proto("<|im_start|>user\nRead this technical background carefully.\n")?;
             while base.len() < plen { base.extend_from_slice(&filler); }
             base.truncate(plen);
-            let q1 = tok.encode("\nSummarize the topic in five words.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")?;
-            let q2 = tok.encode("<|im_start|>user\nNow repeat the single most important term.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")?;
+            let q1 = enc_proto("\nSummarize the topic in five words.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")?;
+            let q2 = enc_proto("<|im_start|>user\nNow repeat the single most important term.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n")?;
             let mut p1 = base.clone(); p1.extend_from_slice(&q1);
 
             eng.reset()?;
@@ -231,14 +295,14 @@ fn main() -> Result<()> {
             v.truncate(prompt_len);
             v
         } else {
-            tok.encode(&prompt_text)?
+            enc_proto(&prompt_text)?
         };
         eng.reset()?;
-        let _ = eng.generate_stream(&ids[..ids.len().min(16)], 4, None, &mut |_| true)?;
+        let _ = eng.generate_stream(&ids[..ids.len().min(16)], 4, sample, &mut |_| true)?;
 
         eng.reset()?;
         let tw0 = Instant::now();
-        let (out_ids, st) = eng.generate_stream(&ids, iters, None, &mut |_| true)?;
+        let (out_ids, st) = eng.generate_stream(&ids, iters, sample, &mut |_| true)?;
         let wall_s = tw0.elapsed().as_secs_f64();
         let dec_toks = out_ids.len().saturating_sub(1);
         let wall_dec = (wall_s - st.prefill_secs).max(1e-9);

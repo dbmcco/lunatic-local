@@ -1877,6 +1877,22 @@ impl CudaEngine {
             resolve_tp_devices(tp_size, devices_spec)?
         };
         if model_path.is_dir() {
+            if crate::qwen35_hf::is_qwen35_hf_dir(model_path) {
+                let n_draft = if opts.load_mtp { 1 } else { 0 };
+                let vram0 = devs.iter().filter_map(|d| d.total_mem().ok()).min().unwrap_or(0);
+                let def_ch = crate::runtime::default_prefill_chunk(tp_size, vram0);
+                let eff_chunk = chunk.min(def_ch).max(16);
+                let bf16_mtp = std::env::var("LUNATIC_HF_BF16").ok().as_deref() == Some("1");
+                return Self::open_qwen35_hf(
+                    model_path,
+                    ctx_len,
+                    eff_chunk,
+                    n_draft,
+                    tp_size,
+                    bf16_mtp,
+                    devices_spec,
+                );
+            }
             if tp_size == 1 {
                 let d0 = devs[0];
                 return Ok(Self::InklingTp1(InklingCuda::open_on_device_with_slots(
@@ -2280,6 +2296,22 @@ impl CudaEngine {
         Self::open_qwen35_from_loaded(&g, &sc, ctx_len, chunk, n_draft, tp_size, devices_spec)
     }
 
+    /// Open a HuggingFace Qwen 3.5 / 3.6 / 3.8 (`qwen3_5` / `qwen3_5_moe`) safetensors directory
+    /// through its `.lunatic-qwen35-v1[-bf16].{gguf,qsc}` cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_qwen35_hf(
+        dir: &Path,
+        ctx_len: usize,
+        chunk: usize,
+        n_draft: usize,
+        tp_size: usize,
+        bf16_mtp: bool,
+        devices_spec: Option<&str>,
+    ) -> Result<Self> {
+        let (g, sc) = crate::qwen35_hf::open_or_build_hf_cache(dir, bf16_mtp)?;
+        Self::open_qwen35_from_loaded(&g, &sc, ctx_len, chunk, n_draft, tp_size, devices_spec)
+    }
+
     pub fn open_qwen35_from_loaded(
         g: &gguf::Gguf,
         sc: &sidecar::Sidecar,
@@ -2292,7 +2324,8 @@ impl CudaEngine {
         let devs = resolve_tp_devices(tp_size, devices_spec)?;
         let load_mtp = n_draft > 0;
         if tp_size == 1 {
-            let runner = Qwen35Cuda::open_on_device(devs[0], g, sc, ctx_len, chunk, load_mtp)?;
+            let model_path = (!g.path.as_os_str().is_empty()).then(|| g.path.as_path());
+            let runner = Qwen35Cuda::open_on_device_with_path(devs[0], g, sc, ctx_len, chunk, load_mtp, model_path)?;
             return Ok(Self::Qwen35Tp1 { runner: Box::new(runner), n_draft });
         }
         let (r0, r1, comm) = Qwen35Cuda::open_tp2([devs[0], devs[1]], g, sc, ctx_len, chunk, load_mtp)?;
@@ -3555,7 +3588,8 @@ impl CudaEngine {
                             && sample.is_some_and(|(sc, _)| {
                                 Qwen4Cuda::can_stochastic_mtp(sc)
                                     || crate::qwen4::can_gpu_row_sample(is_q4_tp1, 1, sc)
-                            })));
+                            }))
+                        || (self.is_qwen35() && sample.is_some()));
                 let hit = self.restore_prefix_or_reset(ids, use_mtp)?;
                 match self {
                     Self::Qwen4Tp1 { runner, .. } => {
@@ -3576,6 +3610,22 @@ impl CudaEngine {
                             sample,
                             prediction_tokens,
                             shadow_views,
+                            &mut |t| {
+                                out.push(t);
+                                sink(t)
+                            },
+                        )?;
+                        (out, st)
+                    }
+                    Self::Qwen35Tp1 { runner, n_draft }
+                        if !greedy && runner.has_mtp && *n_draft > 0 && !runner.has_dflash() =>
+                    {
+                        let mut out = Vec::with_capacity(max_new.min(256));
+                        let st = runner.generate_stream_mtp_sampled(
+                            suffix,
+                            max_new,
+                            *n_draft,
+                            sample,
                             &mut |t| {
                                 out.push(t);
                                 sink(t)
@@ -3844,6 +3894,8 @@ impl CudaEngine {
                 };
                 let stats = if greedy && runner.has_mtp && *n_draft > 0 {
                     runner.generate_stream_mtp(ids, max_new, *n_draft, &mut wrapped)?
+                } else if !greedy && runner.has_mtp && *n_draft > 0 && !runner.has_dflash() {
+                    runner.generate_stream_mtp_sampled(ids, max_new, *n_draft, sample, &mut wrapped)?
                 } else {
                     runner.generate_stream(ids, max_new, sample, &mut wrapped)?
                 };
