@@ -1,4 +1,5 @@
 import test from 'node:test'
+import { createHash } from 'node:crypto'
 import assert from 'node:assert/strict'
 import { trial, MODEL, validateCase } from './context.ts'
 import { TEST_BASE, TEST_CHAT, type Fetch } from './stream-provider.ts'
@@ -144,7 +145,7 @@ test('same follow-up cold and warm, in both directions, with a changed answer',a
   for(const order of ['original','reverse'] as const){
     const f=fixture(), reverse=order==='reverse'
     const follow={assistant:reverse?'739 285 823':'739 641 823',user:reverse?f.first:f.changed,
-      size:250052,shared:249998}
+      size:250052,shared:249998,assistantEnd:250010}
     const b={...f,follow}
     const cold=server({fast:true}), warm=server({fast:true,hits:[0,250000,249998]})
     const one=await trial(b,262144,'append-cold',{send:cold.send,order})
@@ -152,6 +153,11 @@ test('same follow-up cold and warm, in both directions, with a changed answer',a
     assert.deepEqual(three.map(r=>r.phase),['fresh','repeat','append'])
     assert.equal(cold.bodies.length,1)
     assert.equal(cold.bodies[0],warm.bodies[2])
+    const digest=(s:string)=>createHash('sha256').update(s).digest('hex')
+    assert.equal(one[0].requestSha256,digest(cold.bodies[0]))
+    assert.equal(three[2].requestSha256,one[0].requestSha256)
+    assert.notEqual(three[2].requestSha256,digest(warm.bodies[1]))
+    assert.equal(three[1].requestSha256,undefined)
     assert.deepEqual(JSON.parse(cold.bodies[0]).messages,[
       {role:'user',content:reverse?f.changed:f.first},
       {role:'assistant',content:follow.assistant},{role:'user',content:follow.user}])
@@ -161,9 +167,12 @@ test('same follow-up cold and warm, in both directions, with a changed answer',a
       assert.equal(result.uncached,mode==='append'?54:250052)
       assert.doesNotMatch(JSON.stringify({rows,result}),/Jetty|739 641|739 285/)
     }
-    for(const n of [249997,249999,0]){
+    for(const n of [249997,249999,250010,0]){
       three[2].cached=n
-      assert.equal(appendEvidence(three,b,'append').complete,false)
+      const observed=appendEvidence(three,b,'append')
+      assert.equal(observed.complete,false)
+      assert.equal(observed.cachedMinusShared,n-follow.shared)
+      assert.equal(observed.cachedMinusAssistantEnd,n-follow.assistantEnd)
     }
     one[0].cached=1
     assert.equal(appendEvidence(one,b,'append-cold').complete,false)
@@ -171,13 +180,17 @@ test('same follow-up cold and warm, in both directions, with a changed answer',a
 })
 test('reject stale follow-ups, bad counts and missing transcript metadata',async()=>{
   const {appendEvidence}=await import('./context.ts')
-  const b={...fixture(),follow:{assistant:'739 641 823',user:'Jetty = 285',size:250052,shared:250000}}
+  const b={...fixture(),follow:{assistant:'739 641 823',user:'Jetty = 285',size:250052,shared:250000,assistantEnd:250010}}
   const s=server({fast:true,stale:true})
   const rows=await trial(b,262144,'append-cold',{send:s.send})
   assert.equal(appendEvidence(rows,b,'append-cold').answersExact,false)
   await assert.rejects(trial(b,262144,'append-cold',{send:server({fast:true,drift:-1}).send}),/usage/)
   const none=server({fast:true})
   await assert.rejects(trial(fixture(),262144,'append',{send:none.send}),/follow/)
+  for (const assistantEnd of [0,250000,250052,NaN]) {
+    const invalid={...b,follow:{...b.follow,assistantEnd}}
+    await assert.rejects(trial(invalid,262144,'append',{send:none.send}),/follow/)
+  }
   await assert.rejects(trial(b,262144,'append',{send:none.send,order:'reverse'}),/follow/)
   assert.equal(none.requests.length,0)
 })

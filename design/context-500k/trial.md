@@ -199,3 +199,38 @@ gave positions 11264 / 112387 / 213495 and shared 112391. No new GPU run.
 vocabulary checks); TypeScript and rustfmt checks passed. See ladder.md
 for modes. Next offline work: independently check the control and assess
 the prefill chunk/anchor interaction. Next capacity case is still 225k.
+
+## 22:50 ET (UTC-05:00) — append control, CPU only
+
+The two 200k directions each produced a byte-identical final POST within
+the cold/warm pair (267264 bytes, matching SHA-256). The rendered input
+has 200069 tokens; the first prompt ends at 200000 and the canonical
+assistant text at 200011. A hit at 200011 would give offsets +11 and 0,
+not a pass for the exact prompt boundary. See ladder.md. The network was
+disabled in the mock; neither GPU reuse nor latency has been measured.
+At 225k, prepare-append gave 225069 / 225000 / 225011; ordinary prepare
+still shared 112391 tokens across the middle edit.
+
+Red: two Node cases and the real-vocabulary assistant boundary check.
+Green: 53 Node tests (node --test scripts/lane-checks/*.test.ts), four
+Rust tests (serve --no-default-features --example context_register with
+QWEN_TEST_GGUF and --include-ignored), example build, tsc, rustfmt and
+provisional card check. No model or production changes. At 22:59 ET
+(UTC-05:00), the same guarded 131072 × 8 process was healthy with vision;
+18099 closed. Traffic was still arriving. Next capacity case: 225k
+original only in a fresh quiet window.
+
+### Controlled latency comparison to try separately
+
+Serve --chunk reaches Qwen4 (cli/src/main.rs:481,537; serve/src/lib.rs:1769).
+In model/src/qwen4_prefill.rs:14–30,218–225,861–875 the explicit override
+precedes QWEN4_PF_CHUNK / LUNATIC_PREFILL_CHUNK and is capped by n_cap.
+Check QWEN4_PF_NCAP (default 2048); the wave32 cap of 512 excludes macOS
+(kernels/src/qwen4.rs:332). Compare explicit 2048 vs 1024 on identical
+mixed inputs, fixing QWEN4_ANCHOR_STRIDE=2048 (otherwise follows chunk)
+and QWEN4_ANCHORS_PER_SLOT=16. Record actual restored lengths, exactness,
+cold input rate, short-request first token and gaps. Shorter chunks offer
+more chances to yield, not guaranteed shorter waits: middle chunk ends,
+available banks, pins and queued work matter, and saving can fail
+(model/src/qwen4_gpu.rs:5750–5817,5933–5986,6116–6130). Do not assume
+identical anchor positions, numerical parity or throughput.

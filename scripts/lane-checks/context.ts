@@ -1,4 +1,5 @@
 // Test-only client. No default service, arbitrary text or production route.
+import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
@@ -10,12 +11,13 @@ import { streamProvider, loadTessera, type Fetch, type Message } from './stream-
 export const MODEL = 'Qwen4-35B-A3B-abliterated-Mix-31G'
 type AppendMode = 'append'|'append-cold'
 const isAppend = (mode:string): mode is AppendMode => mode==='append'||mode==='append-cold'
-type Follow = {assistant:string; user:string; size:number; shared:number}
+type Follow = {assistant:string; user:string; size:number; shared:number; assistantEnd:number}
 type Register = { follow?:Follow; size:number; positions:number[]; shared:number; first:string; changed:string }
 type Order = 'original'|'reverse'
 type Phase = 'prime'|'control'|'fresh'|'during'|'after'|'repeat'|'correction'|'append'
 type Row = {
   owner:string; phase:Phase; sent:number; firstMs:number; gapMs:number|null; totalMs:number
+  requestSha256?:string
   digits?:{runs:number; matches:boolean[]|null}
   input:number; cached:number; output:number; exact:boolean; beforeFirst?:boolean
 }
@@ -49,13 +51,22 @@ export async function trial(book:Register, ctx:number, mode:'solo'|'mixed'|Appen
   if (isAppend(mode) &&
       (!follow || follow.assistant!==first[1] || !follow.user ||
         !Number.isInteger(follow.size) || follow.size<=book.size || follow.size+32>ctx ||
-        !Number.isInteger(follow.shared) || follow.shared<=0 || follow.shared>book.size))
+        !Number.isInteger(follow.shared) || follow.shared<=0 || follow.shared>book.size ||
+        !Number.isInteger(follow.assistantEnd) || follow.assistantEnd<=book.size || follow.assistantEnd>=follow.size))
     throw Error('invalid follow-up fixture')
   await proveIsolated(send,{expectModel:MODEL,expectCtx:ctx},5000)
   const t=await loadTessera()
   const k=t.kernel()
   const owners = Array.from({length:mode==='mixed'?7:0},(_,i)=>'desk'+(i+1))
-  const lanes = new Map([...owners,'reader'].map(owner=>[owner,streamProvider({owner,fetch:send})] as const))
+  // Only the append arms are serial and only the final POST is compared.
+  // Fingerprint the body actually sent, not a reconstruction from the fixture.
+  let requestSha256:string|undefined
+  const fetch:Fetch=isAppend(mode) ? (url,init)=>{
+    if (typeof init.body!=='string') throw Error('expected serialized follow-up body')
+    requestSha256=createHash('sha256').update(init.body).digest('hex')
+    return send(url,init)
+  } : send
+  const lanes = new Map([...owners,'reader'].map(owner=>[owner,streamProvider({owner,fetch})] as const))
   k.service('model',t.model({models:Object.fromEntries([...lanes].map(([owner,lane])=>
     [owner,{provider:lane.provider,id:MODEL,price:1,tokens_per_byte:1}]))}))
   const stop=new AbortController()
@@ -79,6 +90,7 @@ export async function trial(book:Register, ctx:number, mode:'solo'|'mixed'|Appen
       const at=r.events[0].at
       const row:Row={owner,phase,sent:at-epoch,firstMs:r.firstContentAt-at,
         gapMs:r.longestGapMs,totalMs:r.doneAt-at,input,output,cached,exact:reply.text.trim()===expected}
+      if (phase==='append') row.requestSha256=requestSha256
       if (owner==='reader') row.digits=digitEvidence(reply.text,expected)
       rows.push(row)
       return row
@@ -160,6 +172,7 @@ export function appendEvidence(rows:Row[],book:Register,mode:AppendMode) {
       rows.length===3 && rows[0].phase==='fresh' && rows[1].phase==='repeat' &&
       rows[1].cached===book.size && last.cached===f.shared)
   return {cold,complete,sharedInput:f.shared,uncached:last.input-last.cached,
+    cachedMinusShared:last.cached-f.shared,cachedMinusAssistantEnd:last.cached-f.assistantEnd,
     answersExact:rows.every(r=>r.exact)}
 }
 
@@ -177,7 +190,7 @@ async function main() {
   if(book.size!==size)throw Error('fixture size drift')
   const timeout = size===500000 ? 1800000 : 900000
   console.log(JSON.stringify({mode,ctx,size,order,timeout,positions:book.positions,shared:book.shared,
-    followSize:book.follow?.size,followShared:book.follow?.shared}))
+    followSize:book.follow?.size,followShared:book.follow?.shared,assistantEnd:book.follow?.assistantEnd}))
   if(mode==='prepare'||mode==='prepare-append')return
   const rows=await trial(book,ctx,mode,{send:trialFetch,order,timeout,report:r=>console.log(JSON.stringify(r))})
   const result=isAppend(mode)?appendEvidence(rows,book,mode):evidence(rows,book,mode)

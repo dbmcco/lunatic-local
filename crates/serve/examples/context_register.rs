@@ -117,7 +117,20 @@ fn follow_up(tok: &Tokenizer, first: &Case, reverse: bool) -> Result<serde_json:
         ids.len() > first.ids.len() && shared > first.positions[2],
         "follow-up rendering drift"
     );
-    Ok(json!({"assistant":assistant,"user":user,"size":ids.len(),"shared":shared}))
+    // This is the canonical continuation in the next input, not a claim about
+    // the previous generation's tokenization or its retained checkpoint.
+    let answer = tok.encode_ordinary(&assistant)?;
+    let assistant_end = shared + answer.len();
+    ensure!(
+        shared == first.ids.len()
+            && assistant_end < ids.len()
+            && ids[shared..].starts_with(&answer),
+        "canonical assistant boundary drift"
+    );
+    Ok(
+        json!({"assistant":assistant,"user":user,"size":ids.len(),"shared":shared,
+               "assistantEnd":assistant_end}),
+    )
 }
 
 fn main() -> Result<()> {
@@ -198,6 +211,13 @@ mod tests {
                 serve::qwen4_chat::render_qwen4_tokens(&tok, &rich, None, None, Some("none"))?.0;
             assert_eq!(f["size"], ids.len());
             assert_eq!(f["shared"], common(&ids, &original.ids));
+            let end = f["assistantEnd"]
+                .as_u64()
+                .context("missing assistant boundary")? as usize;
+            let mut through_answer = original.ids.clone();
+            through_answer.extend(tok.encode_ordinary(f["assistant"].as_str().unwrap())?);
+            assert_eq!(end, through_answer.len());
+            assert!(end < ids.len() && ids.starts_with(&through_answer));
             assert!(ids.len() > original.ids.len());
             assert!(common(&ids, &original.ids) >= original.positions[2]);
         }

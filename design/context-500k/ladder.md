@@ -105,3 +105,18 @@ the two orders when computing a time difference. Standard solo and mixed
 retain their original middle edit. No client duration limit has changed.
 The final append evidence row reports uncached tokens and shared input
 separately. Read strict matches, cache counts and per-phase time as well.
+
+### Distinguishing two candidate boundaries
+
+The design challenge asked for an exact prefix check and attribution.
+Qwen4 can save a GenEnd as well as a PromptEnd, and can prefer the longer
+eligible prefix (qwen4_gpu.rs:5032–5127, 6270–6272, 7909–7911).
+The streaming chat route reports a cached count, not the nonstreaming
+prefix headers (http.rs:3628–3640, 3727–3737). The end of the synthetic
+assistant text in the next HTTP input is a second *candidate* boundary,
+not the observed generation state. Compare signed cache offsets with both.
+Never silently accept extra credit or label a hit as GenEnd on count alone.
+For each independent cold/warm pair compare the final JSON body digest,
+base size, order, effective server flags and process freshness. A digest
+mismatch invalidates the pair even if the two counts match. Code records
+only counts and the synthetic body digest, the operator judges the pair.

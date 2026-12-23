@@ -14,7 +14,7 @@ Find the largest demonstrated usable input on the 96 GiB M3 Max alongside seven 
 - reuse: reuse requires identical tokens and matching state. Measure uncached suffix, checkpoint bytes restored, time until first content, maximum gap and completion separately.
 - workload: one deep history is the first workload, not a permanent assignment. Measure fully cold, repeated, corrected and growing histories separately. Contention needs a warm control and observed overlap.
 - comparison: change one factor at a time. Measure the original and edited register in both orders. Count literal digit runs and position matches separately from the exact reply. Neither replaces the exact test.
-- append: compare one fixed three-message transcript cold vs after a matched read and repeat. Count exact rendered input, common prompt tokens, actual hits, remaining input and changed answer separately. A copied prior answer fails.
+- append: compare one fixed three-message transcript cold vs after a matched read and repeat. Count exact rendered input, common prompt tokens, actual hits, remaining input and changed answer separately. A copied prior answer fails. Match the synthetic request body by digest across processes. Measure cache deltas against both the prompt and the canonical assistant text; do not infer checkpoint provenance.
 
 ## Blocks
 - have kernel: Tessera grants, meters and revocation on synthetic calls.
