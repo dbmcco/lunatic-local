@@ -541,3 +541,49 @@ Reviewed d1db41f..9035116: nine local commits, scoped to the fixture,
 trial client, tests and evidence. No engine or server-source changes
 in this range. Cross-process append digest comparison remains an operator
 check. Only the morning draft and report remain scheduled.
+
+## 23 Dec 2026, 08:29–08:42 ET (UTC-05:00) — 200k cutover qualification, offline only
+
+Candidate 84d3d5f, release SHA-256
+bde10c9cd32426f177465ba925d740e279a596580f4e15ced2478d40b3ba3653.
+Private evidence: target/qualify-1223-0829. No change to production,
+the launcher, clients, supervisor or other workloads.
+
+- 462 Rust passes across configurations, not unique tests: 55 library,
+  4 real-tokenizer register, 131 portable serve, 138 Metal-feature serve
+  (one unrelated translation fixture ignored), 38 pure (two live cases
+  excluded), 24 policy, 38 CLI library and 34 model CPU. The CLI binary
+  budget filter ran zero; the two budget tests passed under --lib and
+  are included in the 38, not added again. 53 Node passed. Type check,
+  example formatting and dual-backend serve check passed. Metal workspace
+  --no-run built 140 test executables; this is not a workspace pass.
+- Fresh offline renders in both directions: 200000 wrapped, positions
+  10004/99892/189765, 99896 shared. Append 200069, 200000 shared,
+  assistant boundary 200011. In each direction cold and warm final POST
+  digests matched (267264 bytes, mocked transport). No GPU reuse measured.
+- Listed 2 HTTP, 1 ordinary verification, 9 exact-policy including
+  full-bank pressure, 1 Flint isolation case. No execution credit.
+  Rechecked the old mixed validator against Dec 21 evidence only, including
+  the original wording miss (12/13). Prepared the sibling probe with only
+  the expected context changed to 262144. Offline check passed.
+
+**Window held back.** At 08:41:07 ET (UTC-05:00) the preceding hour had
+112 arrivals, longest arrival-free interval 136.09 s including edges.
+Established sockets included direct memory and Tessera clients as well
+as the gateway. Connections are not a count of requests. No verified
+common pause. The last solo + mixed window alone took 15 min 56 s from
+drain through supervisor handback. An idle snapshot cannot reserve it.
+Both Pi routes still advertise 131.1K. No tested long Pi path.
+
+Next exclusive run: preserve fixed 0.6.1 and 131072 launcher for rollback.
+Drain direct and gateway traffic together, check ownership, guard,
+swap and display health. Run native cases serially. Compare standalone,
+short, mixed chat/edit/reader and sibling cancellation; check decisions,
+vision and writer progress. Use fresh 262144 x 8 processes, resident
+experts, elastic off, for 200k solo, seven-history mixed and matched
+append-cold/append. Require exact answers, usage and confirmed overlap;
+compare final POST digests and actual cache counts. Keep the route test
+separate: confirm framing, output reserve, actual deadline, no truncation
+or fallback and end-to-end Pi completion before raising either limit.
+Abort on live impact or a failed gate. Restore and verify service,
+supervision and a real routed reply. No automatic promotion.
