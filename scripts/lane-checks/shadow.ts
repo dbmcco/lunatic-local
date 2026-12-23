@@ -41,13 +41,22 @@ const check = (s: Snapshot, known: Parentage): void => {
 export function replay(banks: number, policy: Policy, trace: readonly (Snapshot | 'reset')[]): ReplayRow[] {
   if (!count(banks)) throw new Error('banks must be a positive integer')
   if (policy !== 'always' && policy !== 'repeat') throw new Error('unknown admission policy')
+  return replayWith(banks, trace, (_,__,repeat) => policy === 'always' || repeat ? 0 : null)
+}
+
+// Experimental controls see only the current arrival, prior terminal sight and
+// current occupants, oldest first. Return a victim index or null to bypass.
+type Bank = {snapshot:Snapshot; points:Set<number>; hits:number}
+type Select = (banks:readonly Readonly<Bank>[],arrival:Snapshot,repeat:boolean) => number | null
+export function replayWith(banks:number, trace:readonly (Snapshot|'reset')[], select:Select):ReplayRow[] {
+  if (!count(banks)) throw new Error('banks must be a positive integer')
   const known: Parentage = new Map()
   // Ghosts are checkpoint IDs, not a second copy of every arrival. The
   // parentage invariant makes an ID match a witness for its entire prefix.
   const ever = new Set<number>()
   const epoch = new Set<number>()
   const terminals = new Set<number>()
-  const residents = new Map<number,Set<number>>() // oldest first
+  const residents = new Map<number,Bank>() // oldest first
   const rows: ReplayRow[] = []
   for (const event of trace) {
     if (event === 'reset') {
@@ -64,20 +73,26 @@ export function replay(banks: number, policy: Policy, trace: readonly (Snapshot 
       if (ever.has(id)) everSeen = pos
       if (epoch.has(id)) seen = pos
       // If multiple snapshots back a full hit, refresh the most recent.
-      for (const [bank,points] of residents) {
+      for (const [bank,{points}] of residents) {
         if (points.has(id)) { restored = pos; source = bank }
       }
     }
     let action: Action = 'bypass'
     if (restored === length && source !== undefined) {
-      const points = residents.get(source)!
+      const hit = residents.get(source)!
+      hit.hits++
       residents.delete(source)
-      residents.set(source,points)
+      residents.set(source,hit)
       action = 'hit'
-    } else if (residents.size < banks || policy === 'always' || terminals.has(end)) {
-      if (residents.size === banks) residents.delete(residents.keys().next().value!)
-      residents.set(end,new Set(event.map(([id]) => id)))
-      action = 'admit'
+    } else {
+      const full = residents.size === banks
+      const victim = full ? select([...residents.values()],event,terminals.has(end)) : 0
+      if (victim !== null) {
+        if (!Number.isInteger(victim) || victim<0 || victim>=banks) throw Error('invalid victim')
+        if (full) residents.delete([...residents.keys()][victim])
+        residents.set(end,{snapshot:event,points:new Set(event.map(([id])=>id)),hits:0})
+        action = 'admit'
+      }
     }
     rows.push({restored, missing:seen-restored, reset:everSeen-seen, unknown:length-everSeen, action})
     terminals.add(end)
