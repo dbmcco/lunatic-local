@@ -730,3 +730,50 @@ run 3, exit 0. Short Pi exact at 11:39:37, HTTP 200, 524 ms, no fallback.
 No Lunatic gateway rows from controller start through supervised return;
 direct refusals can be invisible. Restart to 11:40:00: 13 requests, 13
 done including two gone=1, cause unknown.
+
+## 23 Dec 2026, 11:46 ET (UTC-05:00) — isolated Pi and exact turn-end restore
+
+**Both checks passed on the candidate. No cutover.** This was the
+11:42 request for two final checks, inside the approved window ending
+at noon. Private target/maintenance-1223-1146, b15c95b, same candidate
+bde10c9c…, 262144 × 8, resident experts, vision, trial tracing enabled.
+Fresh private sidecar and operator. 29 operator checks plus mock follow-up
+positive/negative and wrong-restore rejection. One isolated process,
+two requests. All times ET (UTC-05:00).
+
+- At 11:46:07 one active request; drained 11:46:29. Test ready 11:46:56.
+  Pi 1.11.0 in the isolated direct profile sent the full synthetic
+  fixture plus framing. Server and client agreed on 200103 input,
+  zero restored, 11 generated. Exact answer, normal stop, 267.863 s CLI
+  elapsed. Server first 266898 ms, wall 267088 ms. No tools, retries,
+  compaction, gateway or fallback. This is not a production route SLA.
+- A separate Tessera client reconstructed the synthetic template with
+  the canonical prior answer, appended a correction and requested a
+  nonstreaming response from that same instance. Exact corrected answer.
+  Input 200158, output 11, server first 358 ms, wall 552 ms. Not a
+  second Pi turn or a real coding session.
+- The trace records restore 0 then 200114. Both prefix hit and longest
+  common prefix HTTP headers, usage and server done agree on 200114.
+  That is 200103 input + 11 answer tokens; 44 new tokens. The second
+  request restored through the answer, not just the original prompt.
+  There was no intervening request. This independently explains the
+  earlier +11 without changing the original incomplete score.
+  See crates/model/src/qwen4_gpu.rs:5021–5026 (actual restore),
+  5060 (token equality), 5148ff (state), 6271/7047/7160/7910 (turn-end
+  saves) and crates/serve/src/http.rs:43–45 (headers). The trace does
+  not identify a particular internal branch or anchor label.
+- 248 samples, minimum free 35%, peak server RSS 30.06 GiB, no swap
+  growth, display stall or trial error observed. Trial ended 11:51:27.
+  Five Lunatic gateway requests from one session failed with 502
+  connect-error, zero output, 11:51:00–11:51:30. The same session had
+  a 200 at 11:52:36, not proof each request was retried. Direct refusals
+  may be invisible. Two post-restart done events had gone=1 by 11:53:40;
+  cause unknown.
+- Fixed 0.6.1 started 11:51:53.336. Answer and four warm-ups verified
+  11:52:56; supervisor restored 11:53:02. Short routed Pi answer exact
+  at 11:53:22 (HTTP 200, 534 ms, no fallback). Both installed Pi routes
+  still advertise 131.1K. Long shared-gateway completion remains untested;
+  the measured 268 s cold wait matters for caller deadlines.
+  At 11:55:00, same start after supervisor run 2, exit 0. Original
+  binary and launcher pins, one server and guard, 131072 × 8 with vision,
+  closed test port and exited trial group verified.
