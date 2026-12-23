@@ -520,3 +520,24 @@ exposure,results} and matching .py extractors; aggregates reproduced.
 53 Node and four real-vocabulary-enabled Rust fixture suite tests passed
 (57 reruns, not new cases); TypeScript, rustfmt and provisional card
 checks passed. Trial release digest unchanged. All evidence retained.
+
+## 04:15 ET (UTC-05:00), 23 Dec — recovery and ledger audit only
+
+No recovery needed. At 04:15:15 ET (UTC-05:00) the production process
+still had the recorded 21:33:20.107 start and SHA-256, one guard, vision,
+131072 × 8 on 8099. Gateway health OK, 18099 closed, supervisor 201 runs
+and last exit 0. No active controller or abandoned test process found.
+No new inference, timing trials or retries.
+
+Saved client rows agree with the ledger: 120k mixed control passed;
+160k and 200k passed solo and mixed, including every full short hit.
+The 120k scheduling simulation failed, not the hardware control. No
+225k launch evidence. Completed 250k solo failed fresh and repeat but
+passed the edit. The journal confirms nine earlier 502s in the 17:39
+incident and a separate 200 at 21:37:18 ET (UTC-05:00), 545 ms, after
+the last handback. That recovery check was not a long-context Pi run.
+
+Reviewed d1db41f..9035116: nine local commits, scoped to the fixture,
+trial client, tests and evidence. No engine or server-source changes
+in this range. Cross-process append digest comparison remains an operator
+check. Only the morning draft and report remain scheduled.
