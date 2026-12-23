@@ -128,3 +128,42 @@ one short Pi check via lunatic-gw returned the exact answer (HTTP 200,
 
 Evidence: target/maintenance-1222-2003/{rung.log,solo.jsonl,mixed.jsonl,samples},
 aggregate server timing counters and the read-only gateway calls journal.
+
+## 21:16 ET (UTC-05:00) — 200k original passed solo and mixed
+
+Trial d1db41f. Production drained at 21:17:56. Two fresh 0.6.2 processes,
+262144 × 8, resident experts, elastic off, vision on. Both clients passed.
+Strict matches: 3/3 solo, 31/31 mixed. All six reader replies had exactly
+three digit runs with all three positions correct. Both edits restored
+98317 of 99896 shared tokens, leaving 1579 shared tokens to read again.
+
+| 200000 input | Cached | Solo first / close ms | Mixed first / close ms |
+| --- | ---: | ---: | ---: |
+| Fresh | 0 | 281249 / 281415 | 269166 / 269330 |
+| Repeat | 200000 | 15 / 175 | 108 / 282 |
+| Middle edit | 98317 | 141834 / 141997 | 140333 / 140497 |
+
+All seven warm controls, concurrent probes and revisits had full cache hits.
+Server events place all seven probes 1001–7002 ms after the cold request.
+Each restored 1736/1736 tokens and all finished by 8121 ms, before the
+long answer started. Client median / worst first content: 5 / 6 ms before,
+1115 / 2068 ms during and 6 / 8 ms after. Worst concurrent gap 216 ms,
+close 2359 ms. One run per condition, with probes early in the read.
+
+No recorded disconnect, panic, bank growth failure, new swapout or sampled
+display stall. Minimum sampled free 41% in both runs. Peak sampled RSS
+30.28 / 30.29 GiB (not a GPU allocation measurement).
+
+Mixed server exited 21:32:52. Handback began 21:32:56. Production start
+21:33:20.107, launcher exit 0 at 21:33:47 with the expected answer and
+four successful warmups. Supervisor reloaded at 21:33:52; by 21:37:12
+two runs, last exit 0. Same start, one guarded 131072 × 8 server with
+vision on 8099, 18099 closed. Unchanged production SHA-256:
+656d7b7a151190dbecc25aef309bbc4dcb4454a259f41e483175b9a14687270d.
+
+No Lunatic calls in the gateway journal during the outage. The one short
+Pi check via lunatic-gw at 21:37:18 was exact (HTTP 200, 545 ms). This
+verifies recovery only. The 200k result is direct, not a new Pi limit.
+
+Evidence: target/maintenance-1222-2116/{rung.log,solo.jsonl,mixed.jsonl,samples},
+aggregate server timing counters and the read-only gateway calls journal.
