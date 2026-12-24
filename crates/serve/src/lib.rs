@@ -48,7 +48,7 @@ pub enum CudaGraph {
     Engine(Box<cuda::CudaEngine>),
     Qwen4Hf(Box<cuda::Qwen4Cuda>),
     Qwen4HfTp2(Box<cuda::engine::Tp2Qwen4Hf>),
-    NemoChonk(Box<cuda::NemoChonkCuda>),
+    NemoChonk(Box<cuda::NemoChonkEngine>),
     Glimmer(Box<cuda::GlimmerCuda>),
     NemotronH {
         runner: Box<cuda::NemotronHRunner>,
@@ -121,12 +121,7 @@ impl CudaGraph {
                 if r.kv_fp8() { "fp8" } else { "bf16" },
                 r.experts_precision().label()
             ),
-            Self::NemoChonk(r) => format!(
-                "cuda nemochonk ({}) {}, kv={}",
-                r.device_name(),
-                if r.has_draft() { "mtp-d3" } else { "plain" },
-                if r.kv_fp8() { "fp8_ds_mla" } else { "bf16" }
-            ),
+            Self::NemoChonk(r) => r.backend_summary(),
             Self::Glimmer(r) => r.backend_summary(),
             Self::NemotronH { runner, .. } => runner.backend_summary(),
             Self::NemotronDecision(r) => r.backend_summary(),
@@ -195,6 +190,18 @@ impl CudaGraph {
             Self::NemotronH { runner, .. } => runner.ctx_cap,
             Self::NemotronDecision(r) => r.cfg.ctx_len as usize,
             Self::Hunyuan(r) => r.slot_ctx_cap(),
+        }
+    }
+    pub fn trained_ctx_len(&self) -> usize {
+        match self {
+            Self::Engine(r) => r.trained_ctx_len(),
+            Self::Qwen4Hf(r) => r.cfg.max_position_embeddings,
+            Self::Qwen4HfTp2(r) => r.trained_ctx_len(),
+            Self::NemoChonk(r) => r.cfg().max_position_embeddings,
+            Self::Glimmer(r) => r.cfg.max_ctx as usize,
+            Self::NemotronH { runner, .. } => runner.trained_ctx_len(),
+            Self::NemotronDecision(r) => r.cfg.ctx_len as usize,
+            Self::Hunyuan(r) => r.cfg.max_ctx as usize,
         }
     }
     pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
@@ -712,6 +719,70 @@ fn discover_dspark(model: &Path) -> Option<std::path::PathBuf> {
     best
 }
 
+/// Resolve optional files once, before choosing the resident or streaming sidecar.
+#[cfg(all(target_os = "linux", feature = "vulkan"))]
+#[allow(clippy::too_many_arguments)]
+pub fn plan_vulkan_moe(
+    g: &gguf::Gguf, gpu: &vk::Gpu, ctx: u32, slots: usize, n_draft: usize,
+    draft_path: Option<&Path>, mmproj: Option<&Path>, no_mmproj: bool,
+    auto_history: bool, ple: Option<&Path>,
+) -> Result<Option<model::moe_stream::linux::LoadPlan>> {
+    use model::moe_stream::linux::{Feature, LoadRequest, plan_load};
+    use model::qwen4_dflash2_gpu::{discover_qwen4_dflash2, Qwen4DFlash2Config};
+    let arch = g.meta.get_str("general.architecture").unwrap_or("");
+    if !gpu.is_integrated() || !matches!(arch, "qwen4exp" | "qwen35moe") { return Ok(None); }
+    let q4 = arch == "qwen4exp";
+    let automatic = n_draft == usize::MAX;
+    let draft_enabled = n_draft != 0;
+    let mut width = if q4 && draft_enabled {
+        if automatic { 8 } else { n_draft.saturating_add(1).max(8) }
+    } else { 1 };
+    let required = draft_enabled && (!automatic || draft_path.is_some());
+    let mut draft = Feature::default();
+    let mut path = None;
+    let mut mtp = false;
+    if draft_enabled {
+        if q4 {
+            let cfg = model::qwen4::Qwen4Config::from_gguf(g)?;
+            path = discover_qwen4_dflash2(&g.path, draft_path);
+            anyhow::ensure!(draft_path.is_none() || path.is_some(), "expected a Qwen4 DFlash2 --draft file");
+            if let Some(dp) = &path {
+                let dg = gguf::Gguf::open(dp)?;
+                let dc = Qwen4DFlash2Config::from_gguf(&dg, cfg.vocab_size as usize)?;
+                width = width.max(dc.block_size);
+                draft = Feature { bytes: dp.metadata()?.len().saturating_add(512 << 20), required };
+            } else {
+                let external = model::qwen4_gpu::find_external_mtp_gguf(&g.path, cfg.n_layer() as usize);
+                mtp = cfg.nextn_layers > 0 || external.is_some();
+                if mtp {
+                    let bytes = external.map(|p| p.metadata().map(|m| m.len())).transpose()?.unwrap_or(0);
+                    draft = Feature { bytes: bytes.saturating_add(128 << 20), required };
+                }
+            }
+        } else if draft_path.is_some() {
+            anyhow::bail!("Qwen3.x DFlash on Vulkan requires a dense Wave32 model, not MoE");
+        } else if model::qwen35::Qwen35Config::from_gguf(g)?.has_mtp_block() {
+            mtp = true;
+            width = if automatic { 2 } else { n_draft.saturating_add(1).clamp(2, 4) };
+            draft = Feature { bytes: 256 << 20, required };
+        }
+        anyhow::ensure!(!required || draft.bytes > 0, "no supported drafter found for explicit --n-draft");
+    }
+    let mut request = LoadRequest::from_env(ctx, slots, width)?;
+    request.ple = ple.map(Path::to_owned);
+    request.auto_history = auto_history;
+    request.mtp = mtp;
+    request.draft = draft;
+    let projector = if no_mmproj { None } else { mmproj.map(Path::to_owned).or_else(|| discover_mmproj(&g.path)) };
+    if let Some(mp) = &projector {
+        request.vision = Feature { bytes: mp.metadata()?.len().saturating_add(512 << 20), required: mmproj.is_some() };
+    }
+    let mut plan = plan_load(g, gpu, &request)?;
+    if plan.draft { plan.draft_path = path; }
+    if plan.vision { plan.projector = projector; }
+    Ok(Some(plan))
+}
+
 /// Auto-discover a sibling `mmproj` GGUF for vision-capable models (`qwen4exp`, `inkling2_loop`, `qwen35`).
 fn discover_mmproj(model: &Path) -> Option<std::path::PathBuf> {
     if model.is_dir() {
@@ -873,7 +944,13 @@ pub struct Engine {
 
 impl Engine {
     pub fn open(model: &Path, ctx: u32) -> Result<Self> {
-        Self::open_with_draft(model, None, 3, ctx)
+        let (tp, devices) = Self::default_devices();
+        Self::open_impl(model, None, None, ctx, None, false, false, false, tp, devices.as_deref(), None, false)
+    }
+
+    fn default_devices() -> (usize, Option<String>) {
+        let tp = std::env::var("LUNATIC_TP").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+        (tp, std::env::var("LUNATIC_DEVICES").ok())
     }
 
     pub fn open_with_draft(model: &Path, draft_path: Option<&Path>, n_draft: usize, ctx: u32) -> Result<Self> {
@@ -902,11 +979,7 @@ impl Engine {
         kv_bf16: bool,
         _kv_fp8_compat: bool,
     ) -> Result<Self> {
-        let tp_size = std::env::var("LUNATIC_TP")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1);
-        let devs = std::env::var("LUNATIC_DEVICES").ok();
+        let (tp_size, devs) = Self::default_devices();
         Self::open_with_all_opts(
             model,
             draft_path,
@@ -965,11 +1038,7 @@ impl Engine {
         mmproj_path: Option<&Path>,
         no_mmproj: bool,
     ) -> Result<Self> {
-        let tp_size = std::env::var("LUNATIC_TP")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(1);
-        let devs = std::env::var("LUNATIC_DEVICES").ok();
+        let (tp_size, devs) = Self::default_devices();
         Self::open_with_all_opts(
             model,
             draft_path,
@@ -1001,6 +1070,17 @@ impl Engine {
         mmproj_path: Option<&Path>,
         no_mmproj: bool,
     ) -> Result<Self> {
+        Self::open_impl(model, draft_path, Some(n_draft), ctx, chunk, bf16, kv_bf16, _kv_fp8_compat,
+            tp_size, devices_spec, mmproj_path, no_mmproj)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_impl(
+        model: &Path, draft_path: Option<&Path>, requested_draft: Option<usize>, ctx: u32,
+        chunk: Option<usize>, bf16: bool, kv_bf16: bool, _kv_fp8_compat: bool, tp_size: usize,
+        devices_spec: Option<&str>, mmproj_path: Option<&Path>, no_mmproj: bool,
+    ) -> Result<Self> {
+        let n_draft = requested_draft.unwrap_or(3); // preserve the library default on other backends
         let _ = (mmproj_path, no_mmproj);
         if model.is_dir() {
             #[cfg(all(feature = "vulkan", target_os = "macos"))]
@@ -1074,19 +1154,30 @@ impl Engine {
                     opts.fp8_prefill_attn_auto = false;
                 }
                 if cuda::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model) {
-                    anyhow::ensure!(tp_size <= 1, "NemoChonk CUDA currently runs single-GPU (TP=1), got --tp {tp_size}");
+                    anyhow::ensure!(matches!(tp_size, 1 | 2 | 4), "NemoChonk CUDA supports TP=1, TP=2 or TP=4, got --tp {tp_size}");
                     let extra_stops = tok.extra_stops().to_vec();
                     let model_name = model
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("NemoChonk-Nano-95B-A7B-Preview")
                         .to_string();
-                    let eff_chunk = chunk.unwrap_or(2048);
-                    let runner = cuda::NemoChonkCuda::open_with_device(
+                    let eff_chunk = chunk.unwrap_or(if tp_size > 1 {
+                        if ctx_usize <= 65_536 {
+                            4096
+                        } else if ctx_usize <= 131_072 {
+                            2048
+                        } else {
+                            1024
+                        }
+                    } else {
+                        2048
+                    });
+                    let runner = cuda::NemoChonkEngine::open(
                         model,
                         ctx_usize,
                         eff_chunk,
                         opts,
+                        tp_size,
                         devices_spec,
                     )?;
                     let max_model_len = runner.slot_ctx_cap() as u32;
@@ -1153,6 +1244,60 @@ impl Engine {
                     return Ok(Self {
                         backend: Backend::Cuda {
                             graph: CudaGraph::Qwen4Hf(Box::new(runner)),
+                            vision: None,
+                        },
+                        tok,
+                        model_name,
+                        max_model_len,
+                        extra_stops,
+                    });
+                }
+                if cuda::qwen35_hf::is_qwen35_hf_dir(model) {
+                    let mut extra_stops = tok.extra_stops().to_vec();
+                    if let Ok(v) = tok.encode("<|im_end|>") {
+                        if v.len() == 1 && !extra_stops.contains(&v[0]) {
+                            extra_stops.push(v[0]);
+                        }
+                    }
+                    let model_name = model
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("qwen35")
+                        .to_string();
+                    let vram0 = cuda::runtime::min_device_total_vram_bytes(tp_size, devices_spec);
+                    let def_chunk = cuda::runtime::default_prefill_chunk(tp_size, vram0);
+                    let df_cand = if n_draft > 0 && tp_size == 1 {
+                        cuda::dflash::discover_dflash_gguf(model, draft_path)
+                    } else {
+                        None
+                    };
+                    let eff_nd = if df_cand.is_some() {
+                        0
+                    } else if n_draft == usize::MAX {
+                        1
+                    } else {
+                        n_draft
+                    };
+                    let eff_chunk = chunk.unwrap_or(def_chunk.min(1024));
+                    let mut eng = cuda::CudaEngine::open_qwen35_hf(
+                        model,
+                        ctx_usize,
+                        eff_chunk,
+                        eff_nd,
+                        tp_size,
+                        bf16,
+                        devices_spec,
+                    )?;
+                    if let Some(df_path) = df_cand {
+                        let (g_df, sc_df) = cuda::qwen35_hf::open_or_build_hf_cache(model, bf16)?;
+                        if let Err(e) = eng.attach_dflash(&df_path, &g_df, &sc_df) {
+                            eprintln!("lunatic-local serve CUDA: DFlash {} skipped: {e:#}", df_path.display());
+                        }
+                    }
+                    let max_model_len = eng.slot_ctx_cap() as u32;
+                    return Ok(Self {
+                        backend: Backend::Cuda {
+                            graph: CudaGraph::Engine(Box::new(eng)),
                             vision: None,
                         },
                         tok,
@@ -1469,7 +1614,7 @@ impl Engine {
                     let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(pp_size, tp_size, devices_spec);
                     let def_qsc_chunk = cuda::runtime::default_prefill_chunk(tp_size, vram0);
                     let runner = if is_qwen4 {
-                        let df_cand = if n_draft > 0 && matches!(tp_size, 1 | 2) && pp_size == 1 {
+                        let df_cand = if n_draft > 0 && matches!(tp_size, 1 | 2 | 4) && pp_size == 1 {
                             cuda::dflash::discover_dflash_gguf(model, draft_path)
                         } else {
                             None
@@ -1674,15 +1819,45 @@ impl Engine {
                 .ok()
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(1);
-            let kv_est = (ctx as u64).saturating_mul(slots_est).saturating_mul(16_384);
             let arch_peek = g.meta.get_str("general.architecture").unwrap_or("qwen35");
-            let want_moe_stream = matches!(arch_peek, "qwen4exp" | "qwen35moe")
+            #[cfg(target_os = "linux")]
+            let plan = plan_vulkan_moe(&g, &gpu, ctx, slots_est as usize, requested_draft.unwrap_or(usize::MAX), draft_path, mmproj_path, no_mmproj, true, None)?;
+            #[cfg(target_os = "linux")]
+            let n_draft = if plan.is_some() { requested_draft.unwrap_or(usize::MAX) } else { n_draft };
+            #[cfg(target_os = "linux")]
+            let planned_sc = plan.as_ref().map(|p| model::moe_stream::linux::open_planned_sidecar(&g, p)).transpose()?;
+            #[cfg(not(target_os = "linux"))]
+            let planned_sc: Option<sidecar::Sidecar> = None;
+            let kv_est = if arch_peek == "nemochonk" {
+                #[cfg(target_os = "macos")]
+                {
+                    let cfg_nc = model::nemochonk_config::NemoChonkConfig::from_gguf(&g)?;
+                    model::nemochonk::estimate_gguf_non_weight_reserve(
+                        &cfg_nc,
+                        ctx as usize,
+                        chunk.unwrap_or(512),
+                        !kv_bf16,
+                        true,
+                    )
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    (ctx as u64).saturating_mul(slots_est).saturating_mul(5_940)
+                }
+            } else {
+                (ctx as u64).saturating_mul(slots_est).saturating_mul(16_384)
+            };
+            let want_moe_stream = planned_sc.is_none()
+                && (matches!(arch_peek, "qwen4exp" | "qwen35moe")
+                    || (cfg!(target_os = "macos") && arch_peek == "nemochonk"))
                 && model::moe_stream::should_stream_moe_gguf(
                     &g,
                     gpu.device_local_heap_bytes(),
                     kv_est,
                 );
-            let sc = if want_moe_stream {
+            let sc = if let Some(sc) = planned_sc {
+                sc
+            } else if want_moe_stream {
                 model::moe_stream::open_or_build_moe_sidecar(
                     &g,
                     16_384,
@@ -1754,7 +1929,7 @@ impl Engine {
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(1);
-                let mut q4 = model::qwen4_gpu::Qwen4Gpu::new_with_slots(
+                let mut q4 = model::qwen4_gpu::Qwen4Gpu::new_planned(
                     &g,
                     &cfg,
                     &sc,
@@ -1765,13 +1940,15 @@ impl Engine {
                     load_mtp,
                     draft_path,
                     slots,
+                    #[cfg(target_os = "linux")] plan.as_ref(),
                 )?;
                 if chunk.is_some() {
                     q4.set_prefill_chunk_cap(chunk);
                 }
-                if slots == 1 {
-                    q4.enable_auto_history_banks(&gpu, 6)?;
-                }
+                let auto_banks = slots == 1;
+                #[cfg(target_os = "linux")]
+                let auto_banks = auto_banks && plan.as_ref().is_none_or(|p| p.history);
+                if auto_banks { q4.enable_auto_history_banks(&gpu, 6)?; }
                 let final_nd = if q4.dflash2.is_some() {
                     q4.dflash2.as_ref().unwrap().cfg.block_size - 1
                 } else if n_draft == usize::MAX {
@@ -1832,6 +2009,47 @@ impl Engine {
                     }
                 }
                 (ModelGraph::NemotronH(Box::new(nh), use_mtp), stops)
+            } else if arch == "nemochonk" {
+                #[cfg(target_os = "macos")]
+                {
+                    anyhow::ensure!(tp_size == 1 && mmproj_path.is_none(), "NemoChonk Metal is single-GPU text only");
+                    if let Ok(raw) = std::env::var("LUNATIC_SLOTS") {
+                        if let Ok(n) = raw.parse::<usize>() {
+                            anyhow::ensure!(n <= 1, "NemoChonk Metal supports only 1 slot (got LUNATIC_SLOTS={n})");
+                        }
+                    }
+                    let eff_chunk = chunk.unwrap_or(512);
+                    let mut opts = model::nemochonk::NemoChonkMetalOpts::default();
+                    if bf16 {
+                        opts.fp8_weights = false;
+                    }
+                    if kv_bf16 {
+                        opts.kv_fp8 = false;
+                    }
+                    if n_draft == 0 {
+                        opts.load_mtp = false;
+                    }
+                    let engine_gpu = vk::Gpu::new()?;
+                    let mut engine = model::nemochonk::NemoChonkMetal::open_gguf_with_sidecar(
+                        engine_gpu,
+                        &g,
+                        &sc,
+                        draft_path,
+                        ctx as usize,
+                        eff_chunk,
+                        opts,
+                    )?;
+                    if n_draft == usize::MAX {
+                        engine.set_mtp_depth(None);
+                    } else if n_draft > 0 {
+                        engine.set_mtp_depth(Some(n_draft.min(3)));
+                    }
+                    (ModelGraph::NemoChonk(Box::new(engine)), Vec::new())
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    bail!("NemoChonk GGUF is currently supported on Apple Silicon Metal");
+                }
             } else if arch == "flint" {
                 let cfg = model::flint::FlintConfig::from_gguf(&g)?;
                 let fl = model::flint_gpu::FlintGpu::new(&g, &cfg, &sc, &gpu, ctx)?;
@@ -1908,7 +2126,7 @@ impl Engine {
             } else if arch == "qwen35moe" || (arch == "qwen35" && model::qwen35_gpu::Qwen35Gpu::supports_prefill(&gpu)) {
                 let cfg = model::qwen35::Qwen35Config::from_gguf(&g)?;
                 // Enable MTP (n_draft=1, M=2) by default on MoE and non-IQ4_XS dense; dense UD-IQ4_XS defaults to M=1 decode.
-                // Explicit `--draft` selects DFlash (external Qwen3.x DFlash v1 is opt-in on MoE/Vulkan).
+                // Vulkan DFlash verification is only available for dense Wave32 targets.
                 let allow_df = (cfg!(target_os = "macos") || gpu.coopmat.f16_m == 16) && n_draft > 0;
                 let df = draft_path.filter(|_| allow_df);
                 let dense_iq4xs = !cfg.is_moe()
@@ -1918,6 +2136,8 @@ impl Engine {
                 } else {
                     n_draft
                 };
+                #[cfg(target_os = "linux")]
+                let mtp_nd = if plan.as_ref().is_some_and(|p| !p.draft) { 0 } else { mtp_nd };
                 let (q35, eff_nd) = if let Some(path) = df {
                     let df_nd = if n_draft == usize::MAX {
                         if cfg!(target_os = "macos") && cfg.is_moe() {
@@ -1930,7 +2150,8 @@ impl Engine {
                     } else {
                         n_draft
                     };
-                    match model::qwen35_gpu::Qwen35Gpu::with_dflash(&g, &cfg, &sc, &gpu, ctx, path) {
+                    match model::qwen35_gpu::Qwen35Gpu::new_planned(&g, &cfg, &sc, &gpu, ctx, 1, false, Some(path),
+                        #[cfg(target_os = "linux")] plan.as_ref()) {
                         Ok(m) => {
                             let tag = if cfg!(target_os = "macos") { "Metal 4" } else { "Wave32" };
                             eprintln!("lunatic-local: loaded {tag} DFlash {}", path.display());
@@ -1947,7 +2168,8 @@ impl Engine {
                 } else {
                     let load_mtp = mtp_nd > 0 && cfg.has_mtp_block();
                     let batch_m = if load_mtp { mtp_nd + 1 } else { 1 };
-                    (model::qwen35_gpu::Qwen35Gpu::new(&g, &cfg, &sc, &gpu, ctx, batch_m, load_mtp)?, mtp_nd)
+                    (model::qwen35_gpu::Qwen35Gpu::new_planned(&g, &cfg, &sc, &gpu, ctx, batch_m, load_mtp, None,
+                        #[cfg(target_os = "linux")] plan.as_ref())?, mtp_nd)
                 };
                 let mut stops = Vec::new();
                 if let Ok(v) = tok.encode("<|im_end|>") {
@@ -1963,7 +2185,12 @@ impl Engine {
             };
             let is_nd = matches!(graph, ModelGraph::NemotronDecision { .. });
             let is_nh = matches!(graph, ModelGraph::NemotronH(..));
-            let resolved_mmproj = if no_mmproj || matches!(arch, "flint" | "hunyuan-dense" | "muse-glimmer") || is_nd || is_nh {
+            #[cfg(target_os = "linux")]
+            let selected = plan.as_ref().map(|p| p.projector.clone());
+            #[cfg(not(target_os = "linux"))]
+            let selected: Option<Option<std::path::PathBuf>> = None;
+            let resolved_mmproj = if let Some(path) = selected { path }
+            else if no_mmproj || matches!(arch, "flint" | "hunyuan-dense" | "muse-glimmer") || is_nd || is_nh {
                 None
             } else if let Some(p) = mmproj_path {
                 Some(p.to_path_buf())
@@ -2142,8 +2369,17 @@ impl Engine {
                 {
                     let _ = gpu;
                     if let ModelGraph::Qwen4(q4, nd) = graph {
+                        let stream_tag = if q4.moe_stream_stats().is_some() { "+moe-stream" } else { "" };
                         if q4.dflash2.is_some() && *nd > 0 {
-                            return "vulkan (dflash2+burst)".into();
+                            return format!("vulkan (dflash2+burst{stream_tag})");
+                        }
+                        if !stream_tag.is_empty() {
+                            return "vulkan (moe-stream)".into();
+                        }
+                    }
+                    if let ModelGraph::Qwen35(q35, _) = graph {
+                        if q35.moe_stream_stats().is_some() {
+                            return "vulkan (qwen35moe+moe-stream)".into();
                         }
                     }
                     if let ModelGraph::NemotronH(nh, use_mtp) = graph {
@@ -2244,6 +2480,8 @@ impl Engine {
             Backend::Vulkan { graph, .. } => match graph {
                 ModelGraph::Qwen4(q4, _) => q4.moe_stream_stats(),
                 ModelGraph::Qwen35(q35, _) => q35.moe_stream_stats(),
+                #[cfg(target_os = "macos")]
+                ModelGraph::NemoChonk(nc) => nc.moe_stream_stats(),
                 _ => None,
             },
             #[cfg(feature = "cuda")]
@@ -2262,6 +2500,8 @@ impl Engine {
             Backend::Vulkan { graph, .. } => match graph {
                 ModelGraph::Qwen4(q4, _) => q4.flush_moe_profile(),
                 ModelGraph::Qwen35(q35, _) => q35.flush_moe_profile(),
+                #[cfg(target_os = "macos")]
+                ModelGraph::NemoChonk(nc) => nc.flush_moe_profile(),
                 _ => Ok(false),
             },
             #[cfg(feature = "cuda")]
@@ -2329,6 +2569,76 @@ impl Engine {
         } else {
             ModelDialect::Qwen
         }
+    }
+
+    /// Active concurrent request slot count configured for this engine.
+    pub fn num_slots(&self) -> usize {
+        match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph: ModelGraph::Inkling(ig, _), .. } => ig.n_seq_slots,
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph: ModelGraph::Qwen35Metal(qm), .. } if qm.cfg.hunyuan => {
+                std::env::var("LUNATIC_HY_BATCH")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, qm.pf.max_spec)
+            }
+            #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+            Backend::Vulkan { graph: ModelGraph::Hunyuan(_), .. } => {
+                std::env::var("LUNATIC_HY_BATCH")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1)
+                    .clamp(1, model::hunyuan_gpu::HY_MAX_BATCH)
+            }
+            #[cfg(feature = "cuda")]
+            Backend::Cuda { graph: runner, .. } => runner.num_slots(),
+            #[allow(unreachable_patterns)]
+            _ => 1,
+        }
+    }
+
+    /// Model's architectural / pre-training context window ceiling (`meta.n_ctx_train`),
+    /// distinct from the runtime allocated per-slot window (`max_model_len` / `meta.n_ctx`).
+    pub fn trained_ctx_len(&self) -> u32 {
+        let raw = match &self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph, g, .. } => {
+                let from_gguf = g.as_ref().and_then(|gg| {
+                    let arch = gg.meta.get_str("general.architecture")?;
+                    gg.meta.get_u32(&format!("{arch}.context_length"))
+                });
+                if let Some(c) = from_gguf {
+                    c as usize
+                } else {
+                    match graph {
+                        ModelGraph::Qwen(cfg, _) => cfg.ctx_len as usize,
+                        ModelGraph::Qwen35Metal(qm) => qm.cfg.ctx_len as usize,
+                        ModelGraph::Qwen35(q35, _) => q35.cfg.ctx_len as usize,
+                        ModelGraph::Qwen4(q4, _) => q4.cfg.ctx_len as usize,
+                        ModelGraph::Flint(fl) => fl.cfg.max_ctx as usize,
+                        #[cfg(not(target_os = "macos"))]
+                        ModelGraph::GlimmerVk(gl, _) => gl.cfg.max_ctx as usize,
+                        #[cfg(not(target_os = "macos"))]
+                        ModelGraph::Hunyuan(hy) => hy.cfg.ctx_len as usize,
+                        ModelGraph::NemotronH(nh, _) => nh.cfg.ctx_len as usize,
+                        #[cfg(target_os = "macos")]
+                        ModelGraph::Glimmer(_) => 1_048_576,
+                        #[cfg(target_os = "macos")]
+                        ModelGraph::NemoChonk(nc) => nc.trained_ctx_len(),
+                        ModelGraph::Inkling(_, _) => 262_144,
+                        ModelGraph::NemotronDecision { engine, .. } => engine.cfg.ctx_len as usize,
+                    }
+                }
+            }
+            #[cfg(feature = "cuda")]
+            Backend::Cuda { graph, .. } => graph.trained_ctx_len(),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => self.max_model_len as usize,
+        };
+        let capped = raw.min(u32::MAX as usize) as u32;
+        capped.max(self.max_model_len)
     }
 
     pub fn nemotron_decision_meta(&self) -> Option<(&[String], Option<u32>, u32)> {
@@ -2812,7 +3122,7 @@ impl Engine {
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(_) => prefix_cache::PrefixReport::disabled(prompt_tokens),
                 #[cfg(target_os = "macos")]
-                ModelGraph::NemoChonk(_) => prefix_cache::PrefixReport::disabled(prompt_tokens),
+                ModelGraph::NemoChonk(nc) => nc.last_prefix_report(prompt_tokens),
             },
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph, .. } => graph.last_prefix_report(prompt_tokens),
@@ -2844,7 +3154,7 @@ impl Engine {
                 #[cfg(target_os = "macos")]
                 ModelGraph::Glimmer(gl) => gl.reusable_prefix_len(ids),
                 #[cfg(target_os = "macos")]
-                ModelGraph::NemoChonk(_) => 0,
+                ModelGraph::NemoChonk(nc) => nc.reusable_prefix_len(ids),
             },
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph, .. } => graph.reusable_prefix_len(ids),
@@ -3033,7 +3343,7 @@ impl Engine {
                             cached = prefix;
                             publish_cached_out(cached_out, cached);
                             let suffix = &ids[prefix..];
-                            let _ = q4.generate_stream_spec(
+                            let st = q4.generate_stream_spec(
                                 gpu,
                                 sc.as_ref(),
                                 suffix,
@@ -3044,6 +3354,12 @@ impl Engine {
                                 eff_views,
                                 &mut s,
                             )?;
+                            if std::env::var("LUNATIC_LOG_SPEC").is_ok() {
+                                eprintln!(
+                                    "lunatic: spec drafted={} accepted={} rounds={} prefill={:.3}s draft={:.3}s verify={:.3}s inject={:.3}s prefix={}",
+                                    st.drafted, st.accepted, st.rounds, st.prefill_secs, st.draft_secs, st.verify_secs, st.inject_secs, cached
+                                );
+                            }
                         }
                         #[cfg(target_os = "macos")]
                         ModelGraph::Glimmer(gl) => {
@@ -3079,8 +3395,10 @@ impl Engine {
                                 )
                             });
                             let sref = nsc.as_ref().map(|(c, seed)| (c, *seed));
+                            publish_cached_out(cached_out, nc.reusable_prefix_len(ids));
                             let st = nc.chat_stream_with_prediction(ids, max_new, sref, prediction_tokens, &mut s)?;
                             cached = st.cached_tokens;
+                            publish_cached_out(cached_out, cached);
                         }
                         ModelGraph::Flint(fl) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
@@ -4333,24 +4651,7 @@ pub fn drain_generation_queue(
                 return;
             }
         };
-        let max_slots = match &eng.backend {
-            #[cfg(feature = "vulkan")]
-            Backend::Vulkan { graph: ModelGraph::Inkling(ig, _), .. } => ig.n_seq_slots,
-            #[cfg(feature = "vulkan")]
-            Backend::Vulkan { graph: ModelGraph::Qwen35Metal(qm), .. } if qm.cfg.hunyuan => {
-                std::env::var("LUNATIC_HY_BATCH").ok().and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(1).clamp(1, qm.pf.max_spec)
-            },
-            #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
-            Backend::Vulkan { graph: ModelGraph::Hunyuan(_), .. } => {
-                std::env::var("LUNATIC_HY_BATCH").ok().and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(1).clamp(1, model::hunyuan_gpu::HY_MAX_BATCH)
-            },
-            #[cfg(feature = "cuda")]
-            Backend::Cuda { graph: runner, .. } => runner.num_slots(),
-            #[allow(unreachable_patterns)]
-            _ => 1,
-        };
+        let max_slots = eng.num_slots();
         if max_slots > 1 && init_len < max_slots {
             drop(eng);
             let mut prev_len = init_len;

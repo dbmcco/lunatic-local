@@ -1,6 +1,6 @@
 //! Raw target probabilities. Never condition the denominator on top-k or the sampler.
-use anyhow::{ensure, Result};
-use serde_json::{json, Value};
+use anyhow::{Result, ensure};
+use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokenizer::Tokenizer;
 

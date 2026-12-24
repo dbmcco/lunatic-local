@@ -41,7 +41,7 @@ impl BundleProjKind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExpertBundleGroup {
     pub layer_idx: u32,
     pub n_experts: u32,
@@ -70,7 +70,7 @@ pub struct ExpertBundleGroup {
     pub disk_order: Vec<u16>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
     pub canonical: Canonical,
@@ -320,11 +320,11 @@ impl SidecarHeader {
     }
 }
 
-const CANONICALS: [Canonical; 23] = {
+const CANONICALS: [Canonical; 24] = {
     use Canonical::*;
     [
         F32, F16, Q8, Q2K, Q3K, Q4K, Q5K, Q6K, Iq2Xxs, Iq2Xs, Iq2S, Iq3Xxs, Iq3S, Iq4Nl, Iq4Xs,
-        Bf16, Q5_0, Nvfp4, Q4_0, Q4_1, Q5_1, Iq1S, Iq1M,
+        Bf16, Q5_0, Nvfp4, Q4_0, Q4_1, Q5_1, Iq1S, Iq1M, Mxfp4,
     ]
 };
 

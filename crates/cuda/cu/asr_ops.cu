@@ -27,6 +27,12 @@ struct AsrGemmArgs {
     int32_t _pad;
 };
 
+struct DiarMelArgs {
+    uint64_t pcm, out, window, tw_re, tw_im, bit_rev, unpack_re, unpack_im, fb, ranges;
+    int64_t pcm_lo;
+    int32_t pcm_len, f0, rows, _pad;
+};
+
 struct AsrOpArgs {
     uint64_t b0;
     uint64_t b1;
@@ -53,6 +59,108 @@ enum AsrWeightFmt : int {
     ASR_FMT_Q4_1 = 4,
     ASR_FMT_Q4_0 = 5,
 };
+
+// GPU log-mel (pre-emphasis, centred pad, Hann window, packed 256-pt rFFT, Slaney mel, log, f16).
+// One warp per mel frame; 8 frames per 256-thread block. Mirrors `MelFrontend::mel_frames`.
+extern "C" __global__ __launch_bounds__(256, 2) void diar_mel_f16(const __grid_constant__ DiarMelArgs a) {
+    constexpr int M = 256, NFFT = 512, HB = 257, N_MELS = 128, NW = 8;
+    __shared__ float s_re[NW][M];
+    __shared__ float s_im[NW][M];
+    __shared__ float s_pw[NW][HB];
+    int tid = (int)threadIdx.x;
+    int wid = tid >> 5, lane = tid & 31;
+    int lf = (int)blockIdx.x * NW + wid;
+    if (lf >= a.rows) return;
+    uint16_t* out_row = (uint16_t*)a.out + (size_t)lf * N_MELS;
+    // Rows past the recording's `mel_frame_count(pcm_len) = pcm_len / 160` are zero-padded
+    // (mirrors `mel_chunk_f16`'s `stage.resize(rows * N_MELS, 0.0)`).
+    if (a.f0 + lf >= a.pcm_len / 160) {
+        for (int m = lane; m < N_MELS; m += 32) out_row[m] = 0;
+        return;
+    }
+    const float* pcm = (const float*)a.pcm;
+    const float* window = (const float*)a.window;
+    const float* tw_re = (const float*)a.tw_re;
+    const float* tw_im = (const float*)a.tw_im;
+    const uint16_t* bitrev = (const uint16_t*)a.bit_rev;
+    const float* up_re = (const float*)a.unpack_re;
+    const float* up_im = (const float*)a.unpack_im;
+    const float* fb = (const float*)a.fb;
+    const uint16_t* ranges = (const uint16_t*)a.ranges;
+    float* re = s_re[wid];
+    float* im = s_im[wid];
+    float* pw = s_pw[wid];
+    int64_t base_p = (int64_t)(a.f0 + lf) * 160;
+    // padded_global(p) = pcm[i] - 0.97*pcm[i-1] with i = p - 256 (pcm[0] at i == 0, 0 outside).
+    auto padded = [&](int64_t p) -> float {
+        int64_t gi = p - 256;
+        if (gi < 0 || gi >= (int64_t)a.pcm_len) return 0.0f;
+        int64_t i = gi - a.pcm_lo;
+        float cur = pcm[i];
+        if (gi == 0) return cur;
+        return __fsub_rn(cur, __fmul_rn(0.97f, pcm[i - 1]));
+    };
+    for (int i = lane; i < M; i += 32) {
+        int j = (int)bitrev[i];
+        float e = padded(base_p + 2 * j);
+        float o = padded(base_p + 2 * j + 1);
+        re[i] = __fmul_rn(e, window[2 * j]);
+        im[i] = __fmul_rn(o, window[2 * j + 1]);
+    }
+    __syncwarp();
+    int tw_off = 0;
+    for (int len = 2; len <= M; len <<= 1) {
+        int half = len >> 1;
+        for (int idx = lane; idx < (M >> 1); idx += 32) {
+            int blk = idx / half;
+            int k = idx - blk * half;
+            int i0 = blk * len + k;
+            int i1 = i0 + half;
+            float wr = tw_re[tw_off + k], wi = tw_im[tw_off + k];
+            float u_re = re[i0], u_im = im[i0];
+            float v_re = __fsub_rn(__fmul_rn(re[i1], wr), __fmul_rn(im[i1], wi));
+            float v_im = __fadd_rn(__fmul_rn(re[i1], wi), __fmul_rn(im[i1], wr));
+            re[i0] = __fadd_rn(u_re, v_re);
+            im[i0] = __fadd_rn(u_im, v_im);
+            re[i1] = __fsub_rn(u_re, v_re);
+            im[i1] = __fsub_rn(u_im, v_im);
+        }
+        __syncwarp();
+        tw_off += half;
+    }
+    for (int k = lane; k < HB; k += 32) {
+        float p;
+        if (k == 0) {
+            float s = __fadd_rn(re[0], im[0]);
+            p = __fmul_rn(s, s);
+        } else if (k == M) {
+            float s = __fsub_rn(re[0], im[0]);
+            p = __fmul_rn(s, s);
+        } else {
+            int mk = M - k;
+            float zr = re[k], zi = im[k];
+            float cr = re[mk], ci = -im[mk];
+            float e_re = __fmul_rn(0.5f, __fadd_rn(zr, cr));
+            float e_im = __fmul_rn(0.5f, __fadd_rn(zi, ci));
+            float o_re = __fmul_rn(0.5f, __fsub_rn(zi, ci));
+            float o_im = __fmul_rn(-0.5f, __fsub_rn(zr, cr));
+            float wr = up_re[k], wi = up_im[k];
+            float x_re = __fadd_rn(e_re, __fsub_rn(__fmul_rn(wr, o_re), __fmul_rn(wi, o_im)));
+            float x_im = __fadd_rn(e_im, __fadd_rn(__fmul_rn(wr, o_im), __fmul_rn(wi, o_re)));
+            p = __fadd_rn(__fmul_rn(x_re, x_re), __fmul_rn(x_im, x_im));
+        }
+        pw[k] = p;
+    }
+    __syncwarp();
+    for (int m = lane; m < N_MELS; m += 32) {
+        int sb = (int)ranges[m * 2], eb = (int)ranges[m * 2 + 1];
+        const float* row = fb + (size_t)m * HB;
+        float acc = 0.0f;
+        for (int b = sb; b < eb; ++b) acc = __fadd_rn(acc, __fmul_rn(row[b], pw[b]));
+        float lg = logf(__fadd_rn(acc, 1.0f / 16777216.0f));
+        out_row[m] = __half_as_ushort(__float2half_rn(lg));
+    }
+}
 
 // ===================== Shared Device Helpers =====================
 
@@ -2094,7 +2202,7 @@ LF_DEV float asr_gelu(float x) {
     return 0.5f * x * (1.f + tanhf(c));
 }
 
-// 1D im2col (k=3, pad=1, stride=a2) -> [T_out, 3*C] F16 (`a3==0`: F32 input, `a3==1`: F16 input).
+// 1D im2col (k=3, pad=1, stride=a2) -> [T_out, 3*C] F16 (`a3==0`: F32 input, `a3==1`: F16 input, optional F32 bias in `b2`).
 // `grid = [ceil(C / 256), T_out, 1], block = [256, 1, 1]`.
 extern "C" __global__ __launch_bounds__(256, 4) void asr_whisp_im2col_f16(const __grid_constant__ AsrOpArgs a) {
     uint32_t c = blockIdx.x * 256u + threadIdx.x;
@@ -2102,13 +2210,21 @@ extern "C" __global__ __launch_bounds__(256, 4) void asr_whisp_im2col_f16(const 
     uint32_t Ti = a.a0, C = a.a1, stride = a.a2;
     if (c < C) {
         __half* out_h = ((__half*)a.b1) + (int64_t)to * (3u * C);
+        float bias = (a.b2 != 0ull) ? __ldg(((const float*)a.b2) + c) : 0.f;
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
             int it = (int)(to * stride) + k - 1;
             __half v = __float2half(0.f);
             if (it >= 0 && it < (int)Ti) {
-                if (a.a3 == 0u) v = __float2half(__ldg(((const float*)a.b0) + (int64_t)it * C + c));
-                else            v = __ldg(((const __half*)a.b0) + (int64_t)it * C + c);
+                if (a.b2 != 0ull) {
+                    float x = (a.a3 == 0u) ? __ldg(((const float*)a.b0) + (int64_t)it * C + c)
+                                           : __half2float(__ldg(((const __half*)a.b0) + (int64_t)it * C + c));
+                    v = __float2half(x + bias);
+                } else if (a.a3 == 0u) {
+                    v = __float2half(__ldg(((const float*)a.b0) + (int64_t)it * C + c));
+                } else {
+                    v = __ldg(((const __half*)a.b0) + (int64_t)it * C + c);
+                }
             }
             out_h[(int64_t)k * C + c] = v;
         }
@@ -2251,6 +2367,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void asr_whisp_enc_attn_d64(cons
     uint32_t h  = blockIdx.y;
     uint32_t T  = a.a0;
     uint32_t H  = a.a1;
+    uint32_t K_len = (a.a3 != 0u && a.a3 < T) ? a.a3 : T;
     if (q0 >= T || h >= H) return;
 
     const uint16_t* q_in = ((const uint16_t*)a.b0) + (int64_t)h * T * D;
@@ -2288,7 +2405,7 @@ extern "C" __global__ __launch_bounds__(128, 4) void asr_whisp_enc_attn_d64(cons
     __syncthreads();
 
     auto stage_kv = [&](int buf, uint32_t k0) {
-        uint32_t k_len = min((uint32_t)BK, T - k0);
+        uint32_t k_len = min((uint32_t)BK, K_len - k0);
 #pragma unroll
         for (int step = 0; step < 2; ++step) {
             int idx8 = step * 128 + tid;
@@ -2312,12 +2429,12 @@ extern "C" __global__ __launch_bounds__(128, 4) void asr_whisp_enc_attn_d64(cons
 #pragma unroll
     for (int dt = 0; dt < 8; ++dt) o[dt][0] = o[dt][1] = o[dt][2] = o[dt][3] = 0.f;
 
-    uint32_t n_tiles = (T + (uint32_t)BK - 1u) / (uint32_t)BK;
+    uint32_t n_tiles = (K_len + (uint32_t)BK - 1u) / (uint32_t)BK;
     stage_kv(0, 0u);
     for (uint32_t kt = 0u; kt < n_tiles; ++kt) {
         int cur = (int)(kt & 1u);
         uint32_t k0 = kt * (uint32_t)BK;
-        uint32_t k_len = min((uint32_t)BK, T - k0);
+        uint32_t k_len = min((uint32_t)BK, K_len - k0);
         if (kt + 1u < n_tiles) {
             stage_kv(cur ^ 1, k0 + (uint32_t)BK);
             lf_cp_async_wait<1>();
@@ -2791,5 +2908,118 @@ extern "C" __global__ __launch_bounds__(256, 4) void asr_whisp_dec_bias_gelu_q8(
         } else {
             x[i] = y;
         }
+    }
+}
+
+// ============================================================================
+// Nemotron-3-Diarization (Streaming Sortformer) ops
+// ============================================================================
+
+// Gather rows (src[t] >= 0: F16 embeds row, -1: F32 silence_embeds) -> two-pass F32 LayerNorm -> residual h F32.
+// `grid = [L, 1, 1], block = [128, 1, 1]`.
+// b0=embeds [n_enc, D] F16, b1=silence [D] F32, b2=src [L] I32, b3=ln_w [D] F32, b4=ln_b [D] F32, b5=h [L, D] F32.
+// a0=L, a1=D (multiple of 4), f0=eps.
+extern "C" __global__ __launch_bounds__(128, 6) void diar_gather_ln_f32(const __grid_constant__ AsrOpArgs a) {
+    __shared__ float sm[4];
+    uint32_t t = blockIdx.x;
+    if (t >= a.a0) return;
+    uint32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    uint32_t D = a.a1, D4 = D >> 2;
+    int s = ((const int*)a.b2)[t];
+    const uint2* e4 = (s >= 0) ? (((const uint2*)a.b0) + (int64_t)s * D4) : nullptr;
+    const float4* sil4 = (const float4*)a.b1;
+    auto load4 = [&](uint32_t i) -> float4 {
+        if (s >= 0) {
+            uint2 u = __ldg(e4 + i);
+            float2 lo = asr_unpack_half2(u.x), hi = asr_unpack_half2(u.y);
+            return make_float4(lo.x, lo.y, hi.x, hi.y);
+        }
+        return __ldg(sil4 + i);
+    };
+
+    float sum = 0.f;
+    for (uint32_t i = tid; i < D4; i += 128u) {
+        float4 v = load4(i);
+        sum += (v.x + v.y) + (v.z + v.w);
+    }
+    sum = lf_warp_sum(sum);
+    if (lane == 0u) sm[wid] = sum;
+    __syncthreads();
+    float mean = ((sm[0] + sm[1]) + (sm[2] + sm[3])) / (float)D;
+    __syncthreads();
+
+    float sq = 0.f;
+    for (uint32_t i = tid; i < D4; i += 128u) {
+        float4 v = load4(i);
+        float dx = v.x - mean, dy = v.y - mean, dz = v.z - mean, dw = v.w - mean;
+        sq = fmaf(dx, dx, fmaf(dy, dy, fmaf(dz, dz, fmaf(dw, dw, sq))));
+    }
+    sq = lf_warp_sum(sq);
+    if (lane == 0u) sm[wid] = sq;
+    __syncthreads();
+    float var = ((sm[0] + sm[1]) + (sm[2] + sm[3])) / (float)D;
+    float inv_std = rsqrtf(var + a.f0);
+
+    const float4* w4 = (const float4*)a.b3;
+    const float4* bb4 = (const float4*)a.b4;
+    float4* h4 = ((float4*)a.b5) + (int64_t)t * D4;
+    for (uint32_t i = tid; i < D4; i += 128u) {
+        float4 v = load4(i);
+        float4 w = __ldg(w4 + i);
+        float4 b = __ldg(bb4 + i);
+        h4[i] = make_float4(
+            (v.x - mean) * inv_std * w.x + b.x,
+            (v.y - mean) * inv_std * w.y + b.y,
+            (v.z - mean) * inv_std * w.z + b.z,
+            (v.w - mean) * inv_std * w.w + b.w
+        );
+    }
+}
+
+// Head tail for encoder frame t: warp wid takes sub-frame r = 8*t + wid,
+// logits10[r, j] = out_b[j] + sum_k relu(dense[r, k] + dense_b[k]) * out_w[j, k] (8 speakers),
+// probs80[t, j] = mean_s sigmoid(logits10[8*t + s, j]).
+// `grid = [L, 1, 1], block = [256, 1, 1]` (8 warps = 8 sub-frames).
+// b0=dense [8L, Hd] F16, b1=dense_b [Hd] F32, b2=out_w [8, Hd] F32, b3=out_b [8] F32,
+// b4=logits10 [8L, 8] F32, b5=probs80 [L, 8] F32. a0=L, a1=Hd.
+extern "C" __global__ __launch_bounds__(256, 4) void diar_head_out_f32(const __grid_constant__ AsrOpArgs a) {
+    constexpr uint32_t NS = 8u;
+    __shared__ float sm_p[NS * NS];
+    uint32_t t = blockIdx.x;
+    if (t >= a.a0) return;
+    uint32_t tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    uint32_t Hd = a.a1;
+    uint32_t r = t * NS + wid;
+    const __half* x = ((const __half*)a.b0) + (int64_t)r * Hd;
+    const float* db = (const float*)a.b1;
+    const float* ow = (const float*)a.b2;
+    const float* ob = (const float*)a.b3;
+    float acc[NS];
+#pragma unroll
+    for (uint32_t j = 0u; j < NS; ++j) acc[j] = 0.f;
+    for (uint32_t k = lane; k < Hd; k += 32u) {
+        float v = fmaxf(__half2float(__ldg(x + k)) + __ldg(db + k), 0.f);
+#pragma unroll
+        for (uint32_t j = 0u; j < NS; ++j) {
+            acc[j] = fmaf(v, __ldg(ow + (int64_t)j * Hd + k), acc[j]);
+        }
+    }
+#pragma unroll
+    for (uint32_t j = 0u; j < NS; ++j) acc[j] = lf_warp_sum(acc[j]);
+    if (lane == 0u) {
+        float* logits = ((float*)a.b4) + (int64_t)r * NS;
+#pragma unroll
+        for (uint32_t j = 0u; j < NS; ++j) {
+            float lg = acc[j] + __ldg(ob + j);
+            logits[j] = lg;
+            sm_p[wid * NS + j] = 1.f / (1.f + expf(-lg));
+        }
+    }
+    __syncthreads();
+    if (tid < NS) {
+        float p = 0.f;
+#pragma unroll
+        for (uint32_t s = 0u; s < NS; ++s) p += sm_p[s * NS + tid];
+        ((float*)a.b5)[(int64_t)t * NS + tid] = p * 0.125f;
     }
 }
