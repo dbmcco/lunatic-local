@@ -948,3 +948,34 @@ that no request fails for an engine reason, and that is what the numbers above s
 cron out - opens on evidence rather than on a clock that keeps moving, and the two-hourly wake has something to finish.
 Until he says so, nothing is pruned and the clock restarts at 12:23:06.
 
+
+## 43. 23 Dec 22:07 ET (UTC-05:00) - 10,573 requests in two hours, 99.3% completed, zero failures
+
+**The lane took its heaviest load ever and did not fail a single request for an engine reason.**
+
+| | 20:07-22:07 | last 15 min (21:52-22:07) |
+|---|---|---|
+| requests | 10,573 chat + 43 decisions | 1,447 |
+| completed | 10,496 (**99.3%**) | 1,447 (**100%**) |
+| dropped | 77 | 0 |
+| gone=1 | 95 (all python-httpx) | 6 |
+| panics | **0** | **0** |
+| decode median | 59.9 | 68.2 |
+| prefill median | 846 | 831 |
+
+That is about **88 requests a minute sustained**, 1.46/s, on one 35B model with eight slots - fifty times this
+week's baseline. Decode settled to ~60 under it and recovered to 68 as the last quarter thinned; prefill barely
+moved (846).
+
+**What it was:** Python-urllib/3.14 sent 9,207 of the 10,573, 3.15 sent 865 - an eval sweep through
+/v1/chat/completions, not production traffic. Worth knowing that somebody's harness can do this to a lane that is
+also serving cards, because it did, and the cards still completed.
+
+**Why this matters to the ledger:** section 42 proposed replacing the restart-free clock with evidence. This window
+is the strongest evidence the soak has produced - not "the lane stayed up for a day", but "the lane did 10,496
+completions in two hours under a 50x spike and failed none of them". A binary that behaves like that under load is
+ready for the prune the moment Braydon says the gate is the evidence and not the clock.
+
+**The one thing that still needs saying:** the decisions surface sent 43 requests here and, as section 28
+established, logs no terminal line, so its latency in this window is invisible. Under a spike is exactly when a
+caller would notice. Still unbuilt, still needing a reload to ship.
