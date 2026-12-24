@@ -60,3 +60,30 @@ Next: in an authorized isolated comparison, check the full Qwen4 weights,
 during a long read, score and continuation parity, ordinary decode,
 vision, and memory. Validate launcher and rollback pins before any
 replacement. No promotion on unit tests alone.
+
+## Superseding deployment record — 24 December 2026
+
+Subsequent explicit authorization: upgrade production, then continue the
+separate experiment. Port cd7f7d7, outer launcher c49c515, same release
+hash as above. The only launcher behavior changes are the qualified
+executable and an explicit --default-temperature 0. Rollback launcher
+a1e7bc6 and matching 7ba0084f artifact retained. No proxy enabled.
+
+All times ET (UTC-05:00). Saved openings, checked idle again, drained
+and stopped at 16:40:18. Launched at 16:40:24, new epoch 16:40:54.
+Four openings and the warm answer passed by 16:41:35. Verified both
+scored examples against raw completions, literal continuation, and exact
+top-20 on a fully cached repeat. Supervisor restored at 16:41:43;
+handback passed at 16:41:44. Verified sole owner, guard, binary hash,
+signature, vision enabled, 262144 context, eight slots, streaming of MoE
+weights disabled, default temperature zero, gateway health. Swap-outs
+unchanged at 30,457,125. Thirteen requests after launch through handback,
+12 done and one dropped (client gone). No attribution to the switch.
+
+Two launcher assertions failed against the prior script and passed on
+the new one. All 22 production-tree launcher, guard, warm openings and
+deployment reporting tests passed. Dry rollback dispatch and supervisory
+handback exercised at stop, install, launch and verification failures;
+no live rollback needed. This was a monitored production cutover, not
+a separate isolated performance A/B. Vision inference, long-context
+saturation and comparative speed remain unmeasured on this release.
