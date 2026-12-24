@@ -87,3 +87,22 @@ handback exercised at stop, install, launch and verification failures;
 no live rollback needed. This was a monitored production cutover, not
 a separate isolated performance A/B. Vision inference, long-context
 saturation and comparative speed remain unmeasured on this release.
+
+### First production traffic sample, not a speed comparison
+
+Fixed ten-minute windows around the change on 24 December, ET (UTC-05:00).
+Count done events with more than one generated token, positive elapsed
+time after the first, and no gone=1. The pooled rate divides the sum
+of subsequent tokens by the sum of those per-request seconds; overlapping
+requests can contribute time more than once. It is neither machine
+throughput nor a hardware benchmark.
+
+| Interval | Eligible | Subsequent tokens / ms | Pooled tok/s | Median tok/s | Median generated | Median uncached prompt |
+|---|---:|---:|---:|---:|---:|---:|
+| 16:30:18–16:40:18 | 8 | 2257 / 26677 | 84.60 | 82.07 | 379 | 5568 |
+| 16:41:44–16:51:44 | 168 | 8430 / 133073 | 63.35 | 88.94 | 38 | 631 |
+
+The populations differ sharply; these numbers cannot establish a gain
+or regression. At 16:54:33 the same epoch and supervisor were healthy
+and swap-outs unchanged, but host memory pressure was at warning.
+Keep the trial workloads out until pressure and traffic allow them.
