@@ -3561,8 +3561,11 @@ fn take_chat_continuation(v: &mut Value) -> Result<Option<String>, &'static str>
     {
         return Err("continue_final_message requires reasoning off");
     }
-    let history = v["messages"].as_array_mut().filter(|a| a.len() >= 2)
-        .ok_or("continue_final_message requires history before the assistant prefix")?;
+    let history = match v["messages"].as_array_mut() {
+        Some(history) if history.len() >= 2 => history,
+        Some(_) => return Err("continue_final_message requires history before the assistant prefix"),
+        None => return Err("continue_final_message requires a messages array"),
+    };
     let mut last = history.pop().unwrap();
     if last["role"] != "assistant"
         || ["tool_calls", "function_call", "reasoning_content", "reasoning"].iter()
@@ -3583,7 +3586,10 @@ fn append_chat_continuation(
     prefix: Option<&str>,
 ) -> anyhow::Result<()> {
     if let Some(text) = prefix {
-        prepared.ids.extend(tok.encode_ordinary(text)?);
+        prepared.ids.extend(
+            tok.encode_ordinary(text)
+                .map_err(|e| anyhow::anyhow!("assistant prefix tokenization failed: {e}"))?,
+        );
     }
     Ok(())
 }
@@ -3660,8 +3666,9 @@ async fn chat_completions(
     if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
         prepared.prompt_hints.session_key = Some(sk);
     }
-    if append_chat_continuation(&ctx.tok, &mut prepared, prefix.as_deref()).is_err() {
-        return Ok(err_resp("assistant prefix tokenization failed", StatusCode::BAD_REQUEST));
+    match append_chat_continuation(&ctx.tok, &mut prepared, prefix.as_deref()) {
+        Ok(()) => {}
+        Err(e) => return Ok(err_resp(&e.to_string(), StatusCode::BAD_REQUEST)),
     }
     let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, scores.clone()) {
         Ok(x) => x,
@@ -6259,13 +6266,17 @@ pub(crate) mod tests {
             let mut p = prepare_prompt(&tok, ModelDialect::Qwen, true, &[], Some("high"),
                                        &req, images, Some(&v)).unwrap();
             assert!(!p.qwen4_thinking_open);
+            let header_len = p.ids.len();
             let mut reference = p.ids.clone();
             assert!(tok.decode(&reference).unwrap().ends_with("<|im_start|>assistant\n<think></think>"));
             reference.extend(tok.encode_ordinary(prefix).unwrap());
             append_chat_continuation(&tok, &mut p, tail.as_deref()).unwrap();
             assert_eq!(p.ids, reference);
             assert!(tok.decode(&p.ids).unwrap().ends_with(&format!("</think>{prefix}")));
-            assert_eq!(context_budget_max_new(1, p.ids.len(), p.ids.len()), 0);
+            // The prefix counts toward the prompt length and so shrinks the room left to generate.
+            let wall = p.ids.len() + 1;
+            assert_eq!(context_budget_max_new(64, p.ids.len(), wall), 1);
+            assert_eq!(context_budget_max_new(64, header_len, wall), 1 + (p.ids.len() - header_len).min(63));
         }
     }
 
@@ -6294,6 +6305,18 @@ pub(crate) mod tests {
             bad[key] = value;
             assert!(take_chat_continuation(&mut bad).is_err(), "{key}");
         }
+        let mut bad = v.clone();
+        bad["messages"] = json!(null);
+        assert_eq!(
+            take_chat_continuation(&mut bad),
+            Err("continue_final_message requires a messages array")
+        );
+        v["logprobs"] = json!(true);
+        v["messages"] = json!([{"role":"assistant","content":"no history"}]);
+        assert_eq!(
+            take_chat_continuation(&mut v),
+            Err("continue_final_message requires history before the assistant prefix")
+        );
     }
 
     #[test]
