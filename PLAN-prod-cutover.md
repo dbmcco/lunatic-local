@@ -979,3 +979,33 @@ ready for the prune the moment Braydon says the gate is the evidence and not the
 **The one thing that still needs saying:** the decisions surface sent 43 requests here and, as section 28
 established, logs no terminal line, so its latency in this window is invisible. Under a spike is exactly when a
 caller would notice. Still unbuilt, still needing a reload to ship.
+
+## 44. 24 Dec 04:07 ET (UTC-05:00) - correction to section 43: those were cache hits, not generations
+
+02:07-04:07: **30,956 requests, 30,908 done (99.85%)**, 23 `gone=1`, 276 requeues, 49 dropped, **0 panics**, decode
+median 73.4, prefill median 866. No restart - the 23 Dec 15:28:05 process is **12 h 39 m** old.
+
+**I checked the shape before writing it up, and section 43 was wrong to call the previous peak "the biggest load".**
+
+| window | completions | fully cached prefix | median gen | actual generations (gen>=20 or 500+ new tokens) |
+|---|---|---|---|---|
+| 23 Dec 20:00-22:00 | 9,102 | 84.6% | 1 token | **988** |
+| 24 Dec 02:00-04:00 | 26,369 | 95.1% | 1 token | **646** |
+| 24 Dec 03:30-04:00 | 19,888 | 98.9% | 1 token | **219** |
+
+So tonight was not a 50x compute spike. It was one harness (`Python-urllib/3.14`) hammering a prompt that is already
+in the prefix cache and asking for one token, 11 times a second. The real generation load in those hours was 500-1,000
+requests, which is an ordinary busy window, not a stress test.
+
+**What is still true and worth keeping:**
+
+- the **cache path** sustained ~11 requests/s for half an hour with 99.9% completion and zero failures, which is a real
+  result for a lane that is also serving cards;
+- the engine failed **no** request in either window, cache or compute;
+- decode median stayed at 72-73 and prefill at 855-866 *because* the load was cached, so those two numbers say nothing
+  about behaviour under compute pressure. The honest compute-pressure evidence remains section 43's 988 real
+  generations plus the ordinary windows at 200-600 requests, where decode sat at 58-78.
+
+**The lesson for the ledger:** request counts on this lane are not load. Any claim about capacity has to report the
+fully-cached share and the generation count beside the request count, or it is measuring the cache and calling it the
+model. I will report all three from here.
