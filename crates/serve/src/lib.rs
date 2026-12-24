@@ -3546,6 +3546,14 @@ impl QueuedGenReq {
     }
 
     #[cfg(any(feature = "vulkan", test))]
+    fn yield_quantum(&self, plain: bool, value: Option<&str>) -> Option<usize> {
+        if plain || self.mm.is_some() || !matches!(self.tx, QueueReply::Tokens(_)) {
+            return None;
+        }
+        value?.parse::<usize>().ok().filter(|&n| n >= 8)
+    }
+
+    #[cfg(any(feature = "vulkan", test))]
     fn apply_plain_chunking(&mut self, plain: bool) {
         if plain {
             self.prompt_hints.base_end = None;
@@ -4513,9 +4521,10 @@ pub fn drain_generation_queue(
                 continue;
             }
             #[cfg(feature = "vulkan")]
+            let plain = is_batch_agent(Some(&item.agent), &plain_agents());
+            #[cfg(feature = "vulkan")]
             let anchor_pts: Vec<usize> = if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &eng.backend {
                 let tok = &eng.tok;
-                let plain = is_batch_agent(Some(&item.agent), &plain_agents());
                 item.apply_plain_chunking(plain);
                 qwen4_anchor_plan(
                     &item.ids,
@@ -4536,13 +4545,15 @@ pub fn drain_generation_queue(
                 // his turns is waiting; a plain prefill only parks for a strictly smaller queued prompt. Multimodal
                 // prompts are excluded: an image prefill cannot resume as cheaply as its token count suggests.
                 let batch_yields = preempt_batch() && item.batch && item.mm.is_none();
-                q4.set_yield_probe(if batch_yields {
+                let quantum = item.yield_quantum(plain, std::env::var("LUNATIC_YIELD_CHUNK").ok().as_deref());
+                let probe = if batch_yields {
                     interactive_probe.clone()
                 } else if preempt_prefill() && item.mm.is_none() {
                     yield_probe.clone()
                 } else {
                     None
-                });
+                };
+                q4.set_yield_probe_with_quantum(probe, quantum);
                 q4.set_yield_any(batch_yields);
                 q4.set_anchor_points(anchor_pts);
             }
@@ -5293,6 +5304,21 @@ mod queue_order_tests {
         let batch = take_translation_batch(&mut q, 3, 38);
         assert_eq!(batch.iter().map(|r| r.agent.as_str()).collect::<Vec<_>>(), ["a", "b"]);
         assert_eq!(q[0].agent, "c");
+    }
+
+    #[test]
+    fn yield_quantum_is_only_for_ordinary_text() {
+        let (mut r, _rx) = req("reader", 4096);
+        assert_eq!(r.yield_quantum(false, Some("1024")), Some(1024));
+        assert_eq!(r.yield_quantum(true, Some("1024")), None);
+        for bad in [None, Some("0"), Some("7"), Some("bad")] {
+            assert_eq!(r.yield_quantum(false, bad), None);
+        }
+        r.mm = Some((String::new(), Vec::new()));
+        assert_eq!(r.yield_quantum(false, Some("1024")), None);
+        r.mm = None;
+        r.tx = super::QueueReply::Scored(r.tx.tokens().clone(), crate::logprobs::Capture::new(1));
+        assert_eq!(r.yield_quantum(false, Some("1024")), None);
     }
 
     #[test]

@@ -1048,6 +1048,16 @@ fn split_chunk(pos: usize, rem: usize, chunk_cap: usize, points: &[usize]) -> us
 
 #[cfg(test)]
 #[test]
+fn yield_quantum_preserves_anchor_stride_and_smaller_caps() {
+    assert_eq!(prefill_limits(2048, None), (2048, anchor_stride(2048)));
+    assert_eq!(prefill_limits(2048, Some(1024)), (1024, anchor_stride(2048)));
+    assert_eq!(prefill_limits(512, Some(1024)), (512, anchor_stride(512)));
+    let (cap, _) = prefill_limits(2048, Some(1024));
+    assert_eq!(split_chunk(0, 8192, cap, &[1200]), 1024);
+    assert_eq!(split_chunk(1024, 7168, cap, &[1200]), 176);
+}
+
+#[test]
 fn chunks_end_at_anchor_points() {
     assert_eq!(split_chunk(0, 10_000, 2048, &[]), 2048);
     // The leading scaffold is a real chunk boundary even though 13 rows cannot be
@@ -1096,6 +1106,11 @@ fn openings_stop_before_his_words() {
     assert_eq!(opening_end(&[(0, false), (900, false)], None), None); // no system message first: nothing
     // Worker path: [effort+system ..9_800][context message 380 ..10_180][his message]: context is never included.
     assert_eq!(opening_end(&[(0, true), (9_800, false), (10_180, false), (10_200, false)], Some(10_190)), Some(9_800));
+}
+
+// Shorter preemption intervals must not double the scheduled checkpoint density.
+fn prefill_limits(cap: usize, quantum: Option<usize>) -> (usize, usize) {
+    (cap.min(quantum.unwrap_or(cap)), anchor_stride(cap))
 }
 
 fn anchor_stride(chunk_cap: usize) -> usize {
@@ -1253,6 +1268,7 @@ pub struct Qwen4Gpu {
     scratch_ple_in: Vec<f32>,
     cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     yield_probe: Option<YieldProbe>,
+    yield_quantum: Option<usize>,
     pub trial: Option<TrialTrace>,
     /// Prefill yields taken, and yields skipped because the save wasn't acknowledged (logged by the server).
     pub yields_taken: u64,
@@ -3709,6 +3725,7 @@ impl Qwen4Gpu {
             scratch_ple_in: Vec::with_capacity(m_cap * ple_dim),
             cancel_flag: None,
             yield_probe: None,
+            yield_quantum: None,
             trial: None,
             yields_taken: 0,
             yields_unacked: 0,
@@ -5748,14 +5765,12 @@ impl Qwen4Gpu {
 
         let mut total_gpu_secs = 0.0f64;
         let mut off = 0usize;
-        let chunk_cap = self.prefill.as_ref().map(|pf| pf.chunk_cap()).unwrap_or(PF_CHUNK);
-        // Upstream's `anchor_stride(chunk_cap)` fixes the periodic cadence; our `PromptHints` plan
-        // supplies the structural (`PromptEnd`/`PinnedBase`) anchors and spaces the periodic ones.
-        let periodic_stride = anchor_stride(chunk_cap);
+        let cap = self.prefill.as_ref().map(|pf| pf.chunk_cap()).unwrap_or(PF_CHUNK);
+        let (chunk_cap, periodic_stride) = prefill_limits(cap, self.yield_quantum);
         let mut last_periodic_pos = pos;
         let total_end = pos + prompt.len();
         // Structural hints only (`max_periodic = 0`): upstream's chunk-end periodic cadence
-        // (`anchor_stride(chunk_cap)`) owns the periodic anchors so prefill never splits a chunk
+        // owns the periodic anchors so prefill never splits a chunk
         // at an arbitrary offset (which would change the floating-point path vs a cold run).
         let anchor_targets = if save_mid_anchors {
             self.prompt_hints.plan_prefill_anchors(total_end, pos, 1, periodic_stride.min(2048), 0)
@@ -6006,6 +6021,12 @@ impl Qwen4Gpu {
 
     /// Prefill yields on (`Some`) or off (`None`). See `Yielded`.
     pub fn set_yield_probe(&mut self, probe: Option<YieldProbe>) {
+        self.set_yield_probe_with_quantum(probe, None);
+    }
+
+    /// Scope the smaller work unit to this probe, never to the engine's CLI override.
+    pub fn set_yield_probe_with_quantum(&mut self, probe: Option<YieldProbe>, quantum: Option<usize>) {
+        self.yield_quantum = quantum.filter(|&n| n >= 8 && probe.is_some());
         self.yield_probe = probe;
     }
 
