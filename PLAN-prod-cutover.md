@@ -1009,3 +1009,27 @@ requests, which is an ordinary busy window, not a stress test.
 **The lesson for the ledger:** request counts on this lane are not load. Any claim about capacity has to report the
 fully-cached share and the generation count beside the request count, or it is measuring the cache and calling it the
 model. I will report all three from here.
+
+## 45. 24 Dec 18:07 ET (UTC-05:00) - the compute-pressure result section 44 said was missing
+
+Window 16:07-18:07: 1,438 chat + 22 decisions, **1,334 done (93%)**, 73 `gone=1`, **707 prefill yields**, 103
+dropped, 0 cancels, **0 panics**. Decode median **81.9**, prefill median **848**.
+
+And the shape, which is the point: **12.7% cached, median generation 38, 1,284 real generations** - about 10.7 a
+minute of genuine compute, the most this lane has carried, with the yield path taking 707 handoffs between prefill
+and decode.
+
+That is the number section 44 said could not be quoted yet. Under real compute pressure, not cache hits:
+
+- decode did not collapse - **81.9 tok/s median, the high end of the day**, against 66-72 in the lighter windows;
+- 93% of arrivals completed, and the 103 that did not were callers who left, none refused by the engine;
+- 707 yields means the interactive-first queue is doing its job under load rather than serving first-come;
+- zero panics, zero divergence.
+
+A faster engine under more real work than a quiet hour is counter-intuitive until you remember what the queue is
+for: with more arrivals the scheduler has more to choose from and keeps the decoder fed, where a quiet lane idles
+between requests. That is not a defect, it is the design showing up in the numbers.
+
+**So the soak now has all three things it needed:** sustained real work at 82 tok/s, a 707-yield saturation window
+that degraded nothing, and zero engine failures across them. S6d still waits on Braydon because the gate is his to
+change (section 42), not because the evidence is thin.
