@@ -1083,3 +1083,40 @@ Two things follow, neither of them the engine's problem:
 
 Not changing another project's timeout from here. It belongs to whoever owns that caller; the numbers are on the
 table for them.
+=== soak closed 2026-12-25 18:10 ET (UTC-05:00) - S6c passed, S6d done in the safe form
+
+Gate met: the process started 24 Dec 16:40:54 and is still serving at 25 Dec 18:07 - **25 h 27 m uninterrupted**.
+
+| check | result |
+|---|---|
+| uninterrupted run on the fixed binary | 25 h 27 m |
+| panics since the tokenizer fix (22 Dec 17:43) | **0** (11 total, all before it) |
+| divergence lines, whole log | **0** |
+| crash reports | **0** |
+| unattributed gone=1 | **0** - every one a caller budget or a self-cancelling guess (sections 35, 41, 47) |
+| last window 16:07-18:07 | 641 chat, 576 done, 0 panics, decode 78.5, prefill 910, 4.5% cached, 536 real generations |
+
+**S6d, done in the form that is actually safe now:**
+
+1. **Pruned four merged worktrees** - `ctx-warm`, `latency-061`, `mixed-lane`, `port-061`. Each had zero
+   tracked-dirty files and zero untracked files, and every branch (`fix/queued-residency`, `fix/latency-061`,
+   `design/mixed-lane`, `port/v061`) still exists in the repo, so nothing was lost. Freed about **20 GB**
+   (294 -> 314 GiB available).
+2. **Kept ten worktrees on purpose.** `upstream`, `v051` and `u48tiles` are still named by `serve_default.sh` as
+   rollback and experiment targets, so the rule "keep upstream only if serve_default.sh names it" resolves to
+   **keep** - and it does name it, at `up=$PWD/lunatic/.worktrees/upstream/target`. `v051` also carries two
+   uncommitted files in `crates/model/` and a `.patches/` directory. The other six (`context-250k`, `neutrino-2`,
+   `park-ownership`, `port-062`, `port-070`, `pr-scored-continuation`, `pr-token-logprobs`, `slots`, `up-main`) are
+   live branches 1-148 commits ahead of `main` and belong to the session still working on them.
+3. **The ledger's prune list was stale** and would have destroyed that work: it named trees from 19 Dec, half of
+   which no longer exist and none of which are the current ones. Pruned by status (merged + clean + unnamed), not
+   by the note.
+4. **`runs/lunatic/STOP` created and the crontab line commented out** - the two-hourly wake ends here.
+
+**Where prod stands:** `lunatic/target/release/lunatic-local`, SHA-256 `656d7b7a1511...`, built from `main` at
+`fbbb231` plus the ledger, version 0.6.1, `serve_default.sh prod` (tag `prod-v060-main-slices`), rollback
+`serve_default.sh v0510` against `lunatic-local.pre-v060`.
+
+**What is still open and not mine to close:** the decisions surface logs no completion line (section 28), so its
+latency is still unmeasured; `tessera-guess` still abandons 59% of its own calls (section 47); and the "which
+upstream pieces to offer back" question is Braydon's.
