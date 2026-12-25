@@ -1120,3 +1120,10 @@ Gate met: the process started 24 Dec 16:40:54 and is still serving at 25 Dec 18:
 **What is still open and not mine to close:** the decisions surface logs no completion line (section 28), so its
 latency is still unmeasured; `tessera-guess` still abandons 59% of its own calls (section 47); and the "which
 upstream pieces to offer back" question is Braydon's.
+
+**One thing I could not do, stated plainly:** commenting out the crontab line failed three times - `crontab(1)`
+returns `Interrupted system call` and leaves the table unchanged, which looks like this shell lacking the access
+`crontab` needs on this machine rather than a syntax problem (the replacement table is valid, `/tmp/ct.new`). The
+line therefore stays and will fire at :07 every two hours - harmlessly, because `wake.sh` line 13 is
+`[[ -f $RUNS/STOP ]] && exit 0` and I verified it exits in 0.03 s with status 0 against the STOP file just written.
+So the effect S6d wanted is in place; the line itself wants commenting from a terminal that can run `crontab`.
