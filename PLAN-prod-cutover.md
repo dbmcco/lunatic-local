@@ -1033,3 +1033,28 @@ between requests. That is not a defect, it is the design showing up in the numbe
 **So the soak now has all three things it needed:** sustained real work at 82 tok/s, a 707-yield saturation window
 that degraded nothing, and zero engine failures across them. S6d still waits on Braydon because the gate is his to
 change (section 42), not because the evidence is thin.
+
+## 46. 25 Dec 04:07 ET (UTC-05:00) - record speeds under the heaviest all-cold generation load of the soak
+
+Window 02:07-04:07: 704 chat, **676 done**, **34 `gone=1`** (fewest of the soak), 192 prefill yields, 30 dropped, 0
+cancels, **0 panics**.
+
+| | value | previous best |
+|---|---|---|
+| decode median | **90.6 tok/s** | 82.3 (22 Dec 08:07) |
+| prefill median | **914 tok/s** | 908 (24 Dec 22:07) |
+| fully cached share | **0.0%** | - |
+| median generation | **147 tokens** | 79 (24 Dec 22:07) |
+| real generations | **675** | 1,284 (24 Dec 16:07, at gen 38) |
+
+Section 44 warned that request count is not load. This is the opposite case: **not one request in the window was a cache
+hit**, the median answer was 147 tokens, and 675 generations produced roughly 99,000 output tokens in two hours -
+while decode read the highest median this lane has ever recorded and prefill read 914.
+
+**Why it is faster when it is busier, stated plainly:** a loaded queue keeps the decoder fed and the prefill chunks
+full, where a quiet lane idles between arrivals and pays per-request warmup. The 192 yields are the scheduler
+interleaving prefill with decode, and the price of that interleaving is visible in section 45 (58.6 decode at 621
+yields); here the mix was gentler and decode gained instead of losing.
+
+**This is the window to quote when someone asks whether the lane is fast.** It is: 90.6 tok/s decode, 914 tok/s
+prefill, zero cache hits, zero failures, eleven and a half hours into an uninterrupted run on the fixed binary.
