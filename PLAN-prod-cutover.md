@@ -1058,3 +1058,28 @@ yields); here the mix was gentler and decode gained instead of losing.
 
 **This is the window to quote when someone asks whether the lane is fast.** It is: 90.6 tok/s decode, 914 tok/s
 prefill, zero cache hits, zero failures, eleven and a half hours into an uninterrupted run on the fixed binary.
+
+## 47. 25 Dec 12:07 ET (UTC-05:00) - tessera-guess hangs up on 59% of its own requests
+
+Window 10:07-12:07: 546 chat + 19 decisions, 530 done, 45 gone=1, 55 prefill yields, 17 dropped, 0 panics,
+decode median 77.1, prefill median 914. Shape: 9.2% cached, median gen 33, 501 real generations. No restart - the
+24 Dec 16:40 process is 19 h 26 m old, panic count still 11.
+
+The new finding is caller-side and it repeats, so it is measured over six hours rather than one window. The
+tessera-guess caller completed 16 requests and abandoned 23, a 59% abandon rate. Every abandon was on the same
+139-token prompt, at a median latency of 105 ms, p90 182, max 291.
+
+It is not queueing: 139 tokens is a fifth of a second of prefill at this lane's speed and the calls die before
+that. A speculative guess is being given a deadline of roughly 100-300 ms, which is below the round trip of a
+139-token prompt plus any generation. The 16 that completed are the ones that won the race.
+
+Two things follow, neither of them the engine's problem:
+
+1. that deadline is too short for a 35B model on this hardware - a guess that cannot finish cost a prefill slot and
+   taught nobody anything;
+2. if the design is "fire a guess, discard it if the real answer beats it", the discard is correct and the cost is
+   the point - but then the guesses should be cheap by construction (shorter prompt, fewer max tokens), because
+   right now each one occupies the queue exactly like real work.
+
+Not changing another project's timeout from here. It belongs to whoever owns that caller; the numbers are on the
+table for them.
