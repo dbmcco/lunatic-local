@@ -24,10 +24,12 @@ struct LoadInputs {
     direct_device: bool,
 }
 
-/// Qualified Linux integrated-Vulkan UMA devices where imported `O_DIRECT` bundle streaming
-/// is validated (Intel Arc B390 `8086:b082` and AMD Strix Point Radeon 880M/890M `1002:150e`).
+/// Linux integrated-Vulkan UMA devices where automatic `O_DIRECT` bundle streaming is used:
+/// Intel Arc B390 (`8086:b082`) and AMD (`1002:*`; the TTM bounce path in
+/// `Gpu::alloc_expert_storage` and the four `O_DIRECT` readers are vendor-generic across
+/// Strix Point / Strix Halo / RDNA APUs). Callers additionally require `Gpu::is_integrated()`.
 pub fn supports_direct_bundle_io(vendor_id: u32, device_id: u32) -> bool {
-    matches!((vendor_id, device_id), (0x8086, 0xb082) | (0x1002, 0x150e))
+    matches!((vendor_id, device_id), (0x8086, 0xb082)) || vendor_id == 0x1002
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -264,12 +266,13 @@ pub struct LoadPlan {
     override_budget: Option<PoolBudget>,
     pub history: bool,
     pub draft: bool,
+    pub mtp: bool,
     pub vision: bool,
     pub omissions: Vec<&'static str>,
     pub available: u64,
     pub non_pool: u64,
     pub start_allocated: u64,
-    // Only oversized bundled loads on the qualified PCI ID may attempt direct I/O.
+    // Only oversized bundled loads on a supported direct-IO device may attempt direct I/O.
     pub(super) direct_candidate: bool,
     pub draft_path: Option<std::path::PathBuf>,
     pub projector: Option<std::path::PathBuf>,
@@ -299,7 +302,15 @@ pub fn open_planned_sidecar(g: &Gguf, plan: &LoadPlan) -> Result<Sidecar> {
     }
     let path = sidecar::moe_sidecar_path(&g.path);
     if let Some(opts) = &plan.new_layout {
-        if !Sidecar::inspect(&path).is_ok_and(|s| !s.needs_rebuild(g) && !s.bundles().is_empty()) {
+        let planned = plan.planned_header.as_ref().context("missing planned MoE layout")?;
+        let valid = Sidecar::inspect(&path).is_ok_and(|s| {
+            !s.needs_rebuild(g)
+                && !s.bundles().is_empty()
+                && s.header().align == planned.align
+                && s.tensors() == planned.tensors
+                && s.bundles() == planned.bundles
+        });
+        if !valid {
             sidecar::build_moe_streaming(g, &path, sidecar::BUNDLE_ALIGN, opts.clone())?;
         }
     }
@@ -344,10 +355,11 @@ impl LoadPlan {
     }
 
     pub fn summary(&self) -> String {
+        let mtp = if self.mtp { "+mtp" } else { "" };
         let layout = match &self.pool {
-            None => "resident".to_owned(),
+            None => format!("resident{mtp}"),
             Some(pool) => format!(
-                "moe-stream {}: {} bytes in {} groups, 2 x {} stage bytes",
+                "moe-stream {}{mtp}: {} bytes in {} groups, 2 x {} stage bytes",
                 if self.compact {
                     "compact GGUF"
                 } else {
@@ -537,7 +549,7 @@ pub fn plan_load(g: &Gguf, gpu: &Gpu, r: &LoadRequest) -> Result<LoadPlan> {
         plain.width = 1;
     }
     let mut plan = plan_configuration(g, gpu, &plain)?;
-    plan.omissions.push("automatic MTP (memory, device limits or streaming)");
+    plan.omissions.push("automatic MTP (memory or device limits)");
     Ok(plan)
 }
 
@@ -597,6 +609,7 @@ fn plan_configuration(g: &Gguf, gpu: &Gpu, r: &LoadRequest) -> Result<LoadPlan> 
             override_budget: r.pool,
             history: c.history,
             draft: c.draft,
+            mtp: r.mtp && c.draft,
             vision: c.vision,
             omissions,
             available,
@@ -612,7 +625,6 @@ fn plan_configuration(g: &Gguf, gpu: &Gpu, r: &LoadRequest) -> Result<LoadPlan> 
     if !c.streaming {
         return Ok(make(c, None, None, false, c.required));
     }
-    ensure!(!r.mtp, "MTP is unavailable with MoE streaming; use --no-draft or a supported DFlash model");
     let path = sidecar::moe_sidecar_path(&g.path);
     let cost = |hdr: &sidecar::SidecarHeader, opts: Option<MoeBundleOpts>| -> Result<LoadPlan> {
         let groups = hdr
@@ -666,7 +678,8 @@ fn plan_configuration(g: &Gguf, gpu: &Gpu, r: &LoadRequest) -> Result<LoadPlan> 
     let mut cost = cost;
     if path.exists() {
         let sc = Sidecar::inspect(&path).context("cannot validate existing MoE sidecar")?;
-        if !sc.needs_rebuild(g) && !sc.bundles().is_empty() {
+        // Pre-MTP-resident layouts bundled the NEXTN/MTP layer too; rebuild instead of using stubs.
+        if !sc.needs_rebuild(g) && !sc.bundles().is_empty() && sc.bundles().len() == layers {
             return cost(sc.header(), None).context("existing MoE layout cannot be used unchanged");
         }
     }
@@ -782,7 +795,8 @@ mod tests {
     fn moe_linux_selection() -> Result<()> {
         assert!(supports_direct_bundle_io(0x8086, 0xb082));
         assert!(supports_direct_bundle_io(0x1002, 0x150e));
-        assert!(!supports_direct_bundle_io(0x1002, 0x744c));
+        assert!(supports_direct_bundle_io(0x1002, 0x1586));
+        assert!(!supports_direct_bundle_io(0x10de, 0x2684));
         assert!(!supports_direct_bundle_io(0x8086, 0x56a0));
         let mut i = oversized();
         let c = select_load(i)?;

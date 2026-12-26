@@ -146,6 +146,19 @@ pub const GLIMMER_SCRATCH_GIB: f64 = 1.0;
 
 // The general TP=1 engine remains available for mixed quantizations.
 const GLIMMER_MULTI_QUANT_HW: &[&str] = &["apple-silicon", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-n1x", "nvidia-ampere"];
+// Linux Vulkan `GlimmerGpu` prefills through `pipe_gemm_kq`, which accepts only the K-quants
+// (Q2_K..Q6_K, including mixed K_M files). IQ*/Q8 remain CUDA/Apple-only. Intel Xe3 verified on
+// Q4_K and mixed Q3_K_M.
+const GLIMMER_K_QUANT_HW: &[&str] = &[
+    "apple-silicon",
+    "nvidia-blackwell",
+    "nvidia-dgx-spark",
+    "nvidia-n1x",
+    "nvidia-ampere",
+    "amd-rdna-apu",
+    "amd-rdna-dgpu",
+    "intel-arc",
+];
 
 // Hy-MT3-1.8B: native Metal on Apple Silicon, native Vulkan WMMA on AMD RDNA / Intel Arc, plus the
 // zero-`cuBLAS` CUDA engine on `sm_86` (RTX 3090) and `sm_120a` (Blackwell). TP=1 only.
@@ -161,12 +174,18 @@ const HY_MT3_HW: &[&str] = &[
 ];
 
 // AtomicChat results.json checkpoint sizes, not nominal bits per weight.
-const fn glimmer_profile(name: &'static str, weights_gib: f64) -> QuantEntry {
+const fn glimmer_profile_hw(name: &'static str, weights_gib: f64, hardware_ids: &'static [&'static str]) -> QuantEntry {
     QuantEntry {
         name, weights_gib, recommended: false, min_tp: 1,
-        hardware_ids: GLIMMER_MULTI_QUANT_HW,
-        notes: "AtomicChat / Unsloth GGUF; CUDA TP=1 1..64 slots (single slot on Metal)",
+        hardware_ids,
+        notes: "AtomicChat / Unsloth GGUF; CUDA TP=1 1..64 slots (single slot on Metal/Vulkan)",
     }
+}
+const fn glimmer_profile(name: &'static str, weights_gib: f64) -> QuantEntry {
+    glimmer_profile_hw(name, weights_gib, GLIMMER_MULTI_QUANT_HW)
+}
+const fn glimmer_k_profile(name: &'static str, weights_gib: f64) -> QuantEntry {
+    glimmer_profile_hw(name, weights_gib, GLIMMER_K_QUANT_HW)
 }
 
 // FP16 K + V, two 128-wide KV heads. For `slots > 1` on CUDA TP=1, `GlimmerCuda` retains the C=1
@@ -214,6 +233,11 @@ const ALL_HW_PLUS_CPU: &[&str] = &[
 const X86_CPU_HW: &[&str] = &["x86-cpu"];
 
 const APPLE_ONLY_HW: &[&str] = &["apple-silicon"];
+// Dory 2.0 4B BF16: Apple Silicon Metal, 32-lane AMD RDNA 3/3.5 Vulkan (`dory2.comp`), and the
+// zero-`cuBLAS` CUDA engine on NVIDIA DGX Spark `GB10` (`sm_121a`) and RTX 3090 (`sm_86`).
+// The NVFP4 HF directory loads only on the CUDA engine (`DORY2_CUDA_HW`).
+const DORY2_CUDA_HW: &[&str] = &["nvidia-dgx-spark", "nvidia-ampere"];
+const DORY2_HW: &[&str] = &["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "nvidia-dgx-spark", "nvidia-ampere"];
 
 // NemoChonk GGUF (+ resident `.qsc` sidecar): Apple Silicon Metal and zero-cuBLAS CUDA
 // (`sm_86` RTX 3090 TP=2/4 for the small quants, `sm_120a`/`sm_121a` Blackwell TP=1 or TP=4).
@@ -267,6 +291,21 @@ const CUDA_HW: &[&str] = &[
     "nvidia-ampere",
 ];
 
+/// Highest `--slots` supported for `qwen35` / `qwen35moe` on CUDA `TP = 1` (`serve --slots 1..64`);
+/// mirrors `cuda::qwen35::MAX_BATCH_ROWS`.
+pub const QWEN35_MAX_SLOTS: usize = 64;
+
+// Dense Qwen3.5 NVFP4 GGUF: CUDA plus Linux Vulkan AMD RDNA 3/3.5 (verified Qwen3.5-4B/9B
+// native NVFP4 and Qwen3.8-27B ModelOpt F8_E4M3/NVFP4 with `.scale` companions on Radeon 890M).
+const QWEN35_DENSE_NVFP4_HW: &[&str] = &[
+    "nvidia-blackwell",
+    "nvidia-dgx-spark",
+    "nvidia-n1x",
+    "nvidia-ampere",
+    "amd-rdna-apu",
+    "amd-rdna-dgpu",
+];
+
 const BLACKWELL_HW: &[&str] = &[
     "nvidia-blackwell",
     "nvidia-dgx-spark",
@@ -280,12 +319,14 @@ const METAL_AND_VULKAN_HW: &[&str] = &[
     "intel-arc",
 ];
 
+// Qwen3.8-Flash-Next uses 512 experts / top-10 / n_ff 640, which `Qwen4Gpu` rejects on Linux
+// Vulkan (256 experts / top-8 / FFN multiple of 256). Apple Metal and CUDA load it, so AMD is
+// excluded until the Vulkan MoE kernels are widened.
 const UMA_AND_LARGE_HW: &[&str] = &[
     "apple-silicon",
     "nvidia-dgx-spark",
     "nvidia-n1x",
     "nvidia-ampere",
-    "amd-rdna-apu",
 ];
 
 pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
@@ -391,9 +432,15 @@ impl ModelSpec {
         self.supports_vision || (self.arch == "muse-glimmer" && CUDA_HW.contains(&hw_id))
     }
 
-    /// False for the speaker diariser, which labels who spoke when and produces no text.
+    /// True when `serve --slots 2..` batches `self` on hardware target `hw_id` at TP degree `tp`:
+    /// `Qwen35Cuda` at CUDA `TP = 1` only (Metal, Vulkan and `TP = 2` stay single-slot).
+    pub fn batches_slots_on(&self, hw_id: &str, tp: u32) -> bool {
+        matches!(self.arch, "qwen35" | "qwen35moe") && tp == 1 && CUDA_HW.contains(&hw_id)
+    }
+
+    /// False for the speaker diariser and the speaker embedder, which produce no text.
     pub fn transcribes(&self) -> bool {
-        self.arch != "nemotron3_diarization"
+        !matches!(self.arch, "nemotron3_diarization" | "ecapa_tdnn_speaker")
     }
 }
 
@@ -510,7 +557,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.06,
         supports_vision: false,
         supports_tp: true,
-        features: "HF/GGUF NVFP4, mmap Engram PLE, TP=8 on 24 GiB Ampere, 128+ GiB UMA",
+        features: "HF/GGUF NVFP4, mmap Engram PLE, TP=8 on 24 GiB Ampere, 128+ GiB UMA (512-expert/top-10/n_ff=640 shape: Apple Metal & CUDA only)",
         quants: &[
             QuantEntry {
                 name: "UD-IQ2_XS",
@@ -574,7 +621,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.08,
         supports_vision: true,
         supports_tp: true,
-        features: "vision, HF/GGUF NVFP4, inline MoE MTP + DFlash-2, T>=0 speculative sampling, BurstEdit",
+        features: "vision, HF/GGUF NVFP4, inline MoE MTP + DFlash-2, T>=0 speculative sampling, BurstEdit, CUDA TP=1 --slots 1..64 (single slot on Metal/Vulkan/TP=2)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -638,7 +685,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.08,
         supports_vision: true,
         supports_tp: true,
-        features: "vision, HF/GGUF NVFP4, inline/external MTP, DFlash (B=16), T>=0 speculative sampling, BurstEdit",
+        features: "vision, HF/GGUF NVFP4, inline/external MTP, DFlash (B=16), T>=0 speculative sampling, BurstEdit, CUDA TP=1 --slots 1..64 (single slot on Metal/Vulkan/TP=2)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -710,15 +757,15 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.08,
         supports_vision: true,
         supports_tp: true,
-        features: "vision, hybrid GDN + full attention, DFlash-2 + external MTP",
+        features: "vision, hybrid GDN + full attention, DFlash-2 + external MTP, CUDA TP=1 --slots 1..64 (single slot on Metal/Vulkan/TP=2)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
                 weights_gib: 19.0,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: CUDA_HW,
-                notes: "nvidia/Qwen3.8-27B-NVFP4 & ggml-org Qwen3.8-27B-NVFP4.gguf; DFlash-2 + mtp-Qwen3.8-27B; native FP4 on Blackwell/GB10, HMMA on Ampere",
+                hardware_ids: QWEN35_DENSE_NVFP4_HW,
+                notes: "nvidia/Qwen3.8-27B-NVFP4 & ggml-org Qwen3.8-27B-NVFP4.gguf; DFlash-2 + mtp-Qwen3.8-27B; native FP4 on Blackwell/GB10, HMMA on Ampere; GGUF incl. F8_E4M3/.scale verified on AMD RDNA 3.5 Vulkan (Radeon 890M), HF dir CUDA-only",
             },
             QuantEntry {
                 name: "UD-IQ2_XS",
@@ -782,15 +829,15 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.10,
         supports_vision: true,
         supports_tp: false,
-        features: "vision, fast single-GPU / laptop UMA, NVFP4 + DFlash (B=16)",
+        features: "vision, fast single-GPU / laptop UMA, NVFP4 + DFlash (B=16), CUDA TP=1 --slots 1..64 (single slot on Metal/Vulkan)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
                 weights_gib: 5.4,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: CUDA_HW,
-                notes: "native FP4 on Blackwell/GB10/N1X; HMMA on Ampere; DFlash (B=16) + external MTP",
+                hardware_ids: QWEN35_DENSE_NVFP4_HW,
+                notes: "native FP4 on Blackwell/GB10/N1X; HMMA on Ampere; DFlash (B=16) + external MTP; GGUF verified on AMD RDNA 3.5 Vulkan (Radeon 890M, MTP accepted)",
             },
             QuantEntry {
                 name: "IQ4_XS",
@@ -838,15 +885,15 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.12,
         supports_vision: true,
         supports_tp: false,
-        features: "vision, DFlash + Weaver tree, NVFP4 + external MTP",
+        features: "vision, DFlash + Weaver tree, NVFP4 + external MTP, CUDA TP=1 --slots 1..64 (single slot on Metal/Vulkan)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
                 weights_gib: 2.6,
                 recommended: true,
                 min_tp: 1,
-                hardware_ids: CUDA_HW,
-                notes: "native FP4 on Blackwell/GB10/N1X; DFlash (B=16) + external MTP",
+                hardware_ids: QWEN35_DENSE_NVFP4_HW,
+                notes: "native FP4 on Blackwell/GB10/N1X; DFlash (B=16) + external MTP; GGUF verified on AMD RDNA 3.5 Vulkan (Radeon 890M)",
             },
             QuantEntry {
                 name: "IQ4_XS",
@@ -929,7 +976,7 @@ pub const MODELS: &[ModelSpec] = &[
         },
         glimmer_profile("IQ2_S", 8.51),
         glimmer_profile("IQ2_M", 9.17),
-        glimmer_profile("Q2_K", 9.96),
+        glimmer_k_profile("Q2_K", 9.96),
         glimmer_profile("IQ3_XXS", 10.38),
         glimmer_profile("IQ3_S", 11.67),
         QuantEntry {
@@ -937,8 +984,8 @@ pub const MODELS: &[ModelSpec] = &[
             weights_gib: 12.74,
             recommended: false,
             min_tp: 1,
-            hardware_ids: GLIMMER_MULTI_QUANT_HW,
-            notes: "AtomicChat mixed Q3_K/Q4_K/Q5_K/Q6_K; CUDA TP=1 1..64 slots (single slot on Metal)",
+            hardware_ids: GLIMMER_K_QUANT_HW,
+            notes: "AtomicChat mixed Q3_K/Q4_K/Q5_K/Q6_K; CUDA TP=1 1..64 slots (single slot on Metal/Vulkan)",
         },
         glimmer_profile("IQ4_XS", 14.18),
         QuantEntry {
@@ -957,9 +1004,9 @@ pub const MODELS: &[ModelSpec] = &[
             hardware_ids: CUDA_HW,
             notes: "Direct HF meta-models/Muse-Glimmer-1.5-30B-NVFP4 (+ Muse-Glimmer-1.5-30B-NVFP4-assistant & lazy 50L Tensor-Core CUDA ViT) & unsloth/Muse-Glimmer-1.5-30B-GGUF (+ mmproj*.gguf & 1.75 GiB NVFP4 DFlash-2; TP=1 1..64 slots paged Global KV + batched DFlash-2, tree-verified C=1 & T>=0 on-GPU DFlash-2, up to 1M ctx on DGX Spark GB10)",
         },
-        glimmer_profile("Q4_K_M", 15.78),
-        glimmer_profile("Q5_K_M", 18.46),
-        glimmer_profile("Q6_K", 21.30),
+        glimmer_k_profile("Q4_K_M", 15.78),
+        glimmer_k_profile("Q5_K_M", 18.46),
+        glimmer_k_profile("Q6_K", 21.30),
         glimmer_profile("Q8_0", 27.58)],
     },
     ModelSpec {
@@ -1163,14 +1210,50 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.15,
         supports_vision: false,
         supports_tp: false,
-        features: "1-4 loops per request (num_loops), per_loop KV cache, thinking + tool calls, single slot",
+        features: "1-4 loops per request (num_loops), per_loop KV cache, thinking + tool calls, single slot; Apple Silicon Metal, AMD RDNA 3/3.5 Vulkan & CUDA (sm_86 RTX 3090, sm_121a) NVFP4/Q8/BF16 QscLinear, no BurstEdit on CUDA, no last_loop",
+        quants: &[
+            QuantEntry {
+                name: "BF16",
+                weights_gib: 7.49,
+                recommended: false,
+                min_tp: 1,
+                hardware_ids: DORY2_HW,
+                notes: "NVIDIA GGUF as published (8.2 GB file); Tested on Apple M4 Max, macOS 26; AMD Radeon 890M (RDNA 3.5 Vulkan, 576/576 llama.cpp parity); CUDA engine verified on NVIDIA GB10 (sm_121a) and RTX 3090 (sm_86), 288/288 llama.cpp parity on both.",
+            },
+            QuantEntry {
+                name: "NVFP4 (mixed)",
+                weights_gib: 3.29,
+                recommended: true,
+                min_tp: 1,
+                hardware_ids: DORY2_CUDA_HW,
+                notes: "nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4 HF dir (NVFP4 + MXFP8 + BF16); CUDA on NVIDIA GB10 (sm_121a) and RTX 3090 (sm_86)",
+            },
+        ],
+    },
+    ModelSpec {
+        id: "neutrino-2",
+        name: "Neutrino-2",
+        kind: ModelKind::Llm,
+        arch: "neutrino2",
+        params: "24B looped 128-expert MoE (FV51 cyclic 4-8 bit)",
+        // Matches `model::neutrino::metal::working_set` with fused expert decode: KV is 32,768
+        // bytes per token plus a 0.23 GiB capped local-attention term inside `fixed_gib`.
+        // `weights_gib` is the engine's upper bound (two bits per weight); the published
+        // checkpoint's packed payload is 3.81 GiB.
+        kv_bytes_per_tok: 32_768.0,
+        state_bytes_per_slot: 0.0,
+        fixed_gib: 2.23,
+        replicated_weight_frac: 1.0,
+        supports_vision: false,
+        supports_tp: false,
+        features: "text only, one slot, FP16 KV, optional EAGLE3 draft, one Metal GPU",
         quants: &[QuantEntry {
-            name: "BF16",
-            weights_gib: 7.49,
+            name: "FV51",
+            weights_gib: 5.695,
             recommended: true,
             min_tp: 1,
             hardware_ids: APPLE_ONLY_HW,
-            notes: "NVIDIA GGUF as published (8.2 GB file); Tested on Apple M4 Max, macOS 26.",
+            notes: "Fermion-2 Mac checkpoint directory (4.8 GB); expanded codes need 24 GB+, fused decode 16 GB.",
         }],
     },
     ModelSpec {
@@ -1469,6 +1552,28 @@ pub const MODELS: &[ModelSpec] = &[
         }],
     },
     ModelSpec {
+        id: "speechbrain-ecapa-voxceleb",
+        name: "SpeechBrain ECAPA-TDNN (Voice ID)",
+        kind: ModelKind::Asr,
+        arch: "ecapa_tdnn_speaker",
+        params: "80-bin fbank + ECAPA-TDNN (192-d speaker embedding)",
+        kv_bytes_per_tok: 0.0,
+        state_bytes_per_slot: 0.0,
+        fixed_gib: 0.08,
+        replicated_weight_frac: 1.0,
+        supports_vision: false,
+        supports_tp: false,
+        features: "speaker embeddings and stateless voiceprint identification only, does not transcribe: pure-CPU 80-bin fbank + ECAPA-TDNN (embed-voice, identify-voice, serve <spk_dir>, --speaker-model)",
+        quants: &[QuantEntry {
+            name: "f16",
+            weights_gib: 0.085,
+            recommended: true,
+            min_tp: 1,
+            hardware_ids: ALL_HW_PLUS_CPU,
+            notes: "speaker embedder only, use with embed-voice / identify-voice / serve <spk_dir> or --speaker-model; pure CPU on any target",
+        }],
+    },
+    ModelSpec {
         id: "qwen3-tts-12hz-0.6b-base",
         name: "Qwen3-TTS-12Hz 0.6B Base",
         kind: ModelKind::Tts,
@@ -1546,8 +1651,16 @@ pub fn find_hardware(id: &str) -> Option<&'static HardwareTarget> {
     HARDWARE_TARGETS.iter().find(|h| h.id == id)
 }
 
-/// Estimate per-GPU memory footprint in GiB for `(model, quant)` at `(ctx, slots, tp)`.
-pub fn estimate_mem_gib(model: &ModelSpec, quant: &QuantEntry, ctx: u32, slots: u32, tp: u32) -> f64 {
+/// Estimate per-GPU memory footprint in GiB for `(model, quant)` at `(ctx, slots, tp)` on a
+/// CUDA (`cuda = true`) or Metal/Vulkan/CPU (`cuda = false`) target.
+pub fn estimate_mem_gib(
+    model: &ModelSpec,
+    quant: &QuantEntry,
+    ctx: u32,
+    slots: u32,
+    tp: u32,
+    cuda: bool,
+) -> f64 {
     const GIB: f64 = 1_073_741_824.0;
     let tp = tp.max(1) as f64;
     let weights_per_gpu = if tp <= 1.0 || !model.supports_tp {
@@ -1570,6 +1683,17 @@ pub fn estimate_mem_gib(model: &ModelSpec, quant: &QuantEntry, ctx: u32, slots: 
     }
     if model.kind == ModelKind::Tts {
         return quant.weights_gib + model.fixed_gib;
+    }
+    if matches!(model.arch, "qwen35" | "qwen35moe") && cuda && tp <= 1.0 {
+        // Two-arena CUDA `TP = 1` accounting (`serve --slots 2..64`): the c=1 arena always holds 1 KV
+        // slot and the 5-bank FP32 GDN ring, and each batched slot adds 1 KV slot, an FP16 bank and an
+        // equal-sized prefix snapshot copy. Metal/Vulkan keep the generic `slots` accounting (mirrors
+        // `budget.rs`).
+        let arena = if slots > 1 { slots.min(QWEN35_MAX_SLOTS as u32) } else { 0 };
+        let arena = f64::from(arena);
+        let kv_gib = model.kv_bytes_per_tok * ctx as f64 * (1.0 + arena) / GIB;
+        let state_gib = (5.0 * model.state_bytes_per_slot + arena * model.state_bytes_per_slot / 2.0 * 2.0) / GIB;
+        return weights_per_gpu + kv_gib + state_gib + model.fixed_gib;
     }
     let kv_gib = (model.kv_bytes_per_tok * ctx as f64 * slots as f64 / GIB) / tp.min(2.0);
     let state_gib = (model.state_bytes_per_slot * slots as f64 / GIB) / tp.min(2.0);
@@ -1795,14 +1919,15 @@ mod tests {
         let rows = hw["models"]["asr"].as_array().unwrap();
         assert_eq!(
             rows.len(),
-            4,
-            "Cohere Nano/Full and Whisper Large v3 / Turbo should be advertised on x86-cpu"
+            5,
+            "Cohere Nano/Full, Whisper Large v3 / Turbo and the Voice ID embedder should be advertised on x86-cpu"
         );
         assert_eq!(rows[0]["id"], "cohere-transcribe-2.0-nano");
         assert_eq!(rows[1]["id"], "cohere-transcribe-2.0");
         assert_eq!(rows[2]["id"], "whisper-large-v3-turbo");
         assert_eq!(rows[3]["id"], "whisper-large-v3");
-        for row in rows {
+        assert_eq!(rows[4]["id"], "speechbrain-ecapa-voxceleb");
+        for row in rows.iter().filter(|r| r["id"] != "speechbrain-ecapa-voxceleb") {
             let qs = row["quantizations"].as_array().unwrap();
             assert_eq!(qs.len(), 7);
             let names: Vec<&str> = qs.iter().map(|q| q["name"].as_str().unwrap()).collect();
@@ -1826,18 +1951,59 @@ mod tests {
     }
 
     #[test]
-    fn catalog_lists_dory2_bf16_on_apple_silicon_only() {
+    fn catalog_excludes_unloadable_vulkan_shapes_and_lists_glimmer_k_quants_on_amd() {
+        let flash = MODELS.iter().find(|m| m.id == "qwen38-flash-next").unwrap();
+        for q in flash.quants {
+            assert!(!q.hardware_ids.contains(&"amd-rdna-apu"), "qwen38-flash-next/{} must not list AMD Vulkan", q.name);
+        }
+        let gl = MODELS.iter().find(|m| m.id == "muse-glimmer-1.5-30b").unwrap();
+        for q in gl.quants {
+            let is_k = matches!(q.name, "Q2_K" | "Q3_K_M" | "Q4_K" | "Q4_K_M" | "Q5_K_M" | "Q6_K");
+            assert_eq!(q.hardware_ids.contains(&"amd-rdna-apu"), is_k, "muse-glimmer-1.5-30b/{} AMD listing", q.name);
+            assert_eq!(q.hardware_ids.contains(&"intel-arc"), is_k, "muse-glimmer-1.5-30b/{} Intel listing", q.name);
+        }
+        let amd = render_catalog(&CatalogFilter {
+            hardware: Some("amd-rdna-apu".into()),
+            kind: Some(ModelKind::Llm),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!amd.contains("Qwen3.8-Flash-Next"), "{amd}");
+        assert!(amd.contains("Muse Glimmer 1.5 30B"), "{amd}");
+    }
+
+    #[test]
+    fn catalog_lists_dory2_on_apple_silicon_rdna_and_cuda() {
         let m = MODELS.iter().find(|m| m.id == "dory2-4b").expect("Dory 2.0 4B in the catalog");
         assert_eq!(m.arch, "dory2");
         assert_eq!(m.kind, ModelKind::Llm);
-        assert!(m.quants[0].notes.contains("Tested on Apple M4 Max, macOS 26."));
-        assert_eq!(m.quants.len(), 1);
+        assert!(m.quants[0].notes.contains("Tested on Apple M4 Max, macOS 26"));
+        assert!(m.quants[0].notes.contains("AMD Radeon 890M (RDNA 3.5 Vulkan"));
+        assert!(m.quants[0].notes.contains("RTX 3090 (sm_86), 288/288 llama.cpp parity on both."));
+        assert_eq!(m.quants.len(), 2);
         assert_eq!(m.quants[0].name, "BF16");
-        assert_eq!(m.quants[0].hardware_ids, ["apple-silicon"]);
-        let text = render_catalog(&CatalogFilter { hardware: Some("apple-silicon".into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
-        assert!(text.contains("Dory-2.0-4B"), "{text}");
-        let other = render_catalog(&CatalogFilter { hardware: Some("nvidia-ampere".into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
-        assert!(!other.contains("Dory-2.0-4B"));
+        assert!(!m.quants[0].recommended);
+        assert_eq!(m.quants[0].hardware_ids, ["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "nvidia-dgx-spark", "nvidia-ampere"]);
+        let nvfp4 = m.quants.iter().find(|q| q.name == "NVFP4 (mixed)").expect("NVFP4 (mixed) quant");
+        assert_eq!(nvfp4.weights_gib, 3.29);
+        assert_eq!(nvfp4.hardware_ids, ["nvidia-dgx-spark", "nvidia-ampere"]);
+        assert!(nvfp4.notes.contains("NVIDIA-Nemotron-Labs-Dory2.0-4B-NVFP4"));
+        assert_eq!(m.quants.iter().filter(|q| q.recommended).map(|q| q.name).collect::<Vec<_>>(), ["NVFP4 (mixed)"]);
+        for needle in ["sm_121a", "QscLinear", "num_loops", "per_loop", "no BurstEdit", "no last_loop", "single slot"] {
+            assert!(m.features.contains(needle), "features missing {needle:?}: {}", m.features);
+        }
+        for hw in ["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu"] {
+            let text = render_catalog(&CatalogFilter { hardware: Some(hw.into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
+            assert!(text.contains("Dory-2.0-4B"), "{hw}: {text}");
+            assert!(!text.contains("NVFP4 (mixed)"), "{hw}: {text}");
+        }
+        for hw in ["nvidia-dgx-spark", "nvidia-ampere"] {
+            let cuda = render_catalog(&CatalogFilter { hardware: Some(hw.into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
+            assert!(cuda.contains("Dory-2.0-4B"), "{hw}: {cuda}");
+            assert!(cuda.contains("NVFP4 (mixed)*"), "{hw}: {cuda}");
+        }
+        let other = render_catalog(&CatalogFilter { hardware: Some("intel-arc".into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
+        assert!(!other.contains("Dory-2.0-4B"), "{other}");
     }
 
     /// Dory 2.0 4B's real dimensions (from the GGUF header; layer pattern as in the file).
@@ -1855,13 +2021,25 @@ mod tests {
         }
     }
 
+    #[cfg(all(target_os = "macos", feature = "vulkan"))]
+    #[test]
+    fn neutrino_catalog_estimate_matches_the_engine_memory_figure() {
+        let m = MODELS.iter().find(|m| m.id == "neutrino-2").expect("Neutrino-2 in the catalog");
+        for ctx in [2048usize, 32768, 131_072] {
+            let want = model::neutrino::metal::working_set(ctx, false, true).unwrap() as f64
+                / 1_073_741_824.0;
+            let got = estimate_mem_gib(m, &m.quants[0], ctx as u32, 1, 1, false);
+            assert!((got - want).abs() < 0.02, "ctx {ctx}: catalog {got} engine {want}");
+        }
+    }
+
     #[test]
     fn dory2_catalog_estimate_matches_the_engine_memory_figure() {
         let cfg = dory2_real_config();
         let m = MODELS.iter().find(|m| m.id == "dory2-4b").unwrap();
         for ctx in [2048u32, 8192, 262_144] {
             let want = model::dory2::dory2_memory_bytes(&cfg, ctx as usize, 4) as f64 / 1_073_741_824.0;
-            let got = estimate_mem_gib(m, &m.quants[0], ctx, 1, 1);
+            let got = estimate_mem_gib(m, &m.quants[0], ctx, 1, 1, true);
             assert!((got - want).abs() / want < 0.005, "ctx {ctx}: catalog {got:.3} GiB vs engine {want:.3} GiB");
         }
     }
@@ -1881,7 +2059,7 @@ mod tests {
         assert_eq!(hw.len(), 1);
         assert_eq!(hw[0]["id"], "apple-silicon");
         assert!(hw[0]["models"]["llm"].as_array().unwrap().is_empty());
-        assert_eq!(hw[0]["models"]["asr"].as_array().unwrap().len(), 6);
+        assert_eq!(hw[0]["models"]["asr"].as_array().unwrap().len(), 7);
     }
 
     #[test]
@@ -1892,12 +2070,18 @@ mod tests {
             assert!(rendered["hardware"][0]["all_formats_note"].as_str().unwrap().contains(".asrc"));
             let rows = rendered["hardware"][0]["models"]["asr"].as_array().unwrap();
             if hw.id == "x86-cpu" {
-                assert_eq!(rows.len(), 4, "x86-cpu");
+                assert_eq!(rows.len(), 5, "x86-cpu");
                 assert_eq!(rows[0]["id"], "cohere-transcribe-2.0-nano");
                 assert_eq!(rows[1]["id"], "cohere-transcribe-2.0");
                 assert_eq!(rows[2]["id"], "whisper-large-v3-turbo");
                 assert_eq!(rows[3]["id"], "whisper-large-v3");
+                assert_eq!(rows[4]["id"], "speechbrain-ecapa-voxceleb");
                 for row in rows {
+                    if row["id"] == "speechbrain-ecapa-voxceleb" {
+                        assert_eq!(row["quantizations"].as_array().unwrap().len(), 1);
+                        assert_eq!(row["transcribes"], false);
+                        continue;
+                    }
                     assert_eq!(row["quantizations"].as_array().unwrap().len(), 7);
                     assert_eq!(
                         row["supports_translate"],
@@ -1907,11 +2091,13 @@ mod tests {
                 continue;
             }
             let has_30b = CUDA_HW.contains(&hw.id) || matches!(hw.id, "amd-rdna-apu" | "amd-rdna-dgpu");
-            let expected = if has_30b { 6 } else { 5 } + usize::from(DIAR_HW.contains(&hw.id));
+            let expected = if has_30b { 6 } else { 5 }
+                + usize::from(DIAR_HW.contains(&hw.id))
+                + 1;
             assert_eq!(rows.len(), expected, "{}", hw.id);
             for row in rows {
                 let id = row["id"].as_str().unwrap();
-                if id == "nemotron-3-diarization" {
+                if matches!(id, "nemotron-3-diarization" | "speechbrain-ecapa-voxceleb") {
                     continue;
                 }
                 let is_30b = id == "nemotron-3.5-transcribe-30b-a4b";
@@ -1948,9 +2134,32 @@ mod tests {
             } else {
                 assert!(row.is_none(), "{} must not list the diariser", hw.id);
             }
-            for r in rows.iter().filter(|r| r["id"] != "nemotron-3-diarization") {
+            for r in rows.iter().filter(|r| {
+                !matches!(r["id"].as_str(), Some("nemotron-3-diarization" | "speechbrain-ecapa-voxceleb"))
+            }) {
                 assert_eq!(r["transcribes"], true, "{}", r["id"]);
             }
+        }
+    }
+
+    #[test]
+    fn speaker_embedder_is_listed_as_non_transcribing_cpu_row() {
+        for hw in HARDWARE_TARGETS {
+            let filter = CatalogFilter { hardware: Some(hw.id.into()), kind: Some(ModelKind::Asr), json: true, ..Default::default() };
+            let v: Value = serde_json::from_str(&render_catalog(&filter).unwrap()).unwrap();
+            let rows = v["hardware"][0]["models"]["asr"].as_array().unwrap();
+            let row = rows
+                .iter()
+                .find(|r| r["id"] == "speechbrain-ecapa-voxceleb")
+                .unwrap_or_else(|| panic!("{} must list the speaker embedder", hw.id));
+            assert_eq!(row["transcribes"], false);
+            assert_eq!(row["supports_translate"], false);
+            assert_eq!(row["arch"], "ecapa_tdnn_speaker");
+            let qs = row["quantizations"].as_array().unwrap();
+            assert_eq!(qs.len(), 1);
+            assert_eq!(qs[0]["name"], "f16");
+            assert!((qs[0]["weights_gib"].as_f64().unwrap() - 0.085).abs() < 1e-9);
+            assert_eq!(qs[0]["recommended"], true);
         }
     }
 
@@ -1958,11 +2167,75 @@ mod tests {
     fn estimate_mem_scales_with_tp_and_ctx() {
         let qwen4 = MODELS.iter().find(|m| m.id == "qwen4-35b-a3b").unwrap();
         let iq4 = qwen4.quants.iter().find(|q| q.name == "IQ4_XS").unwrap();
-        let tp1_8k = estimate_mem_gib(qwen4, iq4, 8192, 1, 1);
-        let tp2_8k = estimate_mem_gib(qwen4, iq4, 8192, 1, 2);
-        let tp1_32k = estimate_mem_gib(qwen4, iq4, 32768, 1, 1);
+        let tp1_8k = estimate_mem_gib(qwen4, iq4, 8192, 1, 1, false);
+        let tp2_8k = estimate_mem_gib(qwen4, iq4, 8192, 1, 2, false);
+        let tp1_32k = estimate_mem_gib(qwen4, iq4, 32768, 1, 1, false);
         assert!(tp2_8k < tp1_8k, "TP=2 ({tp2_8k}) should use less per-GPU memory than TP=1 ({tp1_8k})");
         assert!(tp1_32k > tp1_8k, "32k ctx ({tp1_32k}) should use more memory than 8k ({tp1_8k})");
+    }
+
+    #[test]
+    fn qwen35_dense_nvfp4_lists_amd_vulkan() {
+        for id in ["qwen35-4b", "qwen35-9b", "qwen35-27b"] {
+            let m = MODELS.iter().find(|m| m.id == id).unwrap();
+            let q = m.quants.iter().find(|q| q.name == "NVFP4").unwrap();
+            for hw in ["amd-rdna-apu", "amd-rdna-dgpu"] {
+                assert!(q.hardware_ids.contains(&hw), "{id}/NVFP4 must list {hw}");
+            }
+        }
+        for id in ["qwen36-35b-a3b", "qwen35-122b-a10b"] {
+            let m = MODELS.iter().find(|m| m.id == id).unwrap();
+            let q = m.quants.iter().find(|q| q.name == "NVFP4").unwrap();
+            assert!(!q.hardware_ids.contains(&"amd-rdna-apu"), "{id}/NVFP4 MoE is not verified on AMD");
+        }
+    }
+
+    #[test]
+    fn qwen35_estimate_counts_the_c1_arena_and_batched_slots_on_cuda_tp1() {
+        const GIB: f64 = 1_073_741_824.0;
+        for m in MODELS.iter().filter(|m| matches!(m.arch, "qwen35" | "qwen35moe")) {
+            let q = m.quants.iter().find(|q| q.name == "IQ4_XS").unwrap_or(&m.quants[0]);
+            let ctx = 32_768u32;
+            let kv_slot = m.kv_bytes_per_tok * ctx as f64 / GIB;
+            let state = m.state_bytes_per_slot / GIB;
+            // `--slots 1`: c=1 arena only — 1 KV slot and the 5-bank FP32 GDN ring.
+            let one = estimate_mem_gib(m, q, ctx, 1, 1, true);
+            let want1 = q.weights_gib + kv_slot + 5.0 * state + m.fixed_gib;
+            assert!((one - want1).abs() < 1e-9, "{}: {one} vs {want1}", m.id);
+            // `--slots 8`: c=1 arena + 8 batched slots — 9 KV slots, 5 FP32 c=1 banks + 8 batched
+            // (FP16 bank + prefix snapshot).
+            let eight = estimate_mem_gib(m, q, ctx, 8, 1, true);
+            let want8 = q.weights_gib + 9.0 * kv_slot + (5.0 * state + 8.0 * state) + m.fixed_gib;
+            assert!((eight - want8).abs() < 1e-9, "{}: {eight} vs {want8}", m.id);
+            assert!(
+                (eight - one - (8.0 * kv_slot + 8.0 * state)).abs() < 1e-9,
+                "{}: delta {} vs {}",
+                m.id,
+                eight - one,
+                8.0 * kv_slot + 8.0 * state
+            );
+            // Clamped at the engine cap (`MAX_BATCH_ROWS = 64`).
+            let sixtyfour = estimate_mem_gib(m, q, ctx, 64, 1, true);
+            assert!((estimate_mem_gib(m, q, ctx, 65, 1, true) - sixtyfour).abs() < 1e-9, "{}", m.id);
+            // `TP > 1` has no batched arena: generic `slots / tp.min(2)` accounting.
+            let w2 = if m.supports_tp {
+                q.weights_gib * m.replicated_weight_frac
+                    + q.weights_gib * (1.0 - m.replicated_weight_frac) / 2.0
+            } else {
+                q.weights_gib
+            };
+            let want_tp2 = w2 + (8.0 * kv_slot + 8.0 * state) / 2.0 + m.fixed_gib;
+            let tp2 = estimate_mem_gib(m, q, ctx, 8, 2, true);
+            assert!((tp2 - want_tp2).abs() < 1e-9, "{} TP=2: {tp2} vs {want_tp2}", m.id);
+            // Non-CUDA targets (Metal/Vulkan) keep the generic per-slot accounting (no `Q35_STATE_SLOTS` ring).
+            for (slots, want_mp) in [
+                (1u32, q.weights_gib + kv_slot + state + m.fixed_gib),
+                (8u32, q.weights_gib + 8.0 * kv_slot + 8.0 * state + m.fixed_gib),
+            ] {
+                let mp = estimate_mem_gib(m, q, ctx, slots, 1, false);
+                assert!((mp - want_mp).abs() < 1e-9, "{} non-CUDA slots={slots}: {mp} vs {want_mp}", m.id);
+            }
+        }
     }
 
     #[test]

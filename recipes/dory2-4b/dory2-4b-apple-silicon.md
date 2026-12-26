@@ -84,26 +84,27 @@ Prefill and decode speed of `lunatic-local` and NVIDIA's llama.cpp build on the 
 
 | Loops | Engine | Prefill (tokens/s) | Decode (tokens/s) | Tokens generated |
 | ---: | :--- | :--- | :--- | ---: |
-| 1 | lunatic-local | 671 (670-674) | 48.2 (47.6-48.8) | 128 (128-128) |
-| 1 | llama.cpp | 1314 (1248-1326) | 53.8 (53.0-53.9) | 128 (128-128) |
-| 2 | lunatic-local | 455 (444-457) | 30.6 (27.5-33.8) | 128 (128-128) |
-| 2 | llama.cpp | 746 (718-860) | 30.3 (27.7-30.6) | 128 (128-128) |
-| 3 | lunatic-local | 345 (345-346) | 25.4 (18.9-26.1) | 128 (128-128) |
-| 3 | llama.cpp | 503 (475-589) | 21.4 (21.0-25.2) | 128 (128-128) |
-| 4 | lunatic-local | 279 (278-279) | 21.3 (21.0-21.4) | 128 (128-128) |
-| 4 | llama.cpp | 542 (484-558) | 23.4 (19.9-23.8) | 128 (128-128) |
+| 1 | lunatic-local | 1908 (1897-1921) | 66.6 (66.6-68.0) | 128 (128-128) |
+| 1 | llama.cpp | 1311 (1304-1318) | 53.1 (52.5-53.9) | 128 (128-128) |
+| 2 | lunatic-local | 1318 (1306-1319) | 46.8 (46.1-46.9) | 128 (128-128) |
+| 2 | llama.cpp | 913 (906-915) | 38.3 (37.3-38.3) | 128 (128-128) |
+| 3 | lunatic-local | 993 (993-996) | 35.6 (35.0-35.8) | 128 (128-128) |
+| 3 | llama.cpp | 691 (687-697) | 29.0 (28.8-29.0) | 128 (128-128) |
+| 4 | lunatic-local | 807 (804-810) | 29.4 (29.4-29.5) | 128 (128-128) |
+| 4 | llama.cpp | 561 (560-562) | 23.9 (23.9-24.1) | 128 (128-128) |
 
 These are measured figures, not estimates.
 
-- Machine: Apple M4 Max, 64 GB, macOS 26.7, measured on 2026-12-25.
-- `lunatic-local` 0.7.0 at commit 350ac58, release build with `--features metal`, started with `serve --ctx 4096` and `LUNATIC_DORY_LOOPS=K`.
+- Machine: Apple M4 Max (40-core GPU), 64 GB, macOS 26.7, High Power mode on a 94 W charger, measured on 2026-12-25.
+- `lunatic-local` 0.7.0 at commit 44172ec in `bf16`, release build with `--features metal`, started with `serve --ctx 4096` and `LUNATIC_DORY_LOOPS=K`.
 - llama.cpp: NVIDIA's fork at commit c7a2009, started with the settings in `tools/dory2_reference/README.md` plus `--cache-type-k f16 --cache-type-v f16 --flash-attn on`, `--ctx-size 4096`, `-b 512 -ub 512`, `--override-kv` for the loop count and `per_loop` cache mode, and `"cache_prompt": false` in each request.
 - Prompt: the 900 token ids of the `chat_long_loops1` case in `crates/model/tests/fixtures/dory2_llama_parity.json`, sent as a token-id array to `/v1/completions` on both engines. Generation: up to 128 new tokens, temperature 0, streamed.
 - Runs: for each loop count the engines alternated run by run (lunatic-local, llama.cpp, three times), with one server process alive at a time and a fresh process for every run. Each process received one 4-token warm-up request with a different prompt before the measured request, so the measured prompt started with no cached prefix.
 - Prefill tokens/s is 900 divided by the time from sending the request to the first streamed token. That time includes request handling and the first decode step. Decode tokens/s is the generated tokens minus one, divided by the time from the first to the last streamed token. Both are measured by the client the same way for both engines.
-- llama.cpp's own reported prompt and generation speeds agree with the client-side figures to within 1.2% for prefill and 0.02% for decode.
-- Load averages (1 minute) read immediately before each run: 3.5 to 5.9. Other work on the machine was not controlled beyond that, and the spread within some cells (for example decode at 2 and 3 loops) reflects it.
-- Reproduce with `tools/dory2_reference/bench.py`.
+- llama.cpp's own reported prompt and generation speeds agree with the client-side figures to within 0.8% for prefill and 0.2% for decode.
+- GPU clock: a run counts if the GPU averaged at least 1500 MHz over the measured request, sampled every 0.25 s (full clock 1578 MHz). The rule is the same for both engines. macOS lowered the clock in 10 of 34 runs (4 of `lunatic-local`, 6 of llama.cpp), to averages of 804 to 1480 MHz; those runs were repeated afterwards, outside the alternation. The 24 runs in the table averaged 1560 to 1578 MHz.
+- Load averages (1 minute) read immediately before each run: 2.7 to 19.7. Other work on the machine was not controlled. Runs were 75 to 90 seconds apart.
+- Reproduce with `tools/dory2_reference/bench.py`, which waits while the load average is above 6; that limit was lifted for these runs. It does not record the GPU clock.
 
 **Apple M4, 16 GB, macOS 26.6** (same prompt, method and `bench.py` settings, `lunatic-local` only, three runs per cell; spread under 1.5% in every cell; measured with zero-staging `device bfloat × device half` Metal 4 `MPP` prefill, register-resident DeltaProduct recurrence, recorded decode graph, exact `ReLU²` column-sparse `ffn_down`, `BurstEdit` `M <= 8` verification and `--quant`):
 
@@ -122,10 +123,45 @@ These are measured figures, not estimates.
 | 3 | `--quant q4_1` (`3.19 GiB`) | 237 (237-237) | 23.5 (23.4-23.8) | 3.80 s |
 | 4 | `--quant q4_1` (`3.19 GiB`) | 191 (191-191) | 19.2 (19.1-19.7) | 4.70 s |
 
-(The M4 Max table above was measured at commit `350ac58` before those kernel changes.) With OpenAI `"prediction"` (`BurstEdit`) on a 220-token Python refactor at 2 loops, lossless `bf16` reaches **`50.5 tok/s`** warm (`41.9 tok/s` cold including prefill) on the same 16 GB M4.
+With OpenAI `"prediction"` (`BurstEdit`) on a 220-token Python refactor at 2 loops, lossless `bf16` reaches **`50.5 tok/s`** warm (`41.9 tok/s` cold including prefill) on the same 16 GB M4.
 
 ### Benchmarking on Apple M5 / M5 Pro / M5 Max (`Apple10+` Neural Accelerators)
 
 On M5 (`has_nax == true`), two additional hardware paths activate automatically:
 1. **`bf16` direct NAX DMA (`OP 13`):** `mpp::tensor_ops::matmul2d` streams `device bfloat` weights × `device half` activations directly into the per-core Neural Accelerators with zero shared-memory staging or K-loop barriers (compare default vs `LUNATIC_ENABLE_NAX=0`).
 2. **`--quant q8_0` `W8A8` INT8 NAX prefill (`OP 16 + OP 17`, startup banner `q8_0+w8a8`):** quantizes prefill activations per 32-element block and runs `int8_t × int8_t -> int32_t` `matmul2d` (~2× FP16/BF16 throughput on M5 NAX; compare default vs `LUNATIC_DORY_W8A8=0`).
+
+### Linux: AMD Radeon 890M (RDNA 3.5 Vulkan, `amd-rdna-apu` / `amd-rdna-dgpu`)
+
+The same BF16 GGUF and server flags run on Linux Vulkan with 32-lane subgroups: the engine's private
+Metal kernels have a GLSL mirror (`crates/vk/shaders/dory2.comp`) prebuilt per op, weight format
+(`bf16`, `--quant q8_0`, `--quant q4_1`) and tile shape by `crates/kernels/build.rs`. Prefill uses
+`GL_KHR_cooperative_matrix` 16x16x16 f16 WMMA tiles over `f16vec2` shared memory (`BM=64, BN=128,
+WG=256`, zero-transpose `ColumnMajor` WMMA for `ffn_down`, packed `f16vec2` unpack and `packHalf2x16`
+epilogue); `M = 2..8` (`BurstEdit` verify and short tails) uses a streaming K-major batched GEMV
+instead of `64×16` tiles to avoid cache-line thrashing on quantized weights; decode uses vectorized
+`uvec4`/`uvec2` branch-free GEMVs with `HOST_CACHED` `alloc_readback` logits (streaming at 95–97% of
+the APU's ~83 GB/s DRAM ceiling). Measured on a Ryzen AI 9 HX 370 (60 GiB, `--ctx 4096`, temperature 0,
+HTTP `/v1/chat/completions`):
+
+| Precision | Loops | Decode | Prefill (3,655-token prompt) | `BurstEdit` (`"prediction"`, K=2) |
+| :--- | ---: | ---: | ---: | ---: |
+| `bf16` (startup `2.1 s`) | 1 / 2 / 4 | `13.6` / `9.3` / `6.5 tok/s` | `673` / `476` / `290 tok/s` (`5.4` / `7.7` / `12.6 s`) | `47.1 tok/s` |
+| `--quant q8_0` (startup `4.2 s`) | 1 / 2 / 4 | `22.8` / `16.3` / `11.0 tok/s` | `801` / `543` / `331 tok/s` (`4.6` / `6.7` / `11.1 s`) | `68.9 tok/s` |
+| `--quant q4_1` | 1 / 2 / 4 | `35.1` / `25.6` / `16.5 tok/s` | `861` / `571` / `353 tok/s` (`4.3` / `6.4` / `10.4 s`) | `78.4 tok/s` |
+
+Against NVIDIA's llama.cpp fork on Vulkan (same machine, 900-token fixture prompt, 128 streamed tokens,
+`tools/dory2_reference/bench.py`, three runs per cell, spread under 1%): lunatic-local prefills
+**`3.2–3.3×` faster** (`785` / `535` / `328` vs `238` / `164` / `102 tok/s` at 1 / 2 / 4 loops — also
+`~1.5×` faster than the 16 GB Apple M4 recipe above) and decodes **`1.37–1.38×` faster** (`13.3` / `9.4`
+/ `5.9` vs `9.7` / `6.8` / `4.3 tok/s`); a 128-token request at 2 loops takes `15.2 s` against `24.1 s`.
+
+`num_loops` is set per request (top-level or `vllm_xargs.num_loops`, 1-4; out of range is HTTP 400).
+A second turn on the same conversation reuses the prefix (`cached_tokens=3658`, `1.3 s`).
+
+Correctness: the Vulkan engine reproduces NVIDIA's llama.cpp fixtures (`tests/fixtures/dory2_llama_parity.json`)
+`576/576` teacher-forced tokens at 1-4 loops with a worst |logprob| error of `0.019`, the same order as
+the f32 CPU reference's; run `DORY2_GGUF=<gguf> cargo test --release --locked -p model --test dory2_real dory2_gpu_matches_llama -- --ignored --nocapture`.
+`DORY2_NO_WMMA=1` selects the scalar f32 prefill GEMM (`1.1 TFLOPS`) for A/B. Multi-token batches submit
+in pieces of 128 GPU commands (`DORY2_SUBMIT_ITEMS=<n|0>` overrides) to stay well below the amdgpu
+`lockup_timeout` default of 2000 ms.

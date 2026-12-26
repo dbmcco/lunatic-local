@@ -35,10 +35,12 @@ fn usage() -> ! {
   lunatic-local catalog [--hardware <id>] [--type llm|asr|tts] [--model <name>] [--all-quants] [--json]
   lunatic-local serve <model.gguf | ckpt_dir> [--host <ip>] [--port N] [--ctx N] [--slots N] [--reasoning-effort <level>] ...
   lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--task transcribe|translate] [--mode verbatim|clean] [--quant q4_1|...] [--device N|cpu]
-  lunatic-local transcribe <asr_model_dir> --diarizer <diar_dir> <audio> [--response-format text|verbose_json|diarized_json]
-  lunatic-local diarize <diar_dir> <audio> [--format rttm|json] [--threshold 0.5] [--min-speaker-s 5] [--probs-out file.npy]
+  lunatic-local transcribe <asr_model_dir> --diarizer <diar_dir> [--speaker-model <spk_dir>] <audio> [--response-format text|verbose_json|diarized_json]
+  lunatic-local diarize <diar_dir> <audio> [--format rttm|json] [--threshold 0.5] [--min-speaker-s 5] [--probs-out file.npy] [--speaker-model <spk_dir> --accept-threshold <F> --margin <F> --min-speech-ms <MS> --candidates <file.json> --identify-speakers] [--return-speaker-embeddings]
+  lunatic-local embed-voice <spk_dir> <audio> [--vad-model <path>] [--json]
+  lunatic-local identify-voice <spk_dir> <audio> --candidates <file.json> [--threshold <F>] [--margin <F>] [--min-speech-ms <MS>] [--vad-model <path>] [--json]
   lunatic-local speak <tts_model_dir> [<text>] [--out out.wav] [--voice <name>] [--ref-audio <wav>] [--lang auto|english|...] [--quant q8_0|f16] [--seed N] [--stdin-jsonl]
-  lunatic-local info <model.gguf | nemochonk_dir> [--ctx N] [--slots N] [--tp 1|2|4]
+  lunatic-local info <model.gguf | nemochonk_dir | neutrino_dir> [--ctx N] [--slots N] [--tp 1|2|4]
   lunatic-local sidecar build <model.gguf> [--align N]
   lunatic-local bench <model.gguf> [--iters N]
   lunatic-local quickstart
@@ -71,6 +73,24 @@ fn check_diarizer(asr_dir: &Path, info: Option<&lunatic_asr::ModelInfo>, diar_di
     }
 }
 
+/// Exit 2 with the reason when `--speaker-model <spk_dir>` cannot be used where it was passed.
+#[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
+fn check_speaker_model(diarizer: Option<&str>, speaker_dir: &Path) {
+    let refusal = if diarizer.is_none() {
+        Some("--speaker-model needs --diarizer: Voice ID attributes diarised speakers".to_string())
+    } else {
+        match lunatic_asr::inspect_speaker_model(speaker_dir) {
+            Ok(Some(_)) => None,
+            Ok(None) => Some(format!("{} is not an ecapa_tdnn_speaker checkpoint", speaker_dir.display())),
+            Err(e) => Some(format!("{}: {e:#}", speaker_dir.display())),
+        }
+    };
+    if let Some(msg) = refusal {
+        eprintln!("{msg}");
+        std::process::exit(2);
+    }
+}
+
 fn tokio_main(
     addr: std::net::SocketAddr,
     default_effort: Option<String>,
@@ -81,17 +101,31 @@ fn tokio_main(
     rt.block_on(serve::http::serve_with_opts(engine, addr, default_effort, default_temperature))
 }
 
-/// The `info` report for a Dory 2 GGUF: shape, the loop settings `serve`
+/// The `info` report for a Dory 2 model: shape, the loop settings `serve`
 /// would use (`Dory2LoopSettings`, which the engine reads too) and the memory
-/// estimate (`dory2_memory_bytes`) for this context length.
-fn dory2_info(name: &str, cfg: &model::dory2::Dory2Config, ctx: usize, lookup: &dyn Fn(&str) -> Option<String>) -> Result<String> {
+/// estimate (`dory2_memory_bytes`) for this context length. `weights_bytes`
+/// is the weight figure of a HF checkpoint directory, which keeps its own
+/// formats, in place of the engine's BF16 copies.
+fn dory2_info(
+    name: &str,
+    cfg: &model::dory2::Dory2Config,
+    ctx: usize,
+    weights_bytes: Option<u64>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<String> {
     use model::dory2::{Dory2LayerKind::*, Dory2Quant};
     let model::dory2::Dory2LoopSettings { loops, max_loops, kv_mode } =
         model::dory2::Dory2LoopSettings::from_lookup(cfg.max_loops, lookup)?;
     let quant = Dory2Quant::from_lookup(lookup)?;
     let kv_mode = kv_mode.name();
     let count = |k| cfg.layers.iter().filter(|l| **l == k).count();
-    let bytes = model::dory2::dory2_memory_bytes_quant(cfg, ctx, max_loops, quant);
+    let bytes = match weights_bytes {
+        None => model::dory2::dory2_memory_bytes_quant(cfg, ctx, max_loops, quant),
+        // A HF checkpoint's weights replace the engine's BF16 weight term.
+        Some(w) => {
+            model::dory2::dory2_memory_bytes(cfg, ctx, max_loops) - model::dory2::dory2_weight_bytes(cfg) + w
+        }
+    };
     let gib = bytes as f64 / (1u64 << 30) as f64;
     let q_note = if quant == Dory2Quant::Bf16 { String::new() } else { format!(", quant {}", quant.name()) };
     let mut out = format!(
@@ -103,9 +137,16 @@ fn dory2_info(name: &str, cfg: &model::dory2::Dory2Config, ctx: usize, lookup: &
         cfg.n_embd,
     );
     out += &format!(
-        "\n  loops {loops} (default), max loops {max_loops}, cache mode {kv_mode}{q_note}\n  ctx {ctx} x 1 slot (model limit {})\n  memory  {gib:6.2} GiB ({bytes} bytes, weights + state + scratch)\n",
+        "\n  loops {loops} (default), max loops {max_loops}, cache mode {kv_mode}{q_note}\n  ctx {ctx} x 1 slot (model limit {})\n",
         cfg.n_ctx_train,
     );
+    if let Some(w) = weights_bytes {
+        // The HF cache pair the budget priced: `--bf16` / `--quant bf16` or
+        // `LUNATIC_HF_BF16=1` selects the BF16 copy.
+        let hf = if lookup("LUNATIC_HF_BF16").as_deref() == Some("1") { "BF16" } else { "NVFP4 mixed" };
+        out += &format!("  weights {:6.2} GiB (HF, {hf})\n", w as f64 / (1u64 << 30) as f64);
+    }
+    out += &format!("  memory  {gib:6.2} GiB ({bytes} bytes, weights + state + scratch)\n");
     Ok(out)
 }
 
@@ -243,6 +284,61 @@ fn main() -> Result<()> {
         Some("info") => {
             let model = Path::new(positional.get(1).context("model path required")?);
             if model.is_dir() {
+                #[cfg(all(target_os = "macos", feature = "vulkan"))]
+                if model.join("neutrino-2-mac.weights").is_file() {
+                    let ctx = flag("--ctx", 32_768) as usize;
+                    anyhow::ensure!(flag("--slots", 1) == 1 && flag("--tp", 1) == 1,
+                        "Neutrino-2 requires one Metal GPU and one slot");
+                    let draft = if !no_draft && flag_opt("--n-draft") != Some(0) {
+                        if let Some(path) = flag_str("--draft") {
+                            anyhow::ensure!(
+                                Path::new(&path).is_file(),
+                                "Neutrino-2 draft file not found: {path}"
+                            );
+                            true
+                        } else {
+                            model.join(model::neutrino::DRAFT_FILE).is_file()
+                        }
+                    } else {
+                        false
+                    };
+                    let bytes = model::neutrino::metal::working_set(ctx, draft, false)?;
+                    let fused = model::neutrino::metal::working_set(ctx, draft, true)?;
+                    let mode = if draft { "EAGLE3" } else { "plain" };
+                    let directory = model::neutrino::open(&model.join("neutrino-2-mac.weights"))?;
+                    println!("Neutrino-2 Metal (Powered by Neutrino, Fermion Research)");
+                    println!("FV51MAC1, {} tensors, {mode}, FP16 KV, {ctx} context", directory.len());
+                    println!(
+                        "Estimated GPU working set with scratch: {} MiB ({} MiB fused)",
+                        bytes >> 20,
+                        fused >> 20
+                    );
+                    return Ok(());
+                }
+                if model::dory2_hf::is_dory2_hf_dir(model) {
+                    let ctx = flag("--ctx", 8192) as usize;
+                    let slots = flag("--slots", 1) as usize;
+                    anyhow::ensure!(slots == 1, "Dory 2 supports only 1 slot (got --slots {slots})");
+                    let quant_cli = flag_str("--quant");
+                    // `--bf16` (or `--quant bf16`) prices the BF16 cache pair, as `serve` picks it.
+                    let hf_bf16 = bf16 || quant_cli.as_deref() == Some("bf16");
+                    let budget = model::dory2_hf::estimate_dory2_hf_budget(model, ctx, hf_bf16)?;
+                    let cfg = model::dory2_hf::hf_config(model)?;
+                    let lookup = |k: &str| {
+                        if k == "LUNATIC_DORY_QUANT" && quant_cli.is_some() {
+                            quant_cli.clone()
+                        } else if k == "LUNATIC_HF_BF16" && hf_bf16 {
+                            Some("1".to_string())
+                        } else {
+                            std::env::var(k).ok()
+                        }
+                    };
+                    print!(
+                        "{}",
+                        dory2_info(&model.display().to_string(), &cfg, ctx, Some(budget.weights_bytes), &lookup)?
+                    );
+                    return Ok(());
+                }
                 if model::nemochonk_config::NemoChonkConfig::is_nemochonk_dir(model) {
                     let cfg = model::nemochonk_config::NemoChonkConfig::from_dir(model)?;
                     let ctx = flag("--ctx", 131_072) as usize;
@@ -489,7 +585,7 @@ fn main() -> Result<()> {
                         std::env::var(k).ok()
                     }
                 };
-                print!("{}", dory2_info(&model.display().to_string(), &cfg, ctx, &lookup)?);
+                print!("{}", dory2_info(&model.display().to_string(), &cfg, ctx, None, &lookup)?);
                 return Ok(());
             }
             let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35");
@@ -715,6 +811,7 @@ fn main() -> Result<()> {
                 }
             }
             let diarizer_dir = flag_str("--diarizer");
+            let speaker_model_dir = flag_str("--speaker-model");
             #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
             {
                 let quant_opt = flag_str("--quant");
@@ -722,6 +819,9 @@ fn main() -> Result<()> {
                 let info = lunatic_asr::inspect_model(model_path)?;
                 if let Some(d) = &diarizer_dir {
                     check_diarizer(model_path, info.as_ref(), Path::new(d), device.as_deref());
+                }
+                if let Some(d) = &speaker_model_dir {
+                    check_speaker_model(diarizer_dir.as_deref(), Path::new(d));
                 }
                 if let Some(info) = info {
                     let mode = flag_str("--mode").unwrap_or_else(|| "verbatim".into());
@@ -750,13 +850,21 @@ fn main() -> Result<()> {
                         default_whisper_filter: whisper_filter,
                     };
                     let engine = lunatic_local::asr::load_engine(model_path, quant_opt.as_deref(), device.as_deref())?;
+                    let speaker = match &speaker_model_dir {
+                        Some(d) => Some(std::sync::Arc::new(lunatic_asr::voice_id::load_speaker_engine(Path::new(d), device.as_deref())?)),
+                        None => None,
+                    };
                     let name = served_model_name.unwrap_or(info.name);
                     let diar = lunatic_local::asr_http::load_diar_slot(diarizer_dir.as_deref().map(Path::new), diar_device)?;
-                    return lunatic_local::asr_http::serve_asr_http(bind_addr, name, engine, diar, vad_cfg, mode, max_tokens);
+                    return lunatic_local::asr_http::serve_asr_http(bind_addr, name, engine, diar, speaker, vad_cfg, mode, max_tokens);
                 }
             }
             if diarizer_dir.is_some() {
                 eprintln!("--diarizer needs an ASR checkpoint directory (Cohere Transcribe 2.0 or Nemotron 3.5 ASR)");
+                std::process::exit(2);
+            }
+            if speaker_model_dir.is_some() {
+                eprintln!("--speaker-model needs an ASR checkpoint directory with --diarizer (use `serve <spk_dir>` for standalone Voice ID)");
                 std::process::exit(2);
             }
             #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
@@ -778,6 +886,19 @@ fn main() -> Result<()> {
                     };
                     let name = served_model_name.unwrap_or(info.name);
                     return lunatic_local::tts_http::serve_tts_http(bind_addr, name, engine);
+                }
+            }
+            #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
+            {
+                if let Some(info) = lunatic_asr::inspect_speaker_model(model_path)? {
+                    serve::http::watch_proxy_parent()?;
+                    let engine = lunatic_asr::voice_id::load_speaker_engine(model_path, flag_str("--device").as_deref())?;
+                    let vad = match flag_str("--vad-model") {
+                        Some(p) => Some(lunatic_asr::SileroVad::load(Path::new(&p))?),
+                        None => None,
+                    };
+                    let name = served_model_name.unwrap_or(info.name);
+                    return lunatic_local::voice_http::serve_voice_http(bind_addr, name, engine, vad);
                 }
             }
             let default_effort = flag_str("--reasoning-effort");
@@ -828,6 +949,18 @@ fn main() -> Result<()> {
             let slots_cli = flag_opt("--slots")
                 .or_else(|| std::env::var("LUNATIC_SLOTS").ok().and_then(|s| s.parse::<u64>().ok()))
                 .unwrap_or(1);
+            if model_path.join("neutrino-2-mac.weights").is_file() {
+                anyhow::ensure!(cfg!(all(target_os = "macos", feature = "vulkan")),
+                    "Neutrino-2 Mac weights require the Metal backend");
+                anyhow::ensure!(slots_cli == 1 && !kv_fp8 && !kv_q8 && !kv_bf16 && !bf16,
+                    "Neutrino-2 supports one slot and FP16 KV");
+                anyhow::ensure!(
+                    (1..=131_072).contains(&ctx),
+                    "invalid Neutrino-2 context {ctx}"
+                );
+                anyhow::ensure!(n_draft_opt.unwrap_or(0) == 0 || no_draft,
+                    "Neutrino-2 chooses draft length automatically. Use --draft FILE or --no-draft");
+            }
             serve::http::watch_proxy_parent()?;
             let mut engine = {
                 #[cfg(feature = "cuda")]
@@ -964,6 +1097,20 @@ fn main() -> Result<()> {
             let whisper_filter = lunatic_local::asr::parse_whisper_filter_options(&args)?;
             let diarizer_dir = flag_str("--diarizer");
             let response_format = flag_str("--response-format");
+            let speaker_model_dir = flag_str("--speaker-model");
+            let identify_speakers = args.iter().any(|a| a == "--identify-speakers");
+            let return_speaker_embeddings = args.iter().any(|a| a == "--return-speaker-embeddings");
+            let candidates_path = flag_str("--candidates");
+            let accept_threshold = flag_str("--threshold");
+            let ambiguity_margin = flag_str("--margin");
+            let min_speech_ms = flag_str("--min-speech-ms");
+            let has_overrides =
+                accept_threshold.is_some() || ambiguity_margin.is_some() || min_speech_ms.is_some();
+            let voice_flags = speaker_model_dir.is_some()
+                || identify_speakers
+                || return_speaker_embeddings
+                || candidates_path.is_some()
+                || has_overrides;
             let model_info = lunatic_asr::inspect_model(model_dir)?;
             if let Some(d) = &diarizer_dir {
                 check_diarizer(model_dir, model_info.as_ref(), Path::new(d), device.as_deref());
@@ -982,6 +1129,48 @@ fn main() -> Result<()> {
             } else if let Some(f) = response_format.as_deref().filter(|f| *f != "text") {
                 eprintln!("--response-format {f} needs --diarizer");
                 std::process::exit(2);
+            }
+            let mut voice: Option<lunatic_local::diar::DiarVoiceId> = None;
+            if voice_flags {
+                let refuse = |msg: &str| -> ! {
+                    eprintln!("{msg}");
+                    std::process::exit(2)
+                };
+                let Some(dir) = speaker_model_dir.as_deref() else {
+                    refuse("--speaker-model <spk_dir> is required for Voice ID options");
+                };
+                if stdin_jsonl {
+                    refuse("Voice ID options do not work with --stdin-jsonl");
+                }
+                if diarizer_dir.is_none() {
+                    refuse("Voice ID options need --diarizer");
+                }
+                if !identify_speakers && !return_speaker_embeddings {
+                    refuse("--speaker-model needs --identify-speakers or --return-speaker-embeddings");
+                }
+                if candidates_path.is_some() && !identify_speakers {
+                    refuse("--candidates requires --identify-speakers");
+                }
+                if has_overrides && !identify_speakers {
+                    refuse("--threshold, --margin and --min-speech-ms require --identify-speakers");
+                }
+                if identify_speakers && candidates_path.is_none() {
+                    refuse("--identify-speakers requires --candidates <file.json>");
+                }
+                if !matches!(response_format.as_deref(), Some("diarized_json" | "verbose_json")) {
+                    refuse("Voice ID options need --response-format diarized_json or verbose_json");
+                }
+                check_speaker_model(diarizer_dir.as_deref(), Path::new(dir));
+                let voice_args = lunatic_local::diar::DiarVoiceIdArgs {
+                    speaker_model: Some(dir),
+                    candidates: candidates_path.as_deref(),
+                    identify_speakers,
+                    return_speaker_embeddings,
+                    accept_threshold: accept_threshold.as_deref(),
+                    ambiguity_margin: ambiguity_margin.as_deref(),
+                    min_speech_ms: min_speech_ms.as_deref(),
+                };
+                voice = Some(lunatic_local::diar::load_voice_id(&voice_args, Path::new(dir))?);
             }
             let diar_device = match lunatic_local::asr::parse_device_arg(device.as_deref())? {
                 lunatic_local::asr::AsrDeviceArg::Gpu(n) => Some(n),
@@ -1043,8 +1232,25 @@ fn main() -> Result<()> {
                     let r = lunatic_local::asr_http::run_diar(&mut diar, &pcm)?;
                     eprintln!("{}", lunatic_local::diar::timing_line(&r));
                     let l = lunatic_local::diar_format::label_words(&text, &tm, &r);
+                    let attr = match &voice {
+                        Some(v) => Some(
+                            lunatic_asr::voice_id::attribute_diarized_speakers(
+                                &pcm,
+                                &r,
+                                &v.engine,
+                                v.candidates.as_deref(),
+                                v.operating_point.as_ref(),
+                                v.return_speaker_embeddings,
+                            )
+                            .map_err(|e| anyhow::anyhow!("{e}"))?,
+                        ),
+                        None => None,
+                    };
                     match response_format.as_deref().unwrap_or("text") {
-                        "diarized_json" => println!("{}", lunatic_local::diar_format::format_diarized_json(&text, &tm, &l)),
+                        "diarized_json" => println!(
+                            "{}",
+                            lunatic_local::diar_format::format_diarized_json_with_voice_id(&text, &tm, &l, attr.as_ref())
+                        ),
                         "verbose_json" => {
                             let leading_space_words = matches!(
                                 std::env::var("LUNATIC_ASR_LEADING_SPACE_WORDS").ok().as_deref(),
@@ -1052,8 +1258,8 @@ fn main() -> Result<()> {
                             );
                             println!(
                                 "{}",
-                                lunatic_local::diar_format::format_verbose_json_diarized(
-                                    &text, &tm, lang.as_deref(), task, leading_space_words, &l
+                                lunatic_local::diar_format::format_verbose_json_diarized_with_voice_id(
+                                    &text, &tm, lang.as_deref(), task, leading_space_words, &l, attr.as_ref()
                                 )
                             );
                         }
@@ -1069,11 +1275,38 @@ fn main() -> Result<()> {
             let model_dir = Path::new(positional.get(1).context("diarizer model directory required")?);
             let audio = Path::new(positional.get(2).context("audio path required")?);
             let format = flag_str("--format").unwrap_or_else(|| "rttm".into());
+            let threshold = flag_str("--threshold");
+            let min_speaker_s = flag_str("--min-speaker-s");
+            let speaker_model = flag_str("--speaker-model");
+            let candidates = flag_str("--candidates");
+            let accept_threshold = flag_str("--accept-threshold");
+            let ambiguity_margin = flag_str("--margin");
+            let min_speech_ms = flag_str("--min-speech-ms");
+            let identify_speakers = args.iter().any(|a| a == "--identify-speakers");
+            let return_speaker_embeddings = args.iter().any(|a| a == "--return-speaker-embeddings");
+            let voice_flags = speaker_model.is_some()
+                || identify_speakers
+                || return_speaker_embeddings
+                || candidates.is_some()
+                || accept_threshold.is_some()
+                || ambiguity_margin.is_some()
+                || min_speech_ms.is_some();
+            let voice_args = lunatic_local::diar::DiarVoiceIdArgs {
+                speaker_model: speaker_model.as_deref(),
+                candidates: candidates.as_deref(),
+                identify_speakers,
+                return_speaker_embeddings,
+                accept_threshold: accept_threshold.as_deref(),
+                ambiguity_margin: ambiguity_margin.as_deref(),
+                min_speech_ms: min_speech_ms.as_deref(),
+            };
+            let voice = voice_flags.then_some(&voice_args);
             let opts = lunatic_local::diar::check_args(
                 model_dir,
                 &format,
-                flag_str("--threshold").as_deref(),
-                flag_str("--min-speaker-s").as_deref(),
+                threshold.as_deref(),
+                min_speaker_s.as_deref(),
+                voice,
             )
             .unwrap_or_else(|msg| {
                 eprintln!("{msg}");
@@ -1084,12 +1317,97 @@ fn main() -> Result<()> {
                 std::process::exit(2)
             });
             let probs_out = flag_str("--probs-out");
-            lunatic_local::diar::run(model_dir, audio, &format, &opts, probs_out.as_deref().map(Path::new), device)?;
+            lunatic_local::diar::run(model_dir, audio, &format, &opts, probs_out.as_deref().map(Path::new), device, voice)?;
         }
         #[cfg(not(any(feature = "cuda", feature = "vulkan")))]
         Some("diarize") => {
             eprintln!("diarize needs Apple Silicon Metal, AMD RDNA/Intel Arc Vulkan or NVIDIA CUDA");
             std::process::exit(2);
+        }
+        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
+        Some("embed-voice") => {
+            let model_dir = Path::new(positional.get(1).context("speaker model directory required")?);
+            let audio = Path::new(positional.get(2).context("audio path required")?);
+            let engine = lunatic_asr::voice_id::load_speaker_engine(model_dir, flag_str("--device").as_deref())?;
+            let vad = match flag_str("--vad-model") {
+                Some(p) => Some(lunatic_asr::SileroVad::load(Path::new(&p))?),
+                None => None,
+            };
+            let (pcm, _) = model::cohere_audio::load_wav_16k_mono(audio)?;
+            let emb = engine
+                .embed_pcm(&pcm, lunatic_asr::SAMPLE_RATE, vad.as_ref())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let min_speech_ms = lunatic_asr::voice_id::MIN_EMBED_SPEECH_MS;
+            if emb.speech_ms < min_speech_ms {
+                anyhow::bail!(
+                    "insufficient_speech: audio contains {} ms of speech; at least {min_speech_ms} ms is required to embed",
+                    emb.speech_ms
+                );
+            }
+            if args.iter().any(|a| a == "--json") {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "object": "audio.embedding",
+                        "model_key": emb.model_key,
+                        "dimension": emb.dimension,
+                        "embedding": emb.vector,
+                        "duration_ms": emb.duration_ms,
+                        "speech_ms": emb.speech_ms,
+                    })
+                );
+            } else {
+                println!(
+                    "{} dim={} duration_ms={} speech_ms={}",
+                    emb.model_key, emb.dimension, emb.duration_ms, emb.speech_ms
+                );
+                println!("{}", serde_json::to_string(&emb.vector)?);
+            }
+        }
+        #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
+        Some("identify-voice") => {
+            let model_dir = Path::new(positional.get(1).context("speaker model directory required")?);
+            let audio = Path::new(positional.get(2).context("audio path required")?);
+            let candidates_path = flag_str("--candidates").context("--candidates <file.json> is required")?;
+            let engine = lunatic_asr::voice_id::load_speaker_engine(model_dir, flag_str("--device").as_deref())?;
+            let info = engine.info().clone();
+            let overrides = lunatic_local::voice_http::parse_match_overrides(
+                flag_str("--threshold").as_deref(),
+                flag_str("--margin").as_deref(),
+                flag_str("--min-speech-ms").as_deref(),
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let op = lunatic_asr::voice_id::resolve_operating_point(info.operating_point.as_ref(), &overrides)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let raw = std::fs::read_to_string(&candidates_path)
+                .with_context(|| format!("read {candidates_path}"))?;
+            let candidates = lunatic_asr::voice_id::validate_candidates_json(&raw, &info.model_key, info.dimension)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let vad = match flag_str("--vad-model") {
+                Some(p) => Some(lunatic_asr::SileroVad::load(Path::new(&p))?),
+                None => None,
+            };
+            let (pcm, _) = model::cohere_audio::load_wav_16k_mono(audio)?;
+            let emb = engine
+                .embed_pcm(&pcm, lunatic_asr::SAMPLE_RATE, vad.as_ref())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            let result = lunatic_asr::SpeakerRecognizer::match_embedding(&emb, &candidates, &op)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if args.iter().any(|a| a == "--json") {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": result.outcome.as_str(),
+                        "voiceprint_id": result.voiceprint_id,
+                        "name": result.name,
+                        "speech_ms": result.speech_ms,
+                    })
+                );
+            } else {
+                let id = result.voiceprint_id.as_deref().map(|v| format!(" voiceprint_id={v}")).unwrap_or_default();
+                let name = result.name.as_deref().map(|v| format!(" name={v}")).unwrap_or_default();
+                println!("{} speech_ms={}{id}{name}", result.outcome.as_str(), result.speech_ms);
+            }
         }
         #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
         Some("speak") => {
@@ -1219,26 +1537,46 @@ mod tests {
         let cfg_read = model::dory2::Dory2Config::from_gguf(&g).unwrap();
         assert_eq!(cfg_read.layers.len(), cfg.layers.len());
         let none = |_: &str| None;
-        let text = dory2_info("toy", &cfg_read, 4096, &none).unwrap();
+        let text = dory2_info("toy", &cfg_read, 4096, None, &none).unwrap();
         let want = model::dory2::dory2_memory_bytes(&cfg_read, 4096, 4);
         assert!(text.contains("loops 2 (default), max loops 4, cache mode per_loop"), "{text}");
         assert!(text.contains(&format!("({want} bytes")), "{text}");
         assert!(text.contains("ctx 4096 x 1 slot"), "{text}");
+        assert!(!text.contains("(HF"), "{text}");
         let env = |k: &str| match k {
             "LUNATIC_DORY_LOOPS" => Some("3".to_string()),
             "LUNATIC_DORY_MAX_LOOPS" => Some("3".to_string()),
             _ => None,
         };
-        let text = dory2_info("toy", &cfg_read, 4096, &env).unwrap();
+        let text = dory2_info("toy", &cfg_read, 4096, None, &env).unwrap();
         let want = model::dory2::dory2_memory_bytes(&cfg_read, 4096, 3);
         assert!(text.contains("loops 3 (default), max loops 3"), "{text}");
         assert!(text.contains(&format!("({want} bytes")), "{text}");
         let bad = |k: &str| (k == "LUNATIC_DORY_KV_MODE").then(|| "last_loop".to_string());
         // The same refusal `serve` gives at load.
-        let err = dory2_info("toy", &cfg_read, 4096, &bad).unwrap_err();
+        let err = dory2_info("toy", &cfg_read, 4096, None, &bad).unwrap_err();
         assert!(err.to_string().contains(model::dory2::DORY2_LAST_LOOP_UNSUPPORTED), "{err}");
         let too_many = |k: &str| (k == "LUNATIC_DORY_LOOPS").then(|| "5".to_string());
-        assert!(dory2_info("toy", &cfg_read, 4096, &too_many).is_err());
+        assert!(dory2_info("toy", &cfg_read, 4096, None, &too_many).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn dory2_info_reports_weights_from_the_hf_dir() {
+        let dir = std::env::temp_dir().join(format!("dory2-info-hf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("toy.gguf");
+        model::dory2::write_toy_dory2_gguf(&path, &model::dory2::Dory2ToyOpts { seed: 1, logit_bias: None }).unwrap();
+        let g = gguf::Gguf::open(&path).unwrap();
+        let cfg = model::dory2::Dory2Config::from_gguf(&g).unwrap();
+        let none = |_: &str| None;
+        let text = dory2_info("toy", &cfg, 4096, Some(1 << 30), &none).unwrap();
+        assert!(text.contains("1.00 GiB (HF, NVFP4 mixed)"), "{text}");
+        let want = model::dory2::dory2_memory_bytes(&cfg, 4096, 4) - model::dory2::dory2_weight_bytes(&cfg) + (1 << 30);
+        assert!(text.contains(&format!("({want} bytes")), "{text}");
+        let hf_bf16 = |k: &str| (k == "LUNATIC_HF_BF16").then(|| "1".to_string());
+        let text = dory2_info("toy", &cfg, 4096, Some(1 << 30), &hf_bf16).unwrap();
+        assert!(text.contains("1.00 GiB (HF, BF16)"), "{text}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

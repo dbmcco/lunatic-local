@@ -566,6 +566,7 @@ dependencies = [
  "anyhow",
  "cuda",
  "model",
+ "serde_json",
  "tempfile",
  "vk",
 ]
@@ -676,6 +677,7 @@ dependencies = [
  "quant",
  "serde",
  "serde_json",
+ "sha2",
  "sidecar",
  "tempfile",
  "tokenizer",

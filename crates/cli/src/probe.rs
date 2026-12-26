@@ -5,7 +5,7 @@
 
 use crate::catalog::{
     estimate_mem_gib, find_hardware, BackendKind, MemoryModel, ModelKind, ModelSpec, QuantEntry,
-    MODELS,
+    MODELS, QWEN35_MAX_SLOTS,
 };
 use anyhow::Result;
 use serde_json::{json, Value};
@@ -248,9 +248,9 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
     if let Some(target_id) = host.matched_target_id {
         let tp_degrees = host.supported_tp_degrees();
         if !tp_degrees.is_empty() {
-            let memory_model = find_hardware(target_id)
-                .map(|t| t.memory_model)
-                .unwrap_or(MemoryModel::Unified);
+            let target = find_hardware(target_id);
+            let memory_model = target.map(|t| t.memory_model).unwrap_or(MemoryModel::Unified);
+            let is_cuda = target.is_some_and(|t| t.backend == BackendKind::Cuda);
             let uma = matches!(target_id, "intel-arc" | "amd-rdna-apu")
                 && host.primary_gpus().first().is_some_and(|g| g.is_integrated);
             let n_gpus = host.primary_gpus().len();
@@ -280,8 +280,20 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                 if model.arch == "nemochonk" && opts.slots != 1 {
                     continue;
                 }
+                // Qwen35/Qwen36 batch `--slots 1..64` on CUDA `TP = 1`; every other target is single-slot.
+                if opts.slots > 1
+                    && matches!(model.arch, "qwen35" | "qwen35moe")
+                    && !(opts.slots as usize <= QWEN35_MAX_SLOTS
+                        && tp_degrees.contains(&1)
+                        && model.batches_slots_on(target_id, 1))
+                {
+                    continue;
+                }
                 // One slot, and at most the trained context (`serve` refuses more at load).
                 if model.arch == "dory2" && (opts.slots != 1 || !(1..=262_144).contains(&opts.ctx)) {
+                    continue;
+                }
+                if model.arch == "neutrino2" && (opts.slots != 1 || !(1..=131_072).contains(&opts.ctx)) {
                     continue;
                 }
                 for quant in model.quants {
@@ -308,6 +320,9 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                             matches!(tp, 1 | 2 | 4)
                         } else if model.arch == "nemochonk" {
                             matches!(tp, 1 | 2 | 4)
+                        } else if matches!(model.arch, "qwen35" | "qwen35moe") {
+                            // Batched slots are TP=1 only.
+                            tp == 1 || (opts.slots == 1 && model.supports_tp && tp != 4)
                         } else {
                             tp == 1 || (model.supports_tp && tp != 4)
                         };
@@ -322,7 +337,7 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                             budget = budget.min(host.ram_available_gib.unwrap_or(budget));
                             budget = (budget - (budget * 0.05).max(0.5)).max(0.0);
                         }
-                        let est = estimate_mem_gib(model, quant, opts.ctx, opts.slots, tp);
+                        let est = estimate_mem_gib(model, quant, opts.ctx, opts.slots, tp, is_cuda);
                         let ratio = if budget > 0.0 { est / budget } else { f64::INFINITY };
                         let status = if ratio <= 0.80 && quant.recommended {
                             FitStatus::Recommended
@@ -405,7 +420,7 @@ pub fn evaluate_fit(host: &HostInfo, opts: &ProbeOptions) -> Vec<FitEntry> {
                 if !quant.hardware_ids.contains(&"x86-cpu") {
                     continue;
                 }
-                let est = estimate_mem_gib(model, quant, opts.ctx, opts.slots, 1);
+                let est = estimate_mem_gib(model, quant, opts.ctx, opts.slots, 1, false);
                 let ratio = if budget > 0.0 { est / budget } else { f64::INFINITY };
                 let status = if ratio <= 0.80 && quant.recommended {
                     FitStatus::Recommended
@@ -481,6 +496,15 @@ fn build_hint(
         }
         if !matches!(quant.name, "NVFP4" | "Q4_K" | "IQ2_XS" | "Q3_K_M") {
             parts.push("estimated fit; full checkpoint unverified".into());
+        }
+    }
+    if matches!(model.arch, "qwen35" | "qwen35moe") {
+        if model.batches_slots_on(target_id, tp) {
+            parts.push(format!(
+                "CUDA TP=1 --slots 1..{QWEN35_MAX_SLOTS} (batched decode, serial prefill)"
+            ));
+        } else {
+            parts.push("single slot only".into());
         }
     }
     if tp > 1 {
@@ -1628,6 +1652,24 @@ mod tests {
     }
 
     #[test]
+    fn dory2_runs_on_rdna_vulkan_with_one_slot() {
+        let mut host = mock_mac(60.4, 52.4);
+        host.os = "Linux".into();
+        host.arch = "x86_64".into();
+        host.matched_target_id = Some("amd-rdna-apu");
+        host.gpus[0].name = "AMD Radeon 890M Graphics (RADV STRIX1)".into();
+        host.gpus[0].vendor = GpuVendor::Amd;
+        host.gpus[0].backend = BackendKind::Vulkan;
+        let d = evaluate_fit(&host, &ProbeOptions { ctx: 8192, ..Default::default() })
+            .into_iter()
+            .find(|e| e.model.id == "dory2-4b")
+            .expect("Dory 2.0 4B on RDNA 3.5");
+        assert!(d.status.runnable(), "{:?}", d.status);
+        let two = evaluate_fit(&host, &ProbeOptions { ctx: 8192, slots: 2, ..Default::default() });
+        assert!(two.iter().all(|e| e.model.id != "dory2-4b"), "Dory 2 is single-slot");
+    }
+
+    #[test]
     fn amd_strix_uma_streaming_estimate() {
         let mut host = mock_mac(60.4, 52.4);
         host.os = "Linux".into();
@@ -1857,7 +1899,7 @@ mod tests {
         assert!(all.iter().any(|e| e.quant.name == "Q8_0" && e.status.runnable()));
         let large = evaluate_fit(&mock_mac(32.0, 24.0), &opts);
         let g = large.iter().find(|e| e.model.arch == "muse-glimmer").unwrap();
-        let longer = estimate_mem_gib(g.model, g.quant, opts.ctx + 8192, 1, 1);
+        let longer = estimate_mem_gib(g.model, g.quant, opts.ctx + 8192, 1, 1, false);
         assert!((longer - g.est_mem_per_gpu_gib - 13.0 / 128.0).abs() < 1e-9);
     }
 
@@ -1978,6 +2020,61 @@ mod tests {
     }
 
     #[test]
+    fn qwen35_dgx_spark_multislot_1_to_64_probe_and_catalog_parity() {
+        let spark = mock_sm121_host("NVIDIA GB10", 128.0, 115.2, "nvidia-dgx-spark");
+        for slots in [1u32, 2, 8, 16, 32, QWEN35_MAX_SLOTS as u32] {
+            let opts = ProbeOptions {
+                ctx: 32_768,
+                slots,
+                show_all: false,
+                ..Default::default()
+            };
+            let entries = evaluate_fit(&spark, &opts);
+            let e = entries
+                .iter()
+                .find(|e| e.model.id == "qwen36-35b-a3b" && e.quant.name == "IQ4_XS")
+                .unwrap_or_else(|| {
+                    panic!("missing qwen36-35b-a3b/IQ4_XS on DGX Spark at slots={slots}")
+                });
+            assert_eq!(e.tp, 1);
+            assert!(
+                e.status.runnable(),
+                "expected qwen36-35b-a3b/IQ4_XS runnable on DGX Spark at slots={slots}, got {:?}",
+                e.status
+            );
+            assert!(e.hint.contains("--slots 1..64"), "slots={slots}: {}", e.hint);
+        }
+        // Every qwen35 catalog entry advertises the same advertised range.
+        for m in MODELS.iter().filter(|m| matches!(m.arch, "qwen35" | "qwen35moe")) {
+            assert!(m.features.contains("--slots 1..64"), "{}: {}", m.id, m.features);
+        }
+        // Batched slots are CUDA TP=1 only: more than 64 slots, Apple Silicon and TP>1 are single-slot.
+        let over = ProbeOptions {
+            ctx: 32_768,
+            slots: (QWEN35_MAX_SLOTS + 1) as u32,
+            ..Default::default()
+        };
+        assert!(!evaluate_fit(&spark, &over)
+            .iter()
+            .any(|e| matches!(e.model.arch, "qwen35" | "qwen35moe")));
+        let two = ProbeOptions {
+            ctx: 32_768,
+            slots: 2,
+            show_all: true,
+            ..Default::default()
+        };
+        let mac = mock_mac(128.0, 107.5);
+        assert!(!evaluate_fit(&mac, &two)
+            .iter()
+            .any(|e| matches!(e.model.arch, "qwen35" | "qwen35moe")));
+        let pair = mock_cuda_pair("RTX 3090", 24.0, (8, 6), "nvidia-ampere", 2);
+        assert!(evaluate_fit(&pair, &two)
+            .iter()
+            .filter(|e| matches!(e.model.arch, "qwen35" | "qwen35moe"))
+            .all(|e| e.tp == 1));
+    }
+
+    #[test]
     fn inkling_q6k_q8_0_need_tp2_or_tp4_on_rtx_3090() {
         let opts = ProbeOptions { show_all: true, ..Default::default() };
         // 1x RTX 3090: Q6_K / Q8_0 do not fit at TP=1; IQ4_XS does.
@@ -2030,6 +2127,29 @@ mod tests {
     }
 
     #[test]
+    fn neutrino_runs_on_a_16gb_mac_and_not_on_an_8gb_one() {
+        let big = evaluate_fit(&mock_mac(16.0, 11.84), &ProbeOptions { ctx: 2048, show_all: true, ..Default::default() });
+        let n = big
+            .iter()
+            .find(|e| e.model.id == "neutrino-2" && e.quant.name == "FV51")
+            .expect("Neutrino-2 FV51 on a 16 GiB Mac");
+        assert!(n.status.runnable(), "{:?}", n.status);
+        assert_eq!(n.model.arch, "neutrino2");
+        let small = evaluate_fit(&mock_mac(8.0, 5.0), &ProbeOptions { ctx: 2048, show_all: true, ..Default::default() });
+        let n = small
+            .iter()
+            .find(|e| e.model.id == "neutrino-2" && e.quant.name == "FV51")
+            .expect("Neutrino-2 listed with show_all on an 8 GiB Mac");
+        assert!(!n.status.runnable(), "{:?}", n.status);
+        // One slot and at most the 131,072 token limit `serve` enforces.
+        let two = evaluate_fit(&mock_mac(64.0, 48.0), &ProbeOptions { ctx: 2048, slots: 2, show_all: true, ..Default::default() });
+        assert!(two.iter().all(|e| e.model.id != "neutrino-2"));
+        let at = |ctx| evaluate_fit(&mock_mac(128.0, 96.0), &ProbeOptions { ctx, show_all: true, ..Default::default() });
+        assert!(at(131_072).iter().any(|e| e.model.id == "neutrino-2"));
+        assert!(at(131_073).iter().all(|e| e.model.id != "neutrino-2"));
+    }
+
+    #[test]
     fn dory2_runs_on_a_64gb_mac_and_not_on_an_8gb_one() {
         let big = evaluate_fit(&mock_mac(64.0, 48.0), &ProbeOptions { ctx: 8192, show_all: true, ..Default::default() });
         let d = big
@@ -2051,6 +2171,53 @@ mod tests {
         let at = |ctx| evaluate_fit(&mock_mac(128.0, 96.0), &ProbeOptions { ctx, show_all: true, ..Default::default() });
         assert!(at(262_144).iter().any(|e| e.model.id == "dory2-4b"), "Dory missing at its trained context");
         assert!(at(262_145).iter().all(|e| e.model.id != "dory2-4b"), "Dory listed above its trained context");
+    }
+
+    #[test]
+    fn dory2_runs_on_dgx_spark_and_matches_the_catalog() {
+        let gb10 = mock_sm121_host("NVIDIA GB10", 128.0, 115.2, "nvidia-dgx-spark");
+        for ctx in [32_768, 262_144] {
+            let entries = evaluate_fit(&gb10, &ProbeOptions { ctx, ..Default::default() });
+            let row = |quant: &str| {
+                entries
+                    .iter()
+                    .find(|e| e.model.id == "dory2-4b" && e.quant.name == quant)
+                    .unwrap_or_else(|| panic!("missing dory2-4b/{quant} on DGX Spark at ctx={ctx}"))
+            };
+            let nv = row("NVFP4 (mixed)");
+            assert_eq!(nv.status, FitStatus::Recommended, "NVFP4 (mixed) at ctx={ctx}: {:?}", nv.status);
+            assert_eq!(nv.tp, 1);
+            let bf16 = row("BF16");
+            assert!(bf16.status.runnable(), "BF16 at ctx={ctx}: {:?}", bf16.status);
+            assert_ne!(bf16.status, FitStatus::StreamingMoe);
+            assert_eq!(bf16.tp, 1);
+        }
+        // The catalog rows and this probe stay in lockstep. `nvidia-ampere` (RTX 3090, `sm_86`)
+        // runs the same CUDA engine as the GB10: both checkpoints fit a 24 GiB card, NVFP4 is
+        // the recommended one, and it stays a single slot.
+        let ampere = mock_cuda_pair("RTX 3090", 24.0, (8, 6), "nvidia-ampere", 1);
+        for ctx in [32_768, 262_144] {
+            let entries = evaluate_fit(&ampere, &ProbeOptions { ctx, ..Default::default() });
+            let nv = entries.iter().find(|e| e.model.id == "dory2-4b" && e.quant.name == "NVFP4 (mixed)")
+                .unwrap_or_else(|| panic!("missing dory2-4b/NVFP4 on RTX 3090 at ctx={ctx}"));
+            assert_eq!(nv.status, FitStatus::Recommended, "NVFP4 (mixed) at ctx={ctx}: {:?}", nv.status);
+            assert_eq!(nv.tp, 1);
+            let bf16 = entries.iter().find(|e| e.model.id == "dory2-4b" && e.quant.name == "BF16")
+                .unwrap_or_else(|| panic!("missing dory2-4b/BF16 on RTX 3090 at ctx={ctx}"));
+            assert!(bf16.status.runnable(), "BF16 at ctx={ctx}: {:?}", bf16.status);
+            assert_eq!(bf16.tp, 1);
+        }
+        // Only the CUDA targets verified with the real checkpoints list Dory 2.0.
+        let n1x = mock_sm121_host("NVIDIA N1X", 128.0, 115.2, "nvidia-n1x");
+        let blackwell = mock_cuda_pair("RTX PRO 6000 Blackwell", 96.0, (12, 0), "nvidia-blackwell", 1);
+        for host in [&n1x, &blackwell] {
+            let entries = evaluate_fit(host, &ProbeOptions { ctx: 32_768, show_all: true, ..Default::default() });
+            assert!(
+                entries.iter().all(|e| e.model.id != "dory2-4b"),
+                "dory2-4b listed on {}",
+                host.matched_target_id.unwrap_or("?")
+            );
+        }
     }
 
     #[test]
@@ -2256,15 +2423,22 @@ mod tests {
         assert_eq!(v["matched_target"]["id"], "apple-silicon");
         assert!(!v["models"]["llm"].as_array().unwrap().is_empty());
         let asr_rows = v["models"]["asr"].as_array().unwrap();
-        assert_eq!(asr_rows.len(), 21); // 5 transcribers x 4 presets + the diariser's one f16 row
+        assert_eq!(asr_rows.len(), 22); // 5 transcribers x 4 presets + diariser f16 + Voice ID embedder f16
         let mut asr_models: Vec<&str> = asr_rows.iter().map(|r| r["model_id"].as_str().unwrap()).collect();
         asr_models.sort_unstable();
         asr_models.dedup();
-        assert_eq!(asr_models.len(), 6);
+        assert_eq!(asr_models.len(), 7);
         let diar: Vec<_> = asr_rows.iter().filter(|r| r["model_id"] == "nemotron-3-diarization").collect();
         assert_eq!(diar.len(), 1);
         assert_eq!(diar[0]["transcribes"], false);
         assert_eq!(diar[0]["runnable"], true);
+        let speaker: Vec<_> = asr_rows
+            .iter()
+            .filter(|r| r["model_id"] == "speechbrain-ecapa-voxceleb")
+            .collect();
+        assert_eq!(speaker.len(), 1);
+        assert_eq!(speaker[0]["transcribes"], false);
+        assert_eq!(speaker[0]["runnable"], true);
         for (id, minimum) in [("cohere-transcribe-2.0", 4.02), ("whisper-large-v3", 2.65)] {
             let row = asr_rows.iter().find(|r| r["model_id"] == id && r["quant"] == "hybrid").unwrap();
             assert!(row["est_mem_per_gpu_gib"].as_f64().unwrap() >= minimum);
@@ -2303,8 +2477,8 @@ mod tests {
         let entries = evaluate_fit(&host, &opts);
         assert_eq!(
             entries.len(),
-            23,
-            "expected 7 Nano + 4 Full + 7 Whisper Turbo + 5 fitting Whisper Large v3 CPU rows, got {}",
+            24,
+            "expected 7 Nano + 4 Full + 7 Whisper Turbo + 5 fitting Whisper Large v3 CPU rows + the Voice ID embedder, got {}",
             entries.len()
         );
         let count = |id: &str| entries.iter().filter(|e| e.model.id == id).count();
@@ -2312,6 +2486,7 @@ mod tests {
         assert_eq!(count("cohere-transcribe-2.0"), 4);
         assert_eq!(count("whisper-large-v3-turbo"), 7);
         assert_eq!(count("whisper-large-v3"), 5);
+        assert_eq!(count("speechbrain-ecapa-voxceleb"), 1);
         for e in &entries {
             assert!(
                 matches!(
@@ -2320,6 +2495,7 @@ mod tests {
                         | "cohere-transcribe-2.0"
                         | "whisper-large-v3-turbo"
                         | "whisper-large-v3"
+                        | "speechbrain-ecapa-voxceleb"
                 ),
                 "unexpected CPU ASR model {}",
                 e.model.id
@@ -2353,7 +2529,7 @@ mod tests {
         assert_eq!(text.contains("AVX-VNNI available"), unsigned);
         assert_eq!(text.contains("AVX-VNNI-INT8 available"), signed);
         let rows = v["models"]["asr"].as_array().unwrap();
-        assert_eq!(rows.len(), 23);
+        assert_eq!(rows.len(), 24);
         for row in rows {
             assert_eq!(row["target_id"], "x86-cpu");
             assert_eq!(row["memory_model"], "system_ram");
@@ -2375,12 +2551,13 @@ mod tests {
         let entries = evaluate_fit(&host, &ProbeOptions::default());
         assert!(entries.iter().any(|e| e.model.kind == ModelKind::Llm));
         let asr: Vec<_> = entries.iter().filter(|e| e.model.kind == ModelKind::Asr).collect();
-        assert_eq!(asr.len(), 28);
+        assert_eq!(asr.len(), 29);
         assert!(asr.iter().all(|e| matches!(e.model.id,
             "cohere-transcribe-2.0-nano"
                 | "cohere-transcribe-2.0"
                 | "whisper-large-v3-turbo"
                 | "whisper-large-v3"
+                | "speechbrain-ecapa-voxceleb"
         ) && e.target_id == "x86-cpu"));
         let text = render_probe(&host, &ProbeOptions::default()).unwrap();
         assert!(!text.contains("ASR unavailable"));
@@ -2391,7 +2568,7 @@ mod tests {
         let json_str = render_probe(&host, &ProbeOptions { json: true, ..Default::default() }).unwrap();
         let v: Value = serde_json::from_str(&json_str).unwrap();
         assert!(!v["models"]["llm"].as_array().unwrap().is_empty());
-        assert_eq!(v["models"]["asr"].as_array().unwrap().len(), 28);
+        assert_eq!(v["models"]["asr"].as_array().unwrap().len(), 29);
 
         host.cpu_asr = false;
         host.cpu_simd = None;
