@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use tokenizer::Tokenizer;
 
 pub mod decisions;
+pub mod dory2_chat;
 pub mod http;
 pub mod inkling_chat;
 mod logprobs;
@@ -78,7 +79,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.reset_seq_slot(slot),
             Self::Qwen4HfTp2(r) => r.reset_seq_slot(slot),
             Self::NemoChonk(r) => r.reset_seq_slot(slot),
-            Self::Glimmer(r) => r.reset(),
+            Self::Glimmer(r) => r.reset_seq_slot(slot),
             Self::NemotronH { runner, .. } => runner.reset(),
             Self::NemotronDecision(_) => Ok(()),
             Self::Hunyuan(r) => r.reset(),
@@ -176,7 +177,8 @@ impl CudaGraph {
             // >1 slot would only route every batched wave into a failing Arm.
             Self::Qwen4HfTp2(_) => 1,
             Self::NemoChonk(r) => r.num_slots(),
-            Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) => 1,
+            Self::Glimmer(r) => r.num_slots(),
+            Self::NemotronH { .. } | Self::NemotronDecision(_) => 1,
             Self::Hunyuan(_) => 1,
         }
     }
@@ -186,7 +188,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.slot_ctx_cap(),
             Self::Qwen4HfTp2(r) => r.slot_ctx_cap(),
             Self::NemoChonk(r) => r.slot_ctx_cap(),
-            Self::Glimmer(r) => r.ctx_cap(),
+            Self::Glimmer(r) => r.slot_ctx_cap(),
             Self::NemotronH { runner, .. } => runner.ctx_cap,
             Self::NemotronDecision(r) => r.cfg.ctx_len as usize,
             Self::Hunyuan(r) => r.slot_ctx_cap(),
@@ -211,7 +213,7 @@ impl CudaGraph {
             Self::Qwen4HfTp2(r) => r.prime_prefix(prefix),
             Self::NemotronDecision(_) => Ok(0),
             Self::NemoChonk(r) => r.prime_prefix(prefix),
-            Self::Glimmer(r) => r.prime_prefix(prefix),
+            Self::Glimmer(r) => r.prime_prefix_with_policy(prefix, false),
             Self::NemotronH { runner, .. } => runner.prime_prefix(prefix, true),
             Self::Hunyuan(r) => r.prime_prefix(prefix),
         }
@@ -223,9 +225,8 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.prime_prefix_ephemeral(prefix),
             Self::Qwen4Hf(r) => r.prime_prefix(prefix),
-            Self::Qwen4HfTp2(_) | Self::NemotronDecision(_) => Ok(0),
+            Self::Qwen4HfTp2(_) | Self::Glimmer(_) | Self::NemotronDecision(_) => Ok(0),
             Self::NemoChonk(r) => r.prime_prefix(prefix),
-            Self::Glimmer(r) => r.prime_prefix(prefix),
             Self::NemotronH { runner, .. } => runner.prime_prefix(prefix, true),
             Self::Hunyuan(r) => r.prime_prefix(prefix),
         }
@@ -349,7 +350,7 @@ impl CudaGraph {
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => {
                 bail!("multimodal vision input is not yet supported for this safetensors engine; use GGUF + mmproj")
             }
-            Self::Glimmer(_) => bail!("Glimmer is text only"),
+            Self::Glimmer(r) => r.eval_logits_mm(segs),
             Self::NemotronH { .. } => bail!("Nemotron-H is text-only and does not support vision"),
             Self::NemotronDecision(_) => bail!("model is a decision-only model and does not support vision or generation"),
             Self::Hunyuan(_) => bail!("Hy-MT3 is text-only and does not support vision"),
@@ -368,7 +369,7 @@ impl CudaGraph {
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) => {
                 bail!("multimodal vision input is not yet supported for this safetensors engine; use GGUF + mmproj")
             }
-            Self::Glimmer(_) => bail!("Glimmer is text only"),
+            Self::Glimmer(r) => r.chat_stream_mm(segs, max_new, sample, sink),
             Self::NemotronH { .. } => bail!("Nemotron-H is text-only and does not support vision"),
             Self::NemotronDecision(_) => bail!("model is a decision-only model and does not support vision or generation"),
             Self::Hunyuan(_) => bail!("Hy-MT3 is text-only and does not support vision"),
@@ -381,7 +382,8 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.prefill_ragged_slots(reqs),
             Self::Qwen4Hf(r) => r.prefill_ragged_slots(reqs),
-            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => {
+            Self::Glimmer(r) => r.prefill_ragged_slots(reqs),
+            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => {
                 bail!("multi-slot prefill_ragged_slots not supported for this CUDA engine")
             }
         }
@@ -396,15 +398,32 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
             Self::Qwen4Hf(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
-            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => {
+            Self::Glimmer(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
+            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => {
                 bail!("multi-slot step_batched_slots not supported for this CUDA engine")
             }
         }
     }
     pub fn can_batched_spec(&self, slot_ids: &[usize], positions: &[usize]) -> bool {
         match self {
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => false,
             Self::Qwen4Hf(r) => r.can_batched_spec(slot_ids, positions),
+            Self::Glimmer(r) => r.can_batched_spec(slot_ids, positions),
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => false,
+        }
+    }
+    pub fn can_batched_spec_with_samples(
+        &self,
+        slot_ids: &[usize],
+        positions: &[usize],
+        samples: &[Option<(cuda::CudaSampleCfg, u64)>],
+    ) -> bool {
+        match self {
+            Self::Qwen4Hf(r) => {
+                samples.iter().all(|s| s.is_none_or(|(c, _)| c.temp <= 0.0))
+                    && r.can_batched_spec(slot_ids, positions)
+            }
+            Self::Glimmer(r) => r.can_batched_spec_with_samples(slot_ids, positions, samples),
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => false,
         }
     }
     pub fn step_batched_spec_slots(
@@ -414,10 +433,32 @@ impl CudaGraph {
         positions: &[usize],
     ) -> Result<Vec<Vec<u32>>> {
         match self {
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => {
+            Self::Qwen4Hf(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
+            Self::Glimmer(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => {
                 anyhow::bail!("batched spec not supported for this CUDA engine")
             }
-            Self::Qwen4Hf(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
+        }
+    }
+    pub fn step_batched_spec_slots_with_samples(
+        &mut self,
+        slot_ids: &[usize],
+        toks: &[u32],
+        positions: &[usize],
+        samples: &[Option<(cuda::CudaSampleCfg, u64)>],
+    ) -> Result<Vec<Vec<u32>>> {
+        match self {
+            Self::Qwen4Hf(r) => {
+                anyhow::ensure!(
+                    samples.iter().all(|s| s.is_none_or(|(c, _)| c.temp <= 0.0)),
+                    "Qwen4Hf batched spec requires greedy sampling"
+                );
+                r.step_batched_spec_slots(slot_ids, toks, positions)
+            }
+            Self::Glimmer(r) => r.step_batched_spec_slots_with_samples(slot_ids, toks, positions, samples),
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => {
+                anyhow::bail!("batched spec not supported for this CUDA engine")
+            }
         }
     }
 }
@@ -431,6 +472,21 @@ pub enum ModelDialect {
     Inkling,
     Mistral,
     NemotronDecision,
+    /// NVIDIA Dory 2.0 (`general.architecture == "dory2"`): ChatML with XML tool calls.
+    Dory2,
+}
+
+/// Dialect implied by the tokenizer family once no engine graph has claimed one. The
+/// architecture test comes first: Dory 2.0 ships a Tekken (`pixtral`) tokenizer, which on its own
+/// means Mistral.
+pub(crate) fn tokenizer_family_dialect(tok: &Tokenizer) -> Option<ModelDialect> {
+    if tok.is_dory2() {
+        Some(ModelDialect::Dory2)
+    } else if tok.is_tekken() {
+        Some(ModelDialect::Mistral)
+    } else {
+        None
+    }
 }
 
 pub type VisionImage = model::vision::EncodedImage;
@@ -580,7 +636,11 @@ fn split_prompt_with_images_tokens(
                     text_strs[i + 1].insert_str(0, "<|end_message|><|message_user|><|content_text|>");
                 }
             }
-            ModelDialect::Flint | ModelDialect::Hunyuan | ModelDialect::Glimmer | ModelDialect::NemotronDecision => {}
+            ModelDialect::Glimmer => {
+                text_strs[i].push_str("<|image_start|>");
+                text_strs[i + 1].insert_str(0, "<|image_end|>");
+            }
+            ModelDialect::Flint | ModelDialect::Hunyuan | ModelDialect::NemotronDecision | ModelDialect::Dory2 => {}
             ModelDialect::Mistral => {
                 text_strs[i].push_str("[IMG]");
             }
@@ -624,6 +684,8 @@ pub enum ModelGraph {
     Glimmer(Box<model::glimmer::Glimmer>),
     #[cfg(target_os = "macos")]
     NemoChonk(Box<model::nemochonk::NemoChonkMetal>),
+    #[cfg(target_os = "macos")]
+    Dory2(Box<model::dory2_gpu::Dory2Gpu>),
     Inkling(model::inkling_gpu::InklingGpu, Option<model::dspark_gpu::DsparkGpu>),
     NemotronDecision {
         engine: Box<model::nemotron_decision_gpu::NemotronDecisionGpu>,
@@ -783,7 +845,7 @@ pub fn plan_vulkan_moe(
     Ok(Some(plan))
 }
 
-/// Auto-discover a sibling `mmproj` GGUF for vision-capable models (`qwen4exp`, `inkling2_loop`, `qwen35`).
+/// Auto-discover a sibling `mmproj` GGUF for vision-capable models (`qwen4exp`, `inkling2_loop`, `qwen35`, `muse-glimmer`).
 fn discover_mmproj(model: &Path) -> Option<std::path::PathBuf> {
     if model.is_dir() {
         for cand in ["mmproj-F16.gguf", "mmproj-BF16.gguf", "mmproj-model-f16.gguf"] {
@@ -792,12 +854,27 @@ fn discover_mmproj(model: &Path) -> Option<std::path::PathBuf> {
                 return Some(p);
             }
         }
+        return None;
     }
     let dir = model.parent()?;
     let stem = model.file_stem()?.to_str()?;
-    // Strip shard suffix (`-00001-of-00002`) and quant suffix (`-UD-...`, `-IQ...`, `-Q4...`, `-Q8...`, `-F16`, `-BF16`)
+    // Strip shard suffix (`-00001-of-00002`) and quant suffix (`-UD-...`, `-INT4-...`, `-IQ...`, `-Q4...`, `-Q8...`, `-F16`, `-BF16`)
     let mut base = stem;
-    for marker in ["-00001-of-", "-UD-", "-IQ", "-Q2_", "-Q3_", "-Q4_", "-Q5_", "-Q6_", "-Q8_", "-BF16", "-F16", "-NVFP4"] {
+    for marker in [
+        "-00001-of-",
+        "-UD-",
+        "-INT4-",
+        "-IQ",
+        "-Q2_",
+        "-Q3_",
+        "-Q4_",
+        "-Q5_",
+        "-Q6_",
+        "-Q8_",
+        "-BF16",
+        "-F16",
+        "-NVFP4",
+    ] {
         if let Some(idx) = base.find(marker) {
             base = &base[..idx];
         }
@@ -805,11 +882,31 @@ fn discover_mmproj(model: &Path) -> Option<std::path::PathBuf> {
     let candidates = [
         dir.join(format!("{base}-mmproj-F16.gguf")),
         dir.join(format!("{base}-mmproj-BF16.gguf")),
+        dir.join(format!("mmproj-{base}-F16.gguf")),
+        dir.join(format!("mmproj-{base}-BF16.gguf")),
         dir.join("mmproj-F16.gguf"),
         dir.join("mmproj-BF16.gguf"),
+        dir.join("mmproj-F32.gguf"),
         dir.join("mmproj-model-f16.gguf"),
     ];
-    candidates.into_iter().find(|p| p.is_file())
+    if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
+        return Some(found);
+    }
+    let mut wildcard: Vec<std::path::PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| {
+                        let lower = n.to_ascii_lowercase();
+                        lower.starts_with("mmproj") && lower.ends_with(".gguf")
+                    })
+        })
+        .collect();
+    wildcard.sort();
+    wildcard.into_iter().next()
 }
 
 #[cfg(feature = "cuda")]
@@ -832,8 +929,12 @@ fn resolve_cuda_vision_slot(
     }
     let resolved = if let Some(p) = mmproj_path {
         Some(p.to_path_buf())
+    } else if let Some(p) = discover_mmproj(model) {
+        Some(p)
+    } else if model.is_dir() && cuda::vision::glimmer_hf_vision_proj_dim(model)?.is_some() {
+        Some(model.to_path_buf())
     } else {
-        discover_mmproj(model)
+        None
     };
     let Some(mp) = resolved else {
         return Ok(None);
@@ -875,10 +976,54 @@ fn resolve_cuda_vision_slot(
                 Ok(None)
             }
         }
+    } else if mp.is_dir() {
+        match cuda::vision::glimmer_hf_vision_proj_dim(&mp) {
+            Ok(Some(proj_dim)) if proj_dim == expected_proj_dim => {
+                eprintln!(
+                    "lunatic-local: registered lazy CUDA vision encoder {} (MuseGlimmer HF, proj_dim={}, 0 MiB VRAM until first image)",
+                    mp.display(),
+                    proj_dim
+                );
+                Ok(Some(Mutex::new(CudaVisionSlot::Lazy {
+                    path: mp,
+                    device_ordinal,
+                })))
+            }
+            Ok(Some(proj_dim)) => {
+                if mmproj_path.is_some() {
+                    bail!(
+                        "mmproj {} proj_dim={proj_dim} does not match model n_embd={expected_proj_dim}",
+                        mp.display()
+                    );
+                }
+                eprintln!(
+                    "lunatic-local: ignoring {} vision_config (proj_dim={proj_dim} != model n_embd={expected_proj_dim})",
+                    mp.display()
+                );
+                Ok(None)
+            }
+            Ok(None) => {
+                if mmproj_path.is_some() {
+                    bail!("directory {} does not contain MuseGlimmer vision weights", mp.display());
+                }
+                Ok(None)
+            }
+            Err(e) => {
+                if mmproj_path.is_some() {
+                    return Err(e);
+                }
+                eprintln!("lunatic-local: skipping auto-discovered {}: {e:#}", mp.display());
+                Ok(None)
+            }
+        }
     } else {
-        // Lazy CUDA vision residency: validate GGUF header & `proj_dim` now (<1 ms, 0 MiB VRAM),
+        // Lazy CUDA vision residency: validate GGUF header, tensor contract & `proj_dim` now (<1 ms, 0 MiB VRAM),
         // materialize `VisionEncoderCuda` on the first image request!
-        match gguf::Gguf::open(&mp).and_then(|vg| model::vision::VisionConfig::from_gguf(&vg)) {
+        match gguf::Gguf::open(&mp).and_then(|vg| {
+            let vcfg = model::vision::VisionConfig::from_gguf(&vg)?;
+            vcfg.validate_contract(&vg)?;
+            Ok(vcfg)
+        }) {
             Ok(vcfg) if vcfg.proj_dim == expected_proj_dim => {
                 eprintln!(
                     "lunatic-local: registered lazy CUDA vision encoder {} ({:?}, {}L, proj_dim={}, 0 MiB VRAM until first image)",
@@ -1252,6 +1397,95 @@ impl Engine {
                         extra_stops,
                     });
                 }
+                if cuda::glimmer_hf::is_glimmer_hf_dir(model) {
+                    let pp_size = std::env::var("LUNATIC_PP")
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .filter(|&p| (1..=8).contains(&p))
+                        .unwrap_or(1);
+                    anyhow::ensure!(pp_size == 1, "Glimmer does not support pipeline parallelism");
+                    anyhow::ensure!(
+                        (1..=64).contains(&slots),
+                        "Muse Glimmer CUDA supports --slots 1..=64 (got --slots {slots})"
+                    );
+                    anyhow::ensure!(
+                        slots <= 1 || tp_size <= 1,
+                        "Muse Glimmer CUDA multi-slot (--slots {slots}) requires TP=1 (--tp 1, got --tp {tp_size})"
+                    );
+                    if tp_size > 1 && mmproj_path.is_some() {
+                        anyhow::bail!("Muse Glimmer CUDA multimodal vision requires TP=1 (--tp 1)");
+                    }
+                    let model_name = model
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("Muse-Glimmer-1.5-30B")
+                        .to_string();
+                    let (g, sc) = cuda::glimmer_hf::open_or_build_glimmer_hf_cache(model, bf16)?;
+                    let df_loaded = if n_draft > 0 {
+                        if let Some(df_path) = cuda::glimmer_hf::discover_glimmer_drafter_any(model, draft_path) {
+                            match cuda::glimmer_hf::open_glimmer_drafter_any(&df_path, bf16) {
+                                Ok(pair) => {
+                                    eprintln!("lunatic-local: loaded Muse Glimmer CUDA DFlash-2 drafter {}", df_path.display());
+                                    Some(pair)
+                                }
+                                Err(e) => {
+                                    if draft_path.is_some() {
+                                        return Err(e);
+                                    }
+                                    eprintln!("lunatic-local: skipping DFlash-2 {}: {e:#}", df_path.display());
+                                    None
+                                }
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let slot_mem = cuda::runtime::Device::get(first_cuda_device_ordinal(devices_spec).unwrap_or(0))
+                        .ok()
+                        .and_then(|dev| cuda::runtime::Context::primary(&dev).ok())
+                        .and_then(|c| c.memory_for_slots().ok())
+                        .unwrap_or(0);
+                    let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(1, tp_size.max(1), devices_spec);
+                    let def_chunk = if slot_mem.max(vram0) >= 30 * (1usize << 30) {
+                        cuda::glimmer::GLIMMER_DEFAULT_CHUNK_LARGE_VRAM
+                    } else {
+                        cuda::glimmer::GLIMMER_DEFAULT_CHUNK_STD
+                    };
+                    let gl = cuda::GlimmerCuda::open_with_tp_and_slots(
+                        &g,
+                        &sc,
+                        ctx_usize,
+                        chunk.unwrap_or(def_chunk),
+                        kv_bf16,
+                        df_loaded.as_ref().map(|(dg, dsc)| (dg, dsc)),
+                        n_draft,
+                        tp_size,
+                        devices_spec,
+                        slots,
+                    )?;
+                    let extra_stops = ["<|eot|>", "<|eom|>"]
+                        .iter()
+                        .filter_map(|s| tok.special_id(s))
+                        .collect();
+                    let vision = if tp_size == 1 {
+                        resolve_cuda_vision_slot(model, mmproj_path, no_mmproj, gl.cfg.n_embd as usize, devices_spec)?
+                    } else {
+                        None
+                    };
+                    let max_model_len = gl.ctx_cap() as u32;
+                    return Ok(Self {
+                        backend: Backend::Cuda {
+                            graph: CudaGraph::Glimmer(Box::new(gl)),
+                            vision,
+                        },
+                        tok,
+                        model_name,
+                        max_model_len,
+                        extra_stops,
+                    });
+                }
                 if cuda::qwen35_hf::is_qwen35_hf_dir(model) {
                     let mut extra_stops = tok.extra_stops().to_vec();
                     if let Ok(v) = tok.encode("<|im_end|>") {
@@ -1361,6 +1595,91 @@ impl Engine {
                 let arch = g.meta.get_str("general.architecture").unwrap_or("");
                 let is_nd = model::nemotron_decision::is_nemotron_decision_gguf(&g);
                 let is_nh = matches!(arch, "nemotron_h" | "nemotron_h_moe");
+                if arch == "nemochonk" {
+                    anyhow::ensure!(
+                        matches!(tp_size, 1 | 2 | 4),
+                        "NemoChonk CUDA supports TP=1, TP=2 or TP=4, got --tp {tp_size}"
+                    );
+                    anyhow::ensure!(mmproj_path.is_none(), "NemoChonk is text only (no vision projector)");
+                    if let Ok(raw) = std::env::var("LUNATIC_SLOTS") {
+                        if let Ok(n) = raw.parse::<usize>() {
+                            anyhow::ensure!(n <= 1, "NemoChonk CUDA supports only 1 slot (got LUNATIC_SLOTS={n})");
+                        }
+                    }
+                    let tok = Arc::new(Tokenizer::from_gguf(&g)?);
+                    let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
+                    let sc_path = model.with_extension("qsc");
+                    let sc = match sidecar::Sidecar::open(&sc_path) {
+                        Ok(s) if !s.needs_rebuild(&g) => s,
+                        _ => {
+                            sidecar::build(&g, &sc_path, 4096)?;
+                            sidecar::Sidecar::open(&sc_path)?
+                        }
+                    };
+                    drop(sc);
+                    // Optional external `mtp-*.gguf` (sibling / `MTP/`) depth-3 drafter.
+                    let mtp_path: Option<std::path::PathBuf> = if n_draft == 0 {
+                        None
+                    } else {
+                        draft_path.map(|p| p.to_path_buf()).or_else(|| model::nemotron_h::discover_mtp_gguf(model))
+                    };
+                    if let Some(mp) = &mtp_path {
+                        let mg = gguf::Gguf::open(mp)?;
+                        let msc_path = mp.with_extension("qsc");
+                        let stale = match sidecar::Sidecar::open(&msc_path) {
+                            Ok(s) => s.needs_rebuild(&mg),
+                            Err(_) => true,
+                        };
+                        if stale {
+                            sidecar::build(&mg, &msc_path, 4096)?;
+                        }
+                    }
+                    let mut opts = cuda::CudaOpts::fast(n_draft > 0);
+                    if bf16 {
+                        opts.disable_fp8_weights();
+                    }
+                    if kv_bf16 {
+                        opts.kv_fp8 = false;
+                        opts.fp8_prefill_attn_auto = false;
+                    }
+                    let ctx_usize = ctx as usize;
+                    let eff_chunk = chunk.unwrap_or(if tp_size > 1 {
+                        if ctx_usize <= 65_536 {
+                            4096
+                        } else if ctx_usize <= 131_072 {
+                            2048
+                        } else {
+                            1024
+                        }
+                    } else {
+                        2048
+                    });
+                    let mut runner = cuda::NemoChonkEngine::open_gguf(
+                        model,
+                        mtp_path.as_deref(),
+                        ctx_usize,
+                        eff_chunk,
+                        opts,
+                        tp_size,
+                        devices_spec,
+                    )?;
+                    if n_draft == usize::MAX {
+                        runner.set_mtp_depth(None);
+                    } else if n_draft > 0 {
+                        runner.set_mtp_depth(Some(n_draft.min(3)));
+                    }
+                    let max_model_len = runner.slot_ctx_cap() as u32;
+                    return Ok(Self {
+                        backend: Backend::Cuda {
+                            graph: CudaGraph::NemoChonk(Box::new(runner)),
+                            vision: None,
+                        },
+                        tok,
+                        model_name,
+                        max_model_len,
+                        extra_stops: Vec::new(),
+                    });
+                }
                 if arch == "hunyuan-dense" {
                     anyhow::ensure!(tp_size <= 1, "Hy-MT3 CUDA currently runs single-GPU (TP=1), got --tp {tp_size}");
                     anyhow::ensure!(draft_path.is_none() && mmproj_path.is_none(), "Hy-MT3 is text only without a drafter");
@@ -1523,10 +1842,35 @@ impl Engine {
                     .filter(|&p| (1..=8).contains(&p))
                     .unwrap_or(1);
                 let is_glimmer = arch == "muse-glimmer";
+                let glimmer_slots = std::env::var("LUNATIC_SLOTS")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1);
                 if is_glimmer {
-                    anyhow::ensure!(mmproj_path.is_none() && pp_size == 1, "Glimmer is text only and does not support pipeline parallelism");
+                    anyhow::ensure!(pp_size == 1, "Glimmer does not support pipeline parallelism");
+                    anyhow::ensure!(
+                        (1..=64).contains(&glimmer_slots),
+                        "Muse Glimmer CUDA supports --slots 1..=64 (got --slots {glimmer_slots})"
+                    );
+                    anyhow::ensure!(
+                        glimmer_slots <= 1 || tp_size <= 1,
+                        "Muse Glimmer CUDA multi-slot (--slots {glimmer_slots}) requires TP=1 (--tp 1, got --tp {tp_size})"
+                    );
+                    if tp_size > 1 && mmproj_path.is_some() {
+                        anyhow::bail!("Muse Glimmer CUDA multimodal vision requires TP=1 (--tp 1)");
+                    }
                 }
-                if is_glimmer && !cuda::glimmer_q4k::prefer_q4k(&g, tp_size, devices_spec)? {
+                let glimmer_vision = if is_glimmer && tp_size == 1 {
+                    let gl_embd = g.meta.get_u32("muse-glimmer.embedding_length").unwrap_or(0) as usize;
+                    resolve_cuda_vision_slot(model, mmproj_path, no_mmproj, gl_embd, devices_spec)?
+                } else {
+                    None
+                };
+                if is_glimmer
+                    && (glimmer_slots > 1
+                        || glimmer_vision.is_some()
+                        || !cuda::glimmer_q4k::prefer_q4k(&g, tp_size, devices_spec)?)
+                {
                     let tok = Arc::new(Tokenizer::from_gguf(&g)?);
                     let model_name = resolve_model_name(g.meta.get_str("general.name"), model);
                     let sc_path = model.with_extension("qsc");
@@ -1538,19 +1882,11 @@ impl Engine {
                         }
                     };
                     let df_loaded = if n_draft > 0 {
-                        if let Some(df_path) = cuda::glimmer_dflash2::discover_glimmer_dflash2(model, draft_path) {
-                            match gguf::Gguf::open(&df_path) {
-                                Ok(dg) => {
-                                    let dsc_path = df_path.with_extension("qsc");
-                                    let dsc = match sidecar::Sidecar::open(&dsc_path) {
-                                        Ok(s) if !s.needs_rebuild(&dg) => s,
-                                        _ => {
-                                            sidecar::build(&dg, &dsc_path, 4096)?;
-                                            sidecar::Sidecar::open(&dsc_path)?
-                                        }
-                                    };
+                        if let Some(df_path) = cuda::glimmer_hf::discover_glimmer_drafter_any(model, draft_path) {
+                            match cuda::glimmer_hf::open_glimmer_drafter_any(&df_path, bf16) {
+                                Ok(pair) => {
                                     eprintln!("lunatic-local: loaded Muse Glimmer CUDA DFlash-2 drafter {}", df_path.display());
-                                    Some((dg, dsc))
+                                    Some(pair)
                                 }
                                 Err(e) => {
                                     if draft_path.is_some() {
@@ -1566,13 +1902,18 @@ impl Engine {
                     } else {
                         None
                     };
-                    let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(1, 1, devices_spec);
-                    let def_chunk = if vram0 >= 30 * (1usize << 30) {
+                    let slot_mem = cuda::runtime::Device::get(first_cuda_device_ordinal(devices_spec).unwrap_or(0))
+                        .ok()
+                        .and_then(|dev| cuda::runtime::Context::primary(&dev).ok())
+                        .and_then(|c| c.memory_for_slots().ok())
+                        .unwrap_or(0);
+                    let vram0 = cuda::runtime::min_device_total_vram_bytes_pp_tp(1, tp_size.max(1), devices_spec);
+                    let def_chunk = if slot_mem.max(vram0) >= 30 * (1usize << 30) {
                         cuda::glimmer::GLIMMER_DEFAULT_CHUNK_LARGE_VRAM
                     } else {
                         cuda::glimmer::GLIMMER_DEFAULT_CHUNK_STD
                     };
-                    let gl = cuda::GlimmerCuda::open_with_tp(
+                    let gl = cuda::GlimmerCuda::open_with_tp_and_slots(
                         &g,
                         &sc,
                         ctx as usize,
@@ -1582,6 +1923,7 @@ impl Engine {
                         n_draft,
                         tp_size,
                         devices_spec,
+                        glimmer_slots,
                     )?;
                     let extra_stops = ["<|eot|>", "<|eom|>"]
                         .iter()
@@ -1591,7 +1933,7 @@ impl Engine {
                     return Ok(Self {
                         backend: Backend::Cuda {
                             graph: CudaGraph::Glimmer(Box::new(gl)),
-                            vision: None,
+                            vision: glimmer_vision,
                         },
                         tok,
                         model_name,
@@ -1949,6 +2291,9 @@ impl Engine {
                 #[cfg(target_os = "linux")]
                 let auto_banks = auto_banks && plan.as_ref().is_none_or(|p| p.history);
                 if auto_banks { q4.enable_auto_history_banks(&gpu, 6)?; }
+                if let Err(e) = q4.restore_kv_snapshot(&gpu) {
+                    eprintln!("Qwen4: kv snapshot restore failed: {e:#}");
+                }
                 let final_nd = if q4.dflash2.is_some() {
                     q4.dflash2.as_ref().unwrap().cfg.block_size - 1
                 } else if n_draft == usize::MAX {
@@ -2049,6 +2394,31 @@ impl Engine {
                 #[cfg(not(target_os = "macos"))]
                 {
                     bail!("NemoChonk GGUF is currently supported on Apple Silicon Metal");
+                }
+            } else if arch == "dory2" {
+                #[cfg(target_os = "macos")]
+                {
+                    anyhow::ensure!(tp_size == 1, "Dory 2 does not support tensor parallelism (--tp {tp_size})");
+                    anyhow::ensure!(
+                        draft_path.is_none() && mmproj_path.is_none(),
+                        "Dory 2 is text only without a drafter"
+                    );
+                    let cfg = model::dory2::Dory2Config::from_gguf(&g)?;
+                    let lookup = |k: &str| std::env::var(k).ok();
+                    let opts = model::dory2_gpu::Dory2Opts::from_lookup(ctx as usize, cfg.max_loops, &lookup)?;
+                    let quant = if bf16 {
+                        model::dory2::Dory2Quant::Bf16
+                    } else {
+                        model::dory2::Dory2Quant::from_lookup(&lookup)?
+                    };
+                    let engine = model::dory2_gpu::Dory2Gpu::new_with_quant(&gpu, &g, &sc, opts, quant)?;
+                    // Both of the template's stop ids (`</s>` and `<|im_end|>`), whichever the file
+                    // declares as `eos_token_id`.
+                    (ModelGraph::Dory2(Box::new(engine)), cfg.eos_ids.clone())
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    bail!("Dory 2 GGUF is currently supported on Apple Silicon Metal only");
                 }
             } else if arch == "flint" {
                 let cfg = model::flint::FlintConfig::from_gguf(&g)?;
@@ -2190,7 +2560,7 @@ impl Engine {
             #[cfg(not(target_os = "linux"))]
             let selected: Option<Option<std::path::PathBuf>> = None;
             let resolved_mmproj = if let Some(path) = selected { path }
-            else if no_mmproj || matches!(arch, "flint" | "hunyuan-dense" | "muse-glimmer") || is_nd || is_nh {
+            else if no_mmproj || matches!(arch, "flint" | "hunyuan-dense" | "muse-glimmer" | "dory2") || is_nd || is_nh {
                 None
             } else if let Some(p) = mmproj_path {
                 Some(p.to_path_buf())
@@ -2208,7 +2578,7 @@ impl Engine {
                     #[cfg(not(target_os = "macos"))]
                     ModelGraph::GlimmerVk(..) | ModelGraph::Hunyuan(_) => 0,
                     #[cfg(target_os = "macos")]
-                    ModelGraph::Glimmer(_) | ModelGraph::NemoChonk(_) => 0,
+                    ModelGraph::Glimmer(_) | ModelGraph::NemoChonk(_) | ModelGraph::Dory2(_) => 0,
                 };
                 if cfg!(target_os = "macos") {
                     // Lazy UMA vision residency: validate the projector header, its full tensor
@@ -2222,6 +2592,9 @@ impl Engine {
                         }
                         let vg = gguf::Gguf::open(mp)?;
                         let vcfg = model::vision::VisionConfig::from_gguf(&vg)?;
+                        if vcfg.arch == model::vision::VisionArch::MuseGlimmer {
+                            bail!("MuseGlimmer vision is supported on CUDA");
+                        }
                         vcfg.validate_contract(&vg)?;
                         Ok(vcfg)
                     })();
@@ -2363,6 +2736,14 @@ impl Engine {
                     if let ModelGraph::NemoChonk(nc) = graph {
                         return nc.backend_summary();
                     }
+                    if let ModelGraph::Dory2(d) = graph {
+                        let q = d.quant();
+                        let w8 = if d.is_w8a8() { "+w8a8" } else { "" };
+                        if q == model::dory2::Dory2Quant::Bf16 {
+                            return format!("{rt} (dory2/per_loop, {} loops, max {})", d.default_loops(), d.max_loops());
+                        }
+                        return format!("{rt} (dory2/per_loop, {}{w8}, {} loops, max {})", q.name(), d.default_loops(), d.max_loops());
+                    }
                     return rt.into();
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -2417,6 +2798,8 @@ impl Engine {
                 ModelGraph::Glimmer(gl) => gl.has_draft(),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(nc) => nc.has_draft(),
+                #[cfg(target_os = "macos")]
+                ModelGraph::Dory2(_) => false,
                 ModelGraph::Inkling(_, ds) => ds.is_some(),
             },
             #[cfg(feature = "cuda")]
@@ -2511,6 +2894,21 @@ impl Engine {
         }
     }
 
+    /// `--kv-snapshot`: dump the active conversation's KV + recurrent anchors for the next start.
+    pub fn save_kv_snapshot(&mut self) -> Result<bool> {
+        match &mut self.backend {
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph, gpu, .. } => match graph {
+                ModelGraph::Qwen4(q4, _) => q4.save_kv_snapshot(gpu),
+                _ => Ok(false),
+            },
+            #[cfg(feature = "cuda")]
+            Backend::Cuda { .. } => Ok(false),
+            #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
+            _ => Ok(false),
+        }
+    }
+
     pub fn is_glimmer(&self) -> bool {
         match &self.backend {
             #[cfg(all(feature = "vulkan", not(target_os = "macos")))]
@@ -2558,8 +2956,8 @@ impl Engine {
         }
         if self.is_nemotron_decision() {
             ModelDialect::NemotronDecision
-        } else if self.tok.is_tekken() {
-            ModelDialect::Mistral
+        } else if let Some(d) = tokenizer_family_dialect(&self.tok) {
+            d
         } else if self.is_inkling() {
             ModelDialect::Inkling
         } else if self.is_flint() {
@@ -2627,6 +3025,9 @@ impl Engine {
                         ModelGraph::Glimmer(_) => 1_048_576,
                         #[cfg(target_os = "macos")]
                         ModelGraph::NemoChonk(nc) => nc.trained_ctx_len(),
+                        // Not reached: the engine requires `dory2.context_length`, which `from_gguf` reads above.
+                        #[cfg(target_os = "macos")]
+                        ModelGraph::Dory2(_) => self.max_model_len as usize,
                         ModelGraph::Inkling(_, _) => 262_144,
                         ModelGraph::NemotronDecision { engine, .. } => engine.cfg.ctx_len as usize,
                     }
@@ -2813,6 +3214,8 @@ impl Engine {
                 ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
+                #[cfg(target_os = "macos")]
+                ModelGraph::Dory2(_) => bail!("Dory 2 is text only"),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
                 #[cfg(not(target_os = "macos"))]
@@ -2840,6 +3243,21 @@ impl Engine {
         sample: Option<(&SampleCfg, u64)>,
         sink: &mut dyn FnMut(u32) -> bool,
     ) -> Result<usize> {
+        self.chat_tokens_mm_with_cached(text_chunks, images, max_new, sample, None, sink)
+            .map(|(n, _)| n)
+    }
+
+    /// Multimodal streaming generation publishing `cached_prefix_tokens` to `cached_out` before
+    /// token 0 is emitted to `sink` when backed by an image-aware GPU prefix cache (`GlimmerCuda`).
+    pub fn chat_tokens_mm_with_cached(
+        &mut self,
+        text_chunks: &[Vec<u32>],
+        images: &[VisionImage],
+        max_new: usize,
+        sample: Option<(&SampleCfg, u64)>,
+        cached_out: Option<&std::sync::atomic::AtomicUsize>,
+        sink: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<(usize, usize)> {
         let max_new = max_new.min(self.max_model_len as usize);
         let mut segs: Vec<model::vision::InputSegment<'_>> = Vec::with_capacity(text_chunks.len() + images.len());
         for (i, img) in images.iter().enumerate() {
@@ -2857,35 +3275,49 @@ impl Engine {
         }
         match &mut self.backend {
             #[cfg(feature = "vulkan")]
-            Backend::Vulkan { g, gpu, graph, .. } => match graph {
-                ModelGraph::Qwen(_, qg) => qg.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),
-                ModelGraph::Qwen35Metal(qm) => qm.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink),
-                ModelGraph::Qwen35(q35, _) => q35.generate_stream_mm(gpu, &segs, max_new, sample, sink),
-                ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
-                #[cfg(target_os = "macos")]
-                ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
-                #[cfg(target_os = "macos")]
-                ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
-                #[cfg(not(target_os = "macos"))]
-                ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
-                #[cfg(not(target_os = "macos"))]
-                ModelGraph::Hunyuan(_) => bail!("Hy-MT3 is text only"),
-                ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),
-                ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
-                ModelGraph::NemotronH(..) => anyhow::bail!("Nemotron-H is text-only and does not support vision"),
-                ModelGraph::NemotronDecision { .. } => {
-                    anyhow::bail!("model is a decision-only model and does not support vision or generation")
-                }
-            },
+            Backend::Vulkan { g, gpu, graph, .. } => {
+                publish_cached_out(cached_out, 0);
+                let n = match graph {
+                    ModelGraph::Qwen(_, qg) => qg.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),
+                    ModelGraph::Qwen35Metal(qm) => qm.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink),
+                    ModelGraph::Qwen35(q35, _) => q35.generate_stream_mm(gpu, &segs, max_new, sample, sink),
+                    ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
+                    #[cfg(target_os = "macos")]
+                    ModelGraph::Glimmer(_) => bail!("Glimmer is text only"),
+                    #[cfg(target_os = "macos")]
+                    ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
+                    #[cfg(target_os = "macos")]
+                    ModelGraph::Dory2(_) => bail!("Dory 2 is text only"),
+                    #[cfg(not(target_os = "macos"))]
+                    ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
+                    #[cfg(not(target_os = "macos"))]
+                    ModelGraph::Hunyuan(_) => bail!("Hy-MT3 is text only"),
+                    ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),
+                    ModelGraph::Flint(_) => anyhow::bail!("Flint v1.1 is text-only and does not support vision"),
+                    ModelGraph::NemotronH(..) => anyhow::bail!("Nemotron-H is text-only and does not support vision"),
+                    ModelGraph::NemotronDecision { .. } => {
+                        anyhow::bail!("model is a decision-only model and does not support vision or generation")
+                    }
+                }?;
+                Ok((n, 0))
+            }
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph, .. } => {
+                if let CudaGraph::Glimmer(r) = graph {
+                    let hit = r.restore_prefix_mm_or_reset(&segs)?;
+                    publish_cached_out(cached_out, hit);
+                } else {
+                    publish_cached_out(cached_out, 0);
+                }
                 let cuda_sc = sample.map(|(cfg, seed)| cuda_sample(cfg, seed));
                 let sc_ref = cuda_sc.as_ref().map(|(c, seed)| (c, *seed));
-                graph.chat_stream_mm(&segs, max_new, sc_ref, sink).map(|(v, _)| v.len())
+                let (v, st) = graph.chat_stream_mm(&segs, max_new, sc_ref, sink)?;
+                publish_cached_out(cached_out, st.cached_tokens);
+                Ok((v.len(), st.cached_tokens))
             }
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => {
-                let _ = (max_new, sample, sink);
+                let _ = (max_new, sample, cached_out, sink);
                 anyhow::bail!("multimodal inference requires CUDA or Vulkan + mmproj")
             }
         }
@@ -2905,6 +3337,8 @@ impl Engine {
                 ModelGraph::Glimmer(gl) => gl.prime_prefix(gpu, prefix),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(nc) => nc.prime_prefix(prefix),
+                #[cfg(target_os = "macos")]
+                ModelGraph::Dory2(d) => d.prime_prefix(gpu, prefix, true),
                 ModelGraph::Flint(fl) => fl.prime_prefix(gpu, prefix),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::Hunyuan(hy) => hy.prime_prefix(gpu, g.as_ref().expect("gguf"), prefix),
@@ -2933,6 +3367,8 @@ impl Engine {
                 ModelGraph::Glimmer(gl) => gl.prime_prefix(gpu, prefix),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(nc) => nc.prime_prefix(prefix),
+                #[cfg(target_os = "macos")]
+                ModelGraph::Dory2(d) => d.prime_prefix(gpu, prefix, true),
                 ModelGraph::Flint(fl) => fl.prime_prefix(gpu, prefix),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::Hunyuan(hy) => hy.prime_prefix(gpu, g.as_ref().expect("gguf"), prefix),
@@ -2965,6 +3401,8 @@ impl Engine {
                     let logits = nc.eval_logits(ids)?;
                     Ok((logits, nc.last_prefix_hit()))
                 }
+                #[cfg(target_os = "macos")]
+                ModelGraph::Dory2(d) => d.eval_logits(gpu, ids),
                 ModelGraph::Flint(fl) => fl.eval_logits(gpu, ids),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::GlimmerVk(gl, _) => Ok((gl.eval_logits(g.as_ref().expect("gguf"), gpu, ids)?, 0)),
@@ -3009,6 +3447,8 @@ impl Engine {
                 ModelGraph::Glimmer(gl) => return gl.eval_logits_batch(gpu, prefix, suffixes),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(_) => {} // sequential fallback below (prefix cache reuses common prefix)
+                #[cfg(target_os = "macos")]
+                ModelGraph::Dory2(d) => return d.eval_logits_batch(gpu, prefix, suffixes),
             }
         }
         #[cfg(feature = "cuda")]
@@ -3018,6 +3458,10 @@ impl Engine {
         #[cfg(feature = "cuda")]
         if let Backend::Cuda { graph: CudaGraph::Hunyuan(r), .. } = &mut self.backend {
             return r.eval_logits_batch(prefix, suffixes);
+        }
+        #[cfg(feature = "cuda")]
+        if let Backend::Cuda { graph: CudaGraph::Glimmer(r), .. } = &mut self.backend {
+            return r.eval_logits_batch_with_cached(prefix, suffixes);
         }
         let mut out = Vec::with_capacity(suffixes.len());
         let mut total_cached = 0usize;
@@ -3030,6 +3474,16 @@ impl Engine {
             out.push(logits);
         }
         Ok((out, total_cached))
+    }
+
+    /// Returns `true` when single-question (`Q = 1`) `/v1/decisions` & `/v1/systemone` evaluations
+    /// should route through `eval_logits_batch` so ephemeral Global KV stashing preserves warm chat banks.
+    pub fn prefers_ephemeral_single_decision_batch(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if matches!(&self.backend, Backend::Cuda { graph: CudaGraph::Glimmer(_), .. }) {
+            return true;
+        }
+        false
     }
 
     pub fn is_stop_token(&self, t: u32) -> bool {
@@ -3050,6 +3504,8 @@ impl Engine {
             Self::render_chat_hunyuan(system, messages)
         } else if self.model_dialect() == ModelDialect::Glimmer {
             Self::render_chat_glimmer_effort(system, messages, reasoning_effort)
+        } else if self.model_dialect() == ModelDialect::Dory2 {
+            dory2_chat::render_simple_string(system, messages, reasoning_effort)
         } else if self.tok.is_tekken() {
             mistral_chat::render_mistral_v15_simple(system, messages, reasoning_effort)
         } else if self.is_inkling() {
@@ -3075,6 +3531,40 @@ impl Engine {
             .map(|(n, _)| n)
     }
 
+    /// `(server default, maximum)` loop count for engines that take a per-request
+    /// `num_loops` (Dory 2); `None` for every other engine.
+    pub fn loop_limits(&self) -> Option<(u8, u8)> {
+        self.loop_state().map(|(_, default, max)| (default, max))
+    }
+
+    /// `(current, server default, maximum)` loop count; `None` unless Dory 2.
+    pub fn loop_state(&self) -> Option<(u8, u8, u8)> {
+        match &self.backend {
+            #[cfg(all(feature = "vulkan", target_os = "macos"))]
+            Backend::Vulkan { graph: ModelGraph::Dory2(d), .. } => {
+                Some((d.loops() as u8, d.default_loops() as u8, d.max_loops() as u8))
+            }
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
+    /// Set the loop count for the next request: `None` is the server default, never the
+    /// previous request's value. Call under the engine lock before anything reads the
+    /// engine's prefix state. A no-op for engines without a loop count.
+    pub fn set_request_loops(&mut self, n: Option<u8>) -> Result<()> {
+        let _ = n;
+        match &mut self.backend {
+            #[cfg(all(feature = "vulkan", target_os = "macos"))]
+            Backend::Vulkan { graph: ModelGraph::Dory2(d), gpu, .. } => {
+                let want = n.map_or(d.default_loops(), usize::from);
+                d.set_loops(gpu, want)
+            }
+            #[allow(unreachable_patterns)]
+            _ => Ok(()),
+        }
+    }
+
     /// Supply structural prompt boundary hints (`base_end`, `cache_control` breakpoints, session affinity)
     /// for the next prefix-cached prefill call.
     pub fn set_prompt_hints(&mut self, hints: prefix_cache::PromptHints) {
@@ -3095,6 +3585,8 @@ impl Engine {
                 ModelGraph::Glimmer(_) => {}
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(_) => {}
+                #[cfg(target_os = "macos")]
+                ModelGraph::Dory2(d) => d.set_prompt_hints(hints),
             },
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph, .. } => graph.set_prompt_hints(hints),
@@ -3123,6 +3615,8 @@ impl Engine {
                 ModelGraph::Glimmer(_) => prefix_cache::PrefixReport::disabled(prompt_tokens),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(nc) => nc.last_prefix_report(prompt_tokens),
+                #[cfg(target_os = "macos")]
+                ModelGraph::Dory2(d) => d.last_prefix_report(),
             },
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph, .. } => graph.last_prefix_report(prompt_tokens),
@@ -3155,6 +3649,8 @@ impl Engine {
                 ModelGraph::Glimmer(gl) => gl.reusable_prefix_len(ids),
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(nc) => nc.reusable_prefix_len(ids),
+                #[cfg(target_os = "macos")]
+                ModelGraph::Dory2(d) => d.reusable_prefix_len(ids),
             },
             #[cfg(feature = "cuda")]
             Backend::Cuda { graph, .. } => graph.reusable_prefix_len(ids),
@@ -3399,6 +3895,21 @@ impl Engine {
                             let st = nc.chat_stream_with_prediction(ids, max_new, sref, prediction_tokens, &mut s)?;
                             cached = st.cached_tokens;
                             publish_cached_out(cached_out, cached);
+                        }
+                        // The loop count was set for this request (`set_request_loops`) before
+                        // `reusable_prefix_len` was published above. Returns `(emitted, reused)`.
+                        #[cfg(target_os = "macos")]
+                        ModelGraph::Dory2(d) => {
+                            let (_, c) = d.generate_stream_spec(
+                                gpu,
+                                ids,
+                                max_new,
+                                sample,
+                                prediction_tokens,
+                                shadow_views,
+                                &mut s,
+                            )?;
+                            cached = c;
                         }
                         ModelGraph::Flint(fl) => {
                             let greedy = sample.map(|(sc, _)| sc.temp <= 0.0).unwrap_or(true);
@@ -3839,6 +4350,8 @@ pub struct QueuedGenReq {
     pub first_cached: Option<usize>,
     /// Set once the request has stepped aside mid-answer (`LUNATIC_DECODE_SLICE`): what its earlier segments did.
     pub slice: Option<slice::SliceCarry>,
+    /// Per-request loop count (`num_loops`, Dory 2); `None` runs at the server default.
+    pub num_loops: Option<u8>,
 }
 
 impl QueuedGenReq {
@@ -4656,7 +5169,7 @@ pub fn drain_generation_queue(
             drop(eng);
             let mut prev_len = init_len;
             let mut quiet_ticks = 0u32;
-            for _ in 0..8 {
+            for _ in 0..20 {
                 std::thread::sleep(std::time::Duration::from_millis(2));
                 let cur_len = queue.lock().unwrap().len();
                 if cur_len >= max_slots {
@@ -4858,6 +5371,15 @@ pub fn drain_generation_queue(
                 q4.set_yield_any(batch_yields);
                 q4.set_anchor_points(anchor_pts);
             }
+            // Every request sets the loop count (its own, or the server default) before anything
+            // reads the engine's prefix state, so it never runs at the previous request's value.
+            if let Err(e) = eng.set_request_loops(item.num_loops) {
+                let msg = format!("{e:#}");
+                eprintln!("chat error: {msg}");
+                exit_if_device_lost(&e);
+                set_gen_error(&item.error_out, &msg);
+                continue;
+            }
             let sample = item.sample.clone();
             let sample_ref = sample.as_ref().map(|(c, s)| (c, *s));
             let stops = item.stops.clone();
@@ -4874,6 +5396,24 @@ pub fn drain_generation_queue(
                 let mut first_tok: Option<u128> = None;
                 let mut n_gen = 0usize;
                 let mut mm_prompt_toks = item.ids.len();
+                let mut mm_cached = 0usize;
+                let mm_prefix_report = |prompt_toks: usize, cached: usize| -> prefix_cache::PrefixReport {
+                    if cached > 0 {
+                        prefix_cache::PrefixReport {
+                            prompt_tokens: prompt_toks,
+                            restored_tokens: cached,
+                            best_lcp_tokens: cached,
+                            reason: if cached >= prompt_toks {
+                                prefix_cache::MissReason::ExactHit
+                            } else {
+                                prefix_cache::MissReason::PrefixHit
+                            },
+                            ..Default::default()
+                        }
+                    } else {
+                        prefix_cache::PrefixReport::disabled(prompt_toks)
+                    }
+                };
                 let res = (|| -> Result<usize> {
                     let mut enc_imgs = Vec::with_capacity(img_bytes_list.len());
                     for b in &img_bytes_list {
@@ -4895,26 +5435,51 @@ pub fn drain_generation_queue(
                     if let Some(ref p_out) = item.prompt_tokens_out {
                         p_out.store(mm_prompt_toks, std::sync::atomic::Ordering::Release);
                     }
-                    // Multimodal is a prefix-cache bypass; publish the disabled report and the
-                    // LUNATIC_LOG_PREFIX line here because streaming responses have no header
-                    // channel of their own for it.
+                    if let Some(ref rep_out) = item.prefix_report_out {
+                        *rep_out.lock().unwrap() =
+                            Some(prefix_cache::PrefixReport::disabled(mm_prompt_toks));
+                    }
+                    let mut published_mm_rep = false;
+                    let (n, cached) = eng.chat_tokens_mm_with_cached(
+                        &chunks,
+                        &enc_imgs,
+                        item.max_new,
+                        sample_ref,
+                        item.cached_out.as_deref(),
+                        &mut |t| {
+                            if stops.contains(&t) || cancel.load(std::sync::atomic::Ordering::Acquire) {
+                                return false;
+                            }
+                            if !published_mm_rep {
+                                published_mm_rep = true;
+                                let pre_cached = item
+                                    .cached_out
+                                    .as_ref()
+                                    .map(|c| c.load(std::sync::atomic::Ordering::Acquire))
+                                    .unwrap_or(0);
+                                if pre_cached > 0 {
+                                    if let Some(ref rep_out) = item.prefix_report_out {
+                                        *rep_out.lock().unwrap() =
+                                            Some(mm_prefix_report(mm_prompt_toks, pre_cached));
+                                    }
+                                }
+                            }
+                            first_tok.get_or_insert_with(|| t_run.elapsed().as_millis());
+                            n_gen += 1;
+                            if tx.send(t).is_err() {
+                                cancel.store(true, std::sync::atomic::Ordering::Release);
+                                return false;
+                            }
+                            true
+                        },
+                    )?;
+                    mm_cached = cached;
                     publish_prefix_report(
                         &eng.tok,
-                        prefix_cache::PrefixReport::disabled(mm_prompt_toks),
+                        mm_prefix_report(mm_prompt_toks, cached),
                         &item.prefix_report_out,
                     );
-                    eng.chat_tokens_mm(&chunks, &enc_imgs, item.max_new, sample_ref, &mut |t| {
-                        if stops.contains(&t) || cancel.load(std::sync::atomic::Ordering::Acquire) {
-                            return false;
-                        }
-                        first_tok.get_or_insert_with(|| t_run.elapsed().as_millis());
-                        n_gen += 1;
-                        if tx.send(t).is_err() {
-                            cancel.store(true, std::sync::atomic::Ordering::Release);
-                            return false;
-                        }
-                        true
-                    })
+                    Ok(n)
                 })();
                 #[cfg(feature = "vulkan")]
                 if let Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
@@ -4934,7 +5499,7 @@ pub fn drain_generation_queue(
                         unix_ms(),
                         &item.agent,
                         mm_prompt_toks,
-                        0,
+                        mm_cached,
                         first_tok,
                         n_gen,
                         t_run.elapsed().as_millis(),
@@ -5397,6 +5962,7 @@ pub fn drain_generation_queue(
                                         to_admit.into_iter().zip(first_toks).zip(admit_samples)
                                     {
                                         if req.stops.contains(&tok0) || req.tx.tokens().send(tok0).is_err() || req.max_new <= 1 {
+                                            let _ = runner.reset_seq_slot(sl);
                                             free_slots.push(sl);
                                         } else {
                                             let next_cs = cs.map(|(cfg, s)| (cfg, s.wrapping_add(BATCH_SEED_STEP)));
@@ -5424,9 +5990,14 @@ pub fn drain_generation_queue(
                                     set_gen_error(&req.error_out, &msg);
                                 }
                                 for (sl, _) in &to_admit {
+                                    let _ = runner.reset_seq_slot(*sl);
                                     free_slots.push(*sl);
                                 }
                             }
+                        }
+                    } else {
+                        for (sl, _) in &to_admit {
+                            free_slots.push(*sl);
                         }
                     }
                 }
@@ -5439,25 +6010,32 @@ pub fn drain_generation_queue(
                 let b_toks: Vec<u32> = active.iter().map(|s| s.cur_tok).collect();
                 let b_pos: Vec<usize> = active.iter().map(|s| s.pos).collect();
                 let b_samp: Vec<Option<(cuda::CudaSampleCfg, u64)>> = active.iter().map(|s| s.sample).collect();
-                let all_greedy = b_samp.iter().all(|s| s.is_none_or(|(c, _)| c.temp <= 0.0));
 
-                if all_greedy && spec_cooldown == 0 && runner.can_batched_spec(&b_slots, &b_pos) {
-                    let multi_preds = match runner.step_batched_spec_slots(&b_slots, &b_toks, &b_pos) {
+                if spec_cooldown == 0 && runner.can_batched_spec_with_samples(&b_slots, &b_pos, &b_samp) {
+                    let multi_preds = match runner.step_batched_spec_slots_with_samples(&b_slots, &b_toks, &b_pos, &b_samp) {
                         Ok(p) => p,
                         Err(e) => {
                             let msg = format!("{e:#}");
-                            eprintln!("cuda step_batched_spec_slots failed: {msg}");
+                            eprintln!("cuda step_batched_spec_slots_with_samples failed: {msg}");
                             for st in &active {
                                 set_gen_error(&st.error_out, &msg);
+                                let _ = runner.reset_seq_slot(st.slot);
                             }
                             break;
                         }
                     };
                     let tot_prod: usize = multi_preds.iter().map(|v| v.len()).sum();
-                    if tot_prod * 10 < multi_preds.len() * 19 {
+                    let is_block_spec = matches!(runner, CudaGraph::Glimmer(_));
+                    let low_round = if is_block_spec {
+                        // Block-4..16 DFlash-2 adds ~15% step latency, breaking even above ~1.15 tok/slot.
+                        tot_prod * 20 < multi_preds.len() * 23
+                    } else {
+                        tot_prod * 10 < multi_preds.len() * 19
+                    };
+                    if low_round {
                         spec_low_streak += 1;
-                        if spec_low_streak >= 3 {
-                            spec_cooldown = 16;
+                        if spec_low_streak >= if is_block_spec { 6 } else { 3 } {
+                            spec_cooldown = if is_block_spec { 4 } else { 16 };
                             spec_low_streak = 0;
                         }
                     } else {
@@ -5466,6 +6044,7 @@ pub fn drain_generation_queue(
                     let mut next_active = Vec::with_capacity(active.len());
                     for (mut st, toks) in active.into_iter().zip(multi_preds) {
                         let mut done = false;
+                        let mut emitted_in_round = 0usize;
                         for tok in toks {
                             st.pos += 1;
                             if st.stops.contains(&tok) || st.tx.send(tok).is_err() {
@@ -5473,6 +6052,7 @@ pub fn drain_generation_queue(
                                 break;
                             }
                             st.emitted += 1;
+                            emitted_in_round += 1;
                             st.cur_tok = tok;
                             if st.emitted >= st.max_new || st.pos + 1 >= slot_ctx_cap {
                                 done = true;
@@ -5480,8 +6060,12 @@ pub fn drain_generation_queue(
                             }
                         }
                         if done {
+                            let _ = runner.reset_seq_slot(st.slot);
                             free_slots.push(st.slot);
                         } else {
+                            if let Some((_, ref mut seed)) = st.sample {
+                                *seed = seed.wrapping_add((emitted_in_round as u64).wrapping_mul(BATCH_SEED_STEP));
+                            }
                             next_active.push(st);
                         }
                     }
@@ -5497,6 +6081,7 @@ pub fn drain_generation_queue(
                         eprintln!("cuda step_batched_slots failed: {msg}");
                         for st in &active {
                             set_gen_error(&st.error_out, &msg);
+                            let _ = runner.reset_seq_slot(st.slot);
                         }
                         break;
                     }
@@ -5506,11 +6091,13 @@ pub fn drain_generation_queue(
                 for (mut st, tok) in active.into_iter().zip(preds) {
                     st.pos += 1;
                     if st.stops.contains(&tok) || st.tx.send(tok).is_err() {
+                        let _ = runner.reset_seq_slot(st.slot);
                         free_slots.push(st.slot);
                         continue;
                     }
                     st.emitted += 1;
                     if st.emitted >= st.max_new || st.pos + 1 >= slot_ctx_cap {
+                        let _ = runner.reset_seq_slot(st.slot);
                         free_slots.push(st.slot);
                         continue;
                     }
@@ -5564,6 +6151,7 @@ mod queue_order_tests {
             batch: false,
             first_cached: None,
             slice: None,
+            num_loops: None,
         };
         (r, rx)
     }
@@ -6240,6 +6828,49 @@ mod queue_order_tests {
         Ok(())
     }
 
+    #[test]
+    fn split_prompt_with_images_glimmer_wraps_image_start_and_end() -> anyhow::Result<()> {
+        use super::split_prompt_with_images_tokens;
+        use crate::ModelDialect;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut vocab = serde_json::Map::new();
+        let mut extra_idx = 0u32;
+        for b in 0u8..=255u8 {
+            let cpt = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+                b as u32
+            } else {
+                let c = 256 + extra_idx;
+                extra_idx += 1;
+                c
+            };
+            vocab.insert(char::from_u32(cpt).unwrap().to_string(), serde_json::json!(b as u32));
+        }
+        let tok_json = serde_json::json!({
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+            "added_tokens": [
+                {"id": 200080, "content": "<|image_start|>", "special": true},
+                {"id": 200081, "content": "<|image_end|>", "special": true},
+                {"id": 200092, "content": "<|patch|>", "special": true},
+                {"id": 200001, "content": "<|eot|>", "special": true}
+            ]
+        });
+        std::fs::write(dir.path().join("tokenizer.json"), tok_json.to_string())?;
+        std::fs::write(dir.path().join("config.json"), r#"{"model_type":"muse_glimmer"}"#)?;
+        std::fs::write(dir.path().join("tokenizer_config.json"), r#"{"eos_token":"<|eot|>"}"#)?;
+        let tok = tokenizer::Tokenizer::from_hf_dir(dir.path())?;
+
+        let prompt = format!("Compare {IMAGE_SENTINEL} and {IMAGE_SENTINEL} carefully.<|eot|>");
+        let chunks = split_prompt_with_images_tokens(&tok, ModelDialect::Glimmer, &prompt, 2, false)?;
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].last().copied(), Some(200080), "chunk[0] must end with <|image_start|>");
+        assert_eq!(chunks[1].first().copied(), Some(200081), "chunk[1] must start with <|image_end|>");
+        assert_eq!(chunks[1].last().copied(), Some(200080), "chunk[1] must end with <|image_start|>");
+        assert_eq!(chunks[2].first().copied(), Some(200081), "chunk[2] must start with <|image_end|>");
+        assert_eq!(chunks[2].last().copied(), Some(200001), "chunk[2] must preserve trailing <|eot|>");
+        Ok(())
+    }
+
     #[cfg(feature = "vulkan")]
     #[test]
     fn translation_batch_error_sets_gen_error_on_remaining_live_items() {
@@ -6307,6 +6938,79 @@ mod queue_order_tests {
         let cached_out = AtomicUsize::new(0);
         publish_cached_out(Some(&cached_out), 64);
         assert_eq!(cached_out.load(Ordering::Acquire), 64);
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn glimmer_cuda_rejects_multislot_with_tp2_or_over_64() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut vocab = serde_json::Map::new();
+        let mut extra_idx = 0u32;
+        for b in 0u8..=255u8 {
+            let cpt = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+                b as u32
+            } else {
+                let c = 256 + extra_idx;
+                extra_idx += 1;
+                c
+            };
+            vocab.insert(char::from_u32(cpt).unwrap().to_string(), serde_json::json!(b as u32));
+        }
+        let tok_json = serde_json::json!({
+            "model": {"type": "BPE", "vocab": vocab, "merges": []},
+            "added_tokens": [{"id": 256, "content": "<|eot|>", "special": true}]
+        });
+        std::fs::write(dir.path().join("tokenizer.json"), tok_json.to_string())?;
+        std::fs::write(dir.path().join("config.json"), r#"{"model_type":"muse_glimmer"}"#)?;
+        std::fs::write(dir.path().join("tokenizer_config.json"), r#"{"eos_token":"<|eot|>"}"#)?;
+
+        unsafe { std::env::set_var("LUNATIC_SLOTS", "4") };
+        let tp2_err = match crate::Engine::open_with_all_opts(
+            dir.path(),
+            None,
+            0,
+            8192,
+            None,
+            false,
+            false,
+            false,
+            2,
+            None,
+            None,
+            true,
+        ) {
+            Ok(_) => panic!("expected --slots 4 --tp 2 on Muse Glimmer to be rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            tp2_err.to_string().contains("requires TP=1"),
+            "unexpected error for --slots 4 --tp 2: {tp2_err:#}"
+        );
+
+        unsafe { std::env::set_var("LUNATIC_SLOTS", "65") };
+        let over_err = match crate::Engine::open_with_all_opts(
+            dir.path(),
+            None,
+            0,
+            8192,
+            None,
+            false,
+            false,
+            false,
+            1,
+            None,
+            None,
+            true,
+        ) {
+            Ok(_) => panic!("expected --slots 65 on Muse Glimmer to be rejected"),
+            Err(e) => e,
+        };
+        unsafe { std::env::remove_var("LUNATIC_SLOTS") };
+        assert!(
+            over_err.to_string().contains("1..=64"),
+            "unexpected error for --slots 65: {over_err:#}"
+        );
+        Ok(())
     }
 }
 

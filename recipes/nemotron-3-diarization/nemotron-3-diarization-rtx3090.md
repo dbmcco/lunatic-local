@@ -2,7 +2,7 @@
 
 Native zero-`cuBLAS` CUDA (`sm_86`) speaker diarisation ("who spoke when") for **`nvidia/Nemotron-3-Diarization`** (31-layer bidirectional Transformer encoder `d=512`, 8 heads, RoPE, Tensor-Core HMMA sub-pixel upsampling head, up to 8 speakers, licence OpenMDW-1.1). It runs offline over whole recordings of any length using 340-frame chunks with 40 frames of look-ahead, a 264-frame streaming speaker cache, and per-shape CUDA Graph capture.
 
-This is the same `Nemotron3DiarCuda` engine that runs on Blackwell (`sm_120a`, [Blackwell recipe](nemotron-3-diarization-blackwell.md)): every kernel is standard `sm_80+` HMMA, compiled into the dual-arch (`sm_120a + sm_86`) cubins. `--device <N>` / `LUNATIC_CUDA_DEVICE` selects a GPU on multi-GPU hosts, and multi-card hosts work with identical per-card results.
+This is the same `Nemotron3DiarCuda` engine that runs on Blackwell (`sm_120a`, [Blackwell recipe](nemotron-3-diarization-blackwell.md)) and DGX Spark (`sm_121a`, [DGX Spark recipe](nemotron-3-diarization-dgx-spark.md)): every kernel is standard `sm_80+` HMMA, compiled into the dual-arch (`sm_120a + sm_86`) cubins. `--device <N>` / `LUNATIC_CUDA_DEVICE` selects a GPU on multi-GPU hosts, and multi-card hosts work with identical per-card results.
 
 The model labels speakers and does not transcribe. Pair it with Cohere Transcribe 2.0 or Nemotron 3.5 ASR (`--diarizer`) to get speaker-labelled words and turns.
 
@@ -77,3 +77,8 @@ All figures below were **measured** on Ubuntu 24.04 (Linux 6.8, `--release --loc
   - Free-running frame agreement: **1.00000** on both the 60 s 2-speaker clip and the 97.6 s 7-speaker clip.
 - **Test suites passing on RTX 3090 (`LUNATIC_REQUIRE_GPU=1`):** `nemotron3_diar_cuda` (`9/9`, including `diar_gather_ln_f32`, `diar_head_out_f32`, masked `asr_whisp_enc_attn_d64`, `gpu_mel_matches_cpu_frontend`, teacher-forced and free-running parity), `asr_cuda_parity` (`7/7`), `diar_live` (`2/2`), `diar_cli` (`2/2`), and `diar_server` (`1/1` with Cohere Transcribe 2.0).
 - The engine was previously qualified on Blackwell RTX PRO 6000 / RTX 5090 / RTX 5060 Ti (including AMI 6-meeting DER **8.45 %** vs. Transformers CPU f32 **8.46 %**); see [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md) and the [Blackwell recipe](nemotron-3-diarization-blackwell.md). Reference clips built from the model-card demo stand in for AMI here, so no DER claim is made for this run.
+
+
+## Verified on RTX 4090 (`sm_89`)
+
+`perf_diar` on the same 97.6 s 7-speaker clip (`4` steps) measures **10.26 ms** (`9,513×` RTFx; mel `0.81 ms`, embed `0.04 ms`, steps `8.85 ms`, cache `0.33 ms`) and the 99.67-minute tiled stress clip (`5,980 s`, 220 steps, 8 speakers) **660.4 ms** (`9,055×` RTFx; steps `567.0 ms`, mel `52.9 ms`). `0.20–0.28 GiB` VRAM. `nemotron3_diar_cuda` passes 9/9 on `sm_89` (the `NEMOTRON_DIAR_REF`-gated parity tests need the Transformers reference clips and were not re-run); the `diar_qkv_rope` vs `nt_pee_qkv_norm_rope` test now allows the 1 f16 ULP that `ptxas` FMA contraction produces between the two kernels. Proxy `diar_device` marks `(8, 9)` eligible. Full table: [docs/BENCHMARKS.md](../../docs/BENCHMARKS.md#7b-native-asr-diarisation-translation--tts-on-1-rtx-4090-sm_89-ada).

@@ -2126,9 +2126,27 @@ pub struct NcWideResArgs {
     pub num_residuals: i32,
     pub max_forget: f32,
     pub eps: f32,
-    pub _pad: i32,
+    /// Bit 0: GGUF pre-activated hyper-connection coefficients (`sigmoid(read)`,
+    /// `2*sigmoid(write)`, `diag(1 - max_forget*sigmoid(-ret))`). Bit 1: F32 coefficient buffers.
+    /// Bit 2: full `num_residuals x num_residuals` `mix3` matrix (GGUF) instead of diagonal retention.
+    pub flags: i32,
+    /// const f32* [num_residuals * num_residuals] full mix matrix (GGUF, `flags & 4`).
+    pub mix3: DPtr,
 }
-const _: () = assert!(std::mem::size_of::<NcWideResArgs>() == 112);
+const _: () = assert!(std::mem::size_of::<NcWideResArgs>() == 120);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct NcPackRowsArgs {
+    pub src: DPtr,
+    pub dst: DPtr,
+    pub m: i32,
+    pub cols: i32,
+    pub dst_stride: i32,
+    pub dst_off: i32,
+}
+const _: () = assert!(std::mem::size_of::<NcPackRowsArgs>() == 32);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -2174,16 +2192,20 @@ const _: () = assert!(std::mem::size_of::<NcGdpConvArgs>() == 56);
 pub struct NcGdpPrepArgs {
     pub qkv_conv: DPtr,    // const bf16* [num_tokens, conv_dim]
     pub proj_all: DPtr,    // const bf16* [num_tokens, proj_stride]
-    pub a_log: DPtr,       // const bf16* [n_heads]
-    pub dt_bias: DPtr,     // const bf16* [n_heads]
+    pub a_log: DPtr,       // const bf16* [n_heads] (HF) or pre-negated f32 [n_heads] (GGUF)
+    pub dt_bias: DPtr,     // const bf16* [n_heads] (HF) or f32 [n_heads] (GGUF)
     pub prep_qk_out: DPtr, // f32* [num_tokens, n_heads, 4, 128] ([k0, k1, k2, q_scaled])
     pub prep_gb_out: DPtr, // f32* [num_tokens, n_heads, 4] ([g, beta0, beta1, beta2])
     pub num_tokens: i32,
     pub n_heads: i32,
     pub proj_stride: i32,
-    pub _pad: i32,
+    /// Bit 0: GGUF update-major (`u * H + h`) K/V/beta layout. Bit 1: f32 `a_log`/`dt_bias`.
+    pub flags: i32,
+    /// GGUF `ssm.decay_min` lower bound (`< 0` enables the clamp).
+    pub decay_min: f32,
+    pub _pad2: i32,
 }
-const _: () = assert!(std::mem::size_of::<NcGdpPrepArgs>() == 64);
+const _: () = assert!(std::mem::size_of::<NcGdpPrepArgs>() == 72);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -2203,8 +2225,11 @@ pub struct NcGdpRecurArgs {
     pub n_heads: i32,
     pub proj_stride: i32,
     pub eps: f32,
+    /// Bit 0: GGUF update-major (`u * H + h`) V layout. Bit 1: f32 `a_log`/`dt_bias`.
+    pub flags: i32,
+    pub decay_min: f32,
 }
-const _: () = assert!(std::mem::size_of::<NcGdpRecurArgs>() == 104);
+const _: () = assert!(std::mem::size_of::<NcGdpRecurArgs>() == 112);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -2411,8 +2436,15 @@ pub struct NcDsaTopkGatherArgs {
     pub slot_stride_elems: i32,
     pub sync_idx: i32,
     pub syncs_per_step: i32,
+    /// Local shard key count (`[key_offset, key_offset + shard_len)`); clamps `valid_len + row`.
+    pub shard_len: i32,
+    /// Device position (`const i32* [1]`, 0 => use `base_pos`) so graph-captured decode steps
+    /// recompute the causal `valid_len` per replay instead of reusing the capture-time value.
+    pub pos_ptr: DPtr,
+    pub base_pos: i32,
+    pub _pad_vl: i32,
 }
-const _: () = assert!(std::mem::size_of::<NcDsaTopkGatherArgs>() == 96);
+const _: () = assert!(std::mem::size_of::<NcDsaTopkGatherArgs>() == 120);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -2515,6 +2547,7 @@ const _: () = assert!(std::mem::size_of::<NcMoeMxfp4DedupArgs>() == 88);
 impl_kargs!(
     NcEmbedWideArgs,
     NcWideResArgs,
+    NcPackRowsArgs,
     NcClampRelu2Args,
     NcLayerNormArgs,
     NcGdpConvArgs,
@@ -2540,6 +2573,7 @@ impl_kargs!(
     NcMoeMxfp4DedupArgs,
     GlimmerElemArgs,
     GlimmerAttnArgs,
+    GlimmerPagedAttnArgs,
     GlimmerHeadArgs,
     GlimmerDf2Args
 );
@@ -2588,14 +2622,43 @@ pub struct GlimmerAttnArgs {
     pub n_head: i32,
     pub n_kv: i32,
     pub n_swa: i32,            // 0 = global NoPE, >0 = sliding window (2048)
-    pub split_k_and_flags: i32,// [15:0]=split_k, bit 16=kv_q8, bit 17=use_rope, bit 18=fused_qkvg
-    pub gate_row_stride: i32,  // floats between token rows in gate_in
+    pub split_k_and_flags: i32,// [15:0]=split_k, bit 16=kv_q8, bit 17=use_rope, bit 18=fused_qkvg, bit 19=wide_q256, bit 20=bf16_io, bit 21=paged_batched
+    pub gate_row_stride: i32,  // elements between token rows in gate_in (f32, or bf16 when bit 20 is set)
     pub eps: f32,
     pub rope_base: f32,
     pub kq_scale: f32,
     pub _pad: i32,
 }
 const _: () = assert!(std::mem::size_of::<GlimmerAttnArgs>() == 152);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GlimmerPagedAttnArgs {
+    pub q_out: DPtr,             // f32* or bf16_t* [M, n_head * 128]
+    pub qkvg_or_q: DPtr,         // const f32* or bf16_t* (fused [M, qkvg_dim] or split q [M, n_head * 128])
+    pub k_in: DPtr,              // const f32* or bf16_t* [M, n_kv * 128] (split only)
+    pub v_in: DPtr,              // const f32* or bf16_t* [M, n_kv * 128] (split only)
+    pub qk_norms: DPtr,          // const f32* [256] ([q_norm[128], k_norm[128]])
+    pub kv_pool: DPtr,           // u32* (`d_swa_slots` when n_swa > 0, `d_glob_pages` when n_swa == 0)
+    pub row_slots: DPtr,         // const i32* [M]
+    pub row_positions: DPtr,     // const i32* [M]
+    pub page_table: DPtr,        // const i32* [n_slots * max_pages_per_slot]
+    pub part_o: DPtr,            // f32* [M * split_k * n_head * 128]
+    pub part_ml: DPtr,           // float2* [M * split_k * n_head]
+    pub m: i32,
+    pub layer_slot: i32,
+    pub n_pool_layers: i32,
+    pub kv_len: i32,             // swa_ring_len when n_swa > 0, 256 when n_swa == 0
+    pub max_pages_per_slot: i32,
+    pub n_head: i32,
+    pub n_kv: i32,
+    pub n_swa: i32,              // 0 = paged global NoPE, >0 = per-slot sliding window ring
+    pub split_k_and_flags: i32,
+    pub eps: f32,
+    pub rope_base: f32,
+    pub kq_scale: f32,
+}
+const _: () = assert!(std::mem::size_of::<GlimmerPagedAttnArgs>() == 136);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

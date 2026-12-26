@@ -127,6 +127,7 @@ pub struct Tokenizer {
     extra_stops: Vec<u32>,
     is_qwen4: bool,
     is_qwen35: bool,
+    is_dory2: bool,
     is_tekken: bool,
     is_gpt4o_pre: bool,
     res: Vec<fancy_regex::Regex>,
@@ -236,6 +237,7 @@ impl Tokenizer {
         specials.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
         let is_qwen4 = pre_name == "qwen4" || arch == "qwen4exp";
         let is_qwen35 = arch == "qwen35" || arch == "qwen35moe";
+        let is_dory2 = arch == "dory2";
         let (pre, ignore_merges) = match pre_name {
             // llama.cpp's Inkling converter writes `"inkling"`; older exports used `"inkling2"`.
             "inkling2" | "inkling" | "gpt-4o" => (PRE_GPT4O, true),
@@ -247,7 +249,7 @@ impl Tokenizer {
             // Missing/unrecognized `tokenizer.ggml.pre`: fall back to the architecture instead
             // of silently selecting the Qwen3.5 pre-tokenizer for Inkling/Flint/NemoChonk weights.
             _ => match arch {
-                "inkling2_loop" | "inkling2" => (PRE_GPT4O, true),
+                "inkling2_loop" | "inkling2" | "muse-glimmer" => (PRE_GPT4O, true),
                 "flint" => (PRE_FLINT, false),
                 "nemochonk" => (PRE_TEKKEN_NUM3, true),
                 _ => (PRE_QWEN35, is_qwen4),
@@ -314,6 +316,7 @@ impl Tokenizer {
             extra_stops,
             is_qwen4,
             is_qwen35,
+            is_dory2,
             is_tekken,
             is_gpt4o_pre: std::ptr::eq(pre, PRE_GPT4O),
             res,
@@ -433,6 +436,7 @@ impl Tokenizer {
             extra_stops: Vec::new(),
             is_qwen4: false,
             is_qwen35: false,
+            is_dory2: false,
             is_tekken: true,
             is_gpt4o_pre: false,
             res,
@@ -625,8 +629,21 @@ impl Tokenizer {
                 .and_then(|t| t.get("model_type"))
                 .and_then(|v| v.as_str())
                 .is_some_and(is_qwen35_model_type);
+        let is_glimmer = matches!(model_type, "muse_glimmer" | "muse_glimmer_text")
+            || cfg_val
+                .as_ref()
+                .and_then(|c| c.get("text_config"))
+                .and_then(|t| t.get("model_type"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| matches!(s, "muse_glimmer" | "muse_glimmer_text"))
+            || cfg_val
+                .as_ref()
+                .and_then(|c| c.get("architectures"))
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some("MuseGlimmerForConditionalGeneration")));
         let is_inkling = model_type.starts_with("inkling2") || special_id_of.contains_key("<|end_message|>");
         let is_qwen4 = !is_inkling
+            && !is_glimmer
             && (model_type.starts_with("qwen4")
                 || tok_class == "Qwen4Tokenizer"
                 || cfg_val
@@ -667,6 +684,13 @@ impl Tokenizer {
                 .or_else(|| id_of.get("<|content_model_end_sampling|>"))
                 .copied()
                 .unwrap_or(200_006);
+            (PRE_GPT4O, true, None, cfg_eos.unwrap_or(fallback_eos))
+        } else if is_glimmer {
+            let fallback_eos = special_id_of
+                .get("<|end_of_text|>")
+                .or_else(|| id_of.get("<|end_of_text|>"))
+                .copied()
+                .unwrap_or(200_001);
             (PRE_GPT4O, true, None, cfg_eos.unwrap_or(fallback_eos))
         } else if is_qwen4 {
             let im_end = special_id_of
@@ -719,8 +743,9 @@ impl Tokenizer {
             extra_stops,
             is_qwen4,
             is_qwen35,
+            is_dory2: false,
             is_tekken: false,
-            is_gpt4o_pre: is_inkling,
+            is_gpt4o_pre: is_inkling || is_glimmer,
             res,
             ignore_merges,
             normalize_nfc: false,
@@ -876,6 +901,7 @@ impl Tokenizer {
             extra_stops: Vec::new(),
             is_qwen4: false,
             is_qwen35,
+            is_dory2: false,
             is_tekken: false,
             is_gpt4o_pre: false,
             res,
@@ -890,12 +916,13 @@ impl Tokenizer {
     pub fn extra_stops(&self) -> &[u32] { &self.extra_stops }
     pub fn is_qwen4(&self) -> bool { self.is_qwen4 }
     pub fn is_qwen35(&self) -> bool { self.is_qwen35 }
+    pub fn is_dory2(&self) -> bool { self.is_dory2 }
     pub fn is_tekken(&self) -> bool { self.is_tekken }
 
-    /// Canonical all-or-nothing `<tool_call>` / `</tool_call>` pair for Qwen3.x/Qwen4 tool
+    /// Canonical all-or-nothing `<tool_call>` / `</tool_call>` pair for Qwen3.x/Qwen4/Dory 2.0 tool
     /// protocol parsing. Both IDs must exist so a half-enabled parser is impossible.
     pub fn qwen_tool_call_ids(&self) -> Option<(u32, u32)> {
-        if !(self.is_qwen4 || self.is_qwen35) {
+        if !(self.is_qwen4 || self.is_qwen35 || self.is_dory2) {
             return None;
         }
         Some((self.special_id("<tool_call>")?, self.special_id("</tool_call>")?))
@@ -2089,9 +2116,7 @@ mod tests {
         assert_eq!(tok.qwen_tool_call_ids(), None);
     }
 
-    #[test]
-    fn gguf_inkling_pre_and_arch_fallbacks_enable_gpt4o_ascii_fast_path() {
-        fn build_tok_gguf(arch: &str, pre: Option<&str>, tool_tokens: bool) -> Tokenizer {
+    fn build_tok_gguf(arch: &str, pre: Option<&str>, tool_tokens: bool) -> Tokenizer {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("tok.gguf");
             let mut vocab: Vec<String> = (0u8..=255u8).map(|b| Tokenizer::byte_encode(&[b])).collect();
@@ -2157,6 +2182,8 @@ mod tests {
             Tokenizer::from_gguf(&g).unwrap()
         }
 
+    #[test]
+    fn gguf_inkling_pre_and_arch_fallbacks_enable_gpt4o_ascii_fast_path() {
         let t_inkling = build_tok_gguf("inkling2_loop", Some("inkling"), false);
         assert!(t_inkling.is_gpt4o_pre, "pre_name == \"inkling\" must enable is_gpt4o_pre");
 
@@ -2172,6 +2199,63 @@ mod tests {
         let t = build_tok_gguf("qwen35moe", Some("qwen35"), true);
         assert!(t.is_qwen35());
         assert_eq!(t.qwen_tool_call_ids(), Some((256, 257)));
+    }
+
+    #[test]
+    fn glimmer_hf_dir_selects_gpt4o_pretokenizer_and_matches_3digit_splits() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = serde_json::json!({
+            "architectures": ["MuseGlimmerForConditionalGeneration"],
+            "model_type": "muse_glimmer",
+            "text_config": {
+                "model_type": "muse_glimmer_text",
+                "bos_token_id": 260,
+                "eos_token_id": 261
+            }
+        });
+        std::fs::write(dir.path().join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+
+        let mut vocab = serde_json::Map::new();
+        for b in 0u8..=255 {
+            vocab.insert(Tokenizer::byte_encode(&[b]), serde_json::Value::from(b as u64));
+        }
+        vocab.insert(Tokenizer::byte_encode(b"948"), serde_json::Value::from(256u64));
+        vocab.insert(Tokenizer::byte_encode(b"12"), serde_json::Value::from(257u64));
+        vocab.insert(Tokenizer::byte_encode(b"774"), serde_json::Value::from(258u64));
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "model": {
+                "type": "BPE",
+                "ignore_merges": true,
+                "vocab": vocab,
+                "merges": []
+            },
+            "added_tokens": [
+                { "id": 260, "content": "<|begin_of_text|>", "special": true },
+                { "id": 261, "content": "<|end_of_text|>", "special": true },
+                { "id": 262, "content": "<|eot|>", "special": true }
+            ]
+        });
+        std::fs::write(dir.path().join("tokenizer.json"), serde_json::to_vec(&tok_json).unwrap()).unwrap();
+
+        let tok = Tokenizer::from_hf_dir(dir.path()).unwrap();
+        assert!(tok.is_gpt4o_pre, "Muse Glimmer HF dir must select PRE_GPT4O");
+        assert_eq!(tok.bos(), None);
+        assert_eq!(tok.eos(), 261);
+        // `PRE_GPT4O` splits `\p{N}{1,3}`, so `"94812"` resolves directly to `[256 ("948"), 257 ("12")]`
+        // instead of 5 single-digit byte tokens under `PRE_QWEN35` (`\p{N}`).
+        assert_eq!(tok.encode("94812").unwrap(), vec![256, 257]);
+    }
+
+    #[test]
+    fn dory2_flag_and_tool_call_ids_follow_the_architecture() {
+        let dory = build_tok_gguf("dory2", Some("tekken"), true);
+        assert!(dory.is_dory2());
+        assert_eq!(dory.qwen_tool_call_ids(), Some((256, 257)));
+        // Same Tekken vocabulary and tool tokens under another architecture: not Dory.
+        let other = build_tok_gguf("nemochonk", Some("tekken"), true);
+        assert!(!other.is_dory2());
+        assert_eq!(other.qwen_tool_call_ids(), None);
     }
 
     #[test]

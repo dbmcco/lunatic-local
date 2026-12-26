@@ -18,6 +18,21 @@ pub mod catalog;
 pub mod glimmer_bench_cuda;
 pub mod probe;
 
+/// File `serve --kv-snapshot` uses for `model_id` under `dir` (the proxy's `kv_cache_dir`, or
+/// `LUNATIC_KV_SNAPSHOT_DIR`): IDs may contain `/` and `:`, which file names cannot.
+pub fn kv_snapshot_file(dir: &std::path::Path, model_id: &str) -> std::path::PathBuf {
+    let safe: String = model_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '_' })
+        .collect();
+    dir.join(format!("{safe}.kv"))
+}
+
+/// `serve` treats these `--kv-snapshot` values as disabled instead of a path.
+pub fn kv_snapshot_disabled(value: &str) -> bool {
+    matches!(value.trim(), "0" | "off" | "false" | "none")
+}
+
 pub fn version_string() -> String {
     format!("lunatic-local {}", env!("CARGO_PKG_VERSION"))
 }
@@ -43,6 +58,9 @@ pub const BOOL_FLAGS: &[&str] = &[
     "--json",
     "--leading-space-words",
     "--cpu",
+    "--vad",
+    "--no-vad",
+    "--no-whisper-filter",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,7 +115,7 @@ pub fn render_help(topic: HelpTopic) -> String {
         HelpTopic::Overview => format!(
             "{ver} — High-throughput local LLM/VLM inference & calibrated decision server
 Backends: Apple Silicon Metal 4 (macOS), Vulkan XMX/WMMA (Linux), NVIDIA CUDA sm_120a/sm_86/sm_121a (Linux)
-Architectures: nemochonk (Mistral 5 Nano), hunyuan-dense (Hy-MT3-1.8B, Metal, Vulkan & CUDA), muse-glimmer (Muse Glimmer 1.5, CUDA, Metal & Vulkan), qwen35, qwen35moe (Qwen 3.5/3.6/3.8), qwen4/qwen4exp, nemotron_h/nemotron_h_moe (Nemotron 3/3.5), mistral3 (Nemotron-3.5-Decision), inkling2_loop, flint, mmproj ViT
+Architectures: nemochonk (Mistral 5 Nano), hunyuan-dense (Hy-MT3-1.8B, Metal, Vulkan & CUDA), muse-glimmer (Muse Glimmer 1.5, CUDA, Metal & Vulkan), qwen35, qwen35moe (Qwen 3.5/3.6/3.8), qwen4/qwen4exp, nemotron_h/nemotron_h_moe (Nemotron 3/3.5), mistral3 (Nemotron-3.5-Decision), inkling2_loop, flint, dory2 (Dory 2.0 4B, Metal), mmproj ViT
 
 USAGE:
   lunatic-local <COMMAND> [OPTIONS]
@@ -153,6 +171,8 @@ KEY `serve` OPTIONS:
   --moe-cache-bias <FLOAT>        Optional tail-rank (ranks 5..8) residency tie-breaker (e.g. 0.35; 0 = lossless) [default: 0]
   --moe-profile <PATH>            Explicit persistent MoE routing stats profile path [default: <model>.moe.prof]
   --no-moe-profile                Disable reading and writing persistent <model>.moe.prof routing telemetry
+  --kv-snapshot <PATH>           Qwen4 GPU: save the active conversation's KV cache + anchors to PATH at shutdown and reload it at startup
+                                  (off disables; or set LUNATIC_KV_SNAPSHOT_DIR for <dir>/<model name>.kv; proxy: kv_cache_dir + kv_cache)
 
 HTTP ENDPOINTS (`lunatic-local serve`):
   GET  /v1/models                 Active model ID, supported surfaces (`chat`, `decisions`, `systemone`), vision status
@@ -244,8 +264,14 @@ DESCRIPTION:
   OpenAI, Anthropic, and SystemOne decision endpoints.
   For a speech checkpoint directory, serves /v1/audio/transcriptions instead. Whisper Large v3
   (not Turbo) also supports /v1/audio/translations to English. Check GET /v1/models for surfaces.
-  ASR options: --quant <format> (default q4_1), --mode verbatim|clean, --max-tokens <N>,
-  --device <N|cpu> (CPU Cohere Nano works on x86_64 without a GPU).
+  ASR options: --quant <format> (default q4_1), --mode verbatim|clean (default verbatim), --max-tokens <N>,
+  --device <N|cpu> (CPU Cohere Nano / Whisper work on x86_64 without a GPU),
+  --vad / --no-vad / --vad-model <path> / --vad-threshold <F> / --vad-min-speech-ms <MS> /
+  --vad-min-silence-ms <MS> / --vad-pad-ms <MS> (Silero VAD v5/v6 CPU pre-filter; auto-enabled
+  for Whisper when weights are present, opt-in for Cohere; HTTP accepts vad_filter, vad_threshold,
+  vad_min_speech_ms, vad_min_silence_ms, vad_pad_ms),
+  --no-whisper-filter / --no-speech-threshold <F> / --logprob-threshold <F> /
+  --compression-ratio-threshold <F> (Whisper built-in silence/loop gate; overridable per HTTP/JSONL request).
   --diarizer <diar_dir> (Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan or NVIDIA CUDA; Cohere or Nemotron ASR) also loads
   Nemotron-3-Diarization: response_format=diarized_json, or verbose_json with diarize=true, labels words
   and turns with speakers.
@@ -389,6 +415,17 @@ OPTIONS:
                       Cohere / Whisper also accept hybrid (F16 encoder, Q8_0 decoder)
   --mode <mode>       Cohere: verbatim (default) or clean
   --max-tokens <N>    Cohere / Whisper: maximum generated tokens per chunk (default 448)
+  --vad               Enable Silero VAD v5/v6 speech filter before ASR (auto-discovered or --vad-model)
+  --no-vad            Disable Silero VAD even if weights are discovered (Whisper default)
+  --vad-model <path>  Path to ggml-silero-v5/v6*.bin or silero-vad*.safetensors
+  --vad-threshold <F> Speech probability threshold [default: 0.5]
+  --vad-min-speech-ms <MS>   Minimum speech span in ms [default: 100]
+  --vad-min-silence-ms <MS>  Minimum silence split in ms [default: 500]
+  --vad-pad-ms <MS>          Pre/post-roll speech padding in ms [default: 400]
+  --no-whisper-filter        Disable Whisper built-in silence/loop suppression
+  --no-speech-threshold <F>  Whisper silence cutoff paired with logprob (0..=1, 1 disables) [default: 0.6]
+  --logprob-threshold <F>    Whisper mean token logprob cutoff (<= 0) [default: -1.0]
+  --compression-ratio-threshold <F>  Whisper hallucination-loop ratio cutoff (> 0) [default: 2.4]
   --diarizer <dir>    Apple Silicon Metal / AMD RDNA / Intel Arc Vulkan / NVIDIA CUDA: label speakers with Nemotron-3-Diarization
                       (Cohere and Nemotron ASR only; Whisper word times are estimated)
   --response-format <f>  With --diarizer: text (`Speaker A:` turns, default),
@@ -403,7 +440,7 @@ USAGE:
 
 DESCRIPTION:
   Finds who spoke when with Nemotron-3-Diarization (up to 8 speakers, lettered A, B, ...) on
-  Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan and NVIDIA CUDA (RTX 3090 / RTX PRO 6000 / RTX 5090 / RTX 5060 Ti). Decodes
+  Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan and NVIDIA CUDA (RTX 3090 / RTX PRO 6000 / RTX 5090 / RTX 5060 Ti / DGX Spark GB10). Decodes
   audio the same way `transcribe` does (WAV at any rate or channel count; MP3, M4A, OGG, Opus
   and WebM through ffmpeg). Prints timing to stderr and the speaker segments to stdout. For a
   transcript with speakers, use `lunatic-local transcribe <asr_dir> --diarizer <diar_dir> <audio>`.

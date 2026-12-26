@@ -52,15 +52,19 @@ NVIDIA results show plain decoding first, then speculative decoding (DFlash-2 or
 | Task | Hardware | Measured result |
 | :--- | :--- | :--- |
 | [Edit Rust with Qwen4-35B (`BurstEdit`)](recipes/qwen4-35b-a3b/qwen4-35b-a3b-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | 259–288 tokens/s end to end (`300–341` decode); `762` tokens/s across 16 HF `NVFP4` slots |
+| [Run Muse Glimmer 1.5 30B (`NVFP4` & GGUF + `DFlash-2` + CUDA Vision)](recipes/muse-glimmer-1.5/muse-glimmer-1.5-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | `100–137` tokens/s `C=1` & `1,436–1,450` E2E (`1,591–1,615` decode) tokens/s across 64 paged `DFlash-2` slots (`817–877` E2E / `923–934` decode prose; `90–149` multimodal `DFlash-2` tree, `4.61k / 3.97k / 3.46k / 2.76k / 1.95k` prefill @ `2K / 32K / 64K / 128K / 256K`, `580` `BurstEdit`, `100–105` at `1M` `FP16` ctx) |
 | [Run Qwen 3.5 / 3.6 / 3.8 (`NVFP4` & GGUF)](recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | Qwen3.5-122B-A10B `18` plain / `28` MTP; Qwen3.6-35B-A3B `78` plain / `106` MTP / `266` JSON DFlash-2 |
 | [Edit Python with Qwen4-35B](recipes/qwen4-35b-a3b/qwen4-35b-a3b-m4-16gb.md) | Apple M4 · 16 GB | 131–134 tokens/s |
+| [Run looped Dory 2.0 4B (`1–4` loops)](recipes/dory2-4b/dory2-4b-apple-silicon.md) | Apple M4 · 16 GB | 360 tokens/s prefill (`bf16` 2-loop); `13.7` plain / `50.5` `BurstEdit` `bf16`, `22.8` `q8_0`, `29.1` `q4_1` decode |
 | [Score two questions with Qwen4-35B](recipes/qwen4-35b-a3b/qwen4-35b-a3b-arc-b390.md) | Intel Arc B390 | 568 ms end to end |
 | [Translate with Hy-MT3-1.8B](recipes/hy-mt3-1.8b/hy-mt3-1.8b-rdna35.md) | AMD Radeon 890M | 286 tokens/s total across 16 requests in 8 languages |
 | [Transcribe with Cohere Nano](recipes/asr-arc-b390.md) | Intel Arc B390 | 11 seconds of audio in 52 ms, warm model |
 | [Diarize with Nemotron 3](recipes/nemotron-3-diarization/nemotron-3-diarization-arc-b390.md) | Intel Arc B390 | 120 seconds of audio in 75.83 ms, warm model (1,582× real time) |
 | [Diarize with Nemotron 3](recipes/nemotron-3-diarization/nemotron-3-diarization-rdna35.md) | AMD Radeon 890M | 120 seconds of audio in 169.6 ms, warm model (707× real time) |
+| [Diarize with Nemotron 3](recipes/nemotron-3-diarization/nemotron-3-diarization-dgx-spark.md) | NVIDIA DGX Spark · GB10 128 GB | 100.6 seconds of audio in 15.9 ms, warm model (6,339× real time) |
 | [Speak with Qwen3-TTS 0.6B CustomVoice](docs/BENCHMARKS.md#qwen3-tts-12hz-text-to-speech-06b--17b-on-apple-silicon) | Apple M4 Max | 67 ms to first audio, 5× real time |
 | [Speak with Qwen3-TTS 0.6B CustomVoice](docs/BENCHMARKS.md#qwen3-tts-12hz-text-to-speech-on-nvidia-ampere-cuda-sm_86-rtx-3090) | NVIDIA RTX 3090 | 26–30 ms to first audio, 15× real time |
+| [Transcribe, diarise, translate & speak](docs/BENCHMARKS.md#7b-native-asr-diarisation-translation--tts-on-1-rtx-4090-sm_89-ada) | NVIDIA RTX 4090 | 10 s FLEURS in 30 ms (Cohere Full), 98 min diarised in 0.66 s, 529 tok/s translation, 20 ms to first audio |
 
 </details>
 
@@ -76,13 +80,13 @@ NVIDIA results show plain decoding first, then speculative decoding (DFlash-2 or
 
 | Task | Model families |
 | :--- | :--- |
-| **Native tool calling** | [Qwen 3.5 / 3.6](recipes/qwen35-qwen36/), [Qwen 3.8](recipes/qwen38-flash-next/), [Qwen4 and Swift-Qwen4](recipes/qwen4-35b-a3b/), [Inkling-2-Mini](recipes/inkling-2-mini/), [Mistral 5 Nano](recipes/nemochonk-95b-a7b/) ([multi-GPU TP=2/4 recipe](recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md)) |
-| **Code generation, reasoning, and summaries** | The models above, plus [Nemotron 3 / 3.5](recipes/nemotron-3.5/), [Flint v1.1](recipes/flint-v1.1/), [Muse Glimmer 1.5](recipes/muse-glimmer-1.5/) |
-| **Vision** | [Vision-capable Qwen and Inkling-2-Mini checkpoints](recipes/vision-mmproj-rtx3090.md) with a matching `mmproj` projector |
+| **Native tool calling** | [Qwen 3.5 / 3.6](recipes/qwen35-qwen36/), [Qwen 3.8](recipes/qwen38-flash-next/), [Qwen4 and Swift-Qwen4](recipes/qwen4-35b-a3b/), [Inkling-2-Mini](recipes/inkling-2-mini/), [Mistral 5 Nano](recipes/nemochonk-95b-a7b/) ([multi-GPU TP=2/4 recipe](recipes/nemochonk-95b-a7b/nemochonk-95b-a7b-rtx3090.md)), [Dory 2.0 4B](recipes/dory2-4b/dory2-4b-apple-silicon.md) (Apple Silicon Metal) |
+| **Code generation, reasoning, and summaries** | The models above, plus [Nemotron 3 / 3.5](recipes/nemotron-3.5/), [Flint v1.1](recipes/flint-v1.1/), [Muse Glimmer 1.5](recipes/muse-glimmer-1.5/), [Dory 2.0 4B](recipes/dory2-4b/dory2-4b-apple-silicon.md) (Apple Silicon Metal) |
+| **Vision** | [Muse Glimmer 1.5 30B on CUDA](recipes/muse-glimmer-1.5/muse-glimmer-1.5-dgx-spark.md#33-native-cuda-multimodal-vision-museglimmer-50-layer-tensor-core-vit--dflash-2-32-node-tree-tp--1) (direct HF safetensors or `mmproj*.gguf`, lazy `0 MiB` idle), plus [vision-capable Qwen and Inkling-2-Mini checkpoints](recipes/vision-mmproj-rtx3090.md) with a matching `mmproj` projector |
 | **Calibrated decisions** | Every general-purpose language model above, or the dedicated **Nemotron-3.5-Decision-8B** encoder |
 | **Text translation** | [Tencent Hy-MT3-1.8B](recipes/hy-mt3-1.8b/) |
-| **Speech to text** | [Cohere Transcribe 2.0 Nano and Full](recipes/cohere-transcribe-2.0/), [Whisper Large v3 and Turbo](recipes/whisper-v3/), [Nemotron 3.5 ASR Streaming](recipes/nemotron-3.5-asr/), [Nemotron 3.5 Transcribe 30B](recipes/nemotron-3.5-transcribe/) |
-| **Speaker diarisation** | [Nemotron-3-Diarization](recipes/nemotron-3-diarization/) on Apple Silicon Metal, AMD RDNA 3.5 and Intel Arc Vulkan, and NVIDIA CUDA (`RTX 3090`, `RTX PRO 6000`, `RTX 5090`, `RTX 5060 Ti`): who spoke when, and speaker-labelled transcripts with Cohere Transcribe 2.0 or Nemotron 3.5 ASR ([guide](docs/SPEECH.md#speaker-diarisation)) |
+| **Speech to text** | [Cohere Transcribe 2.0 Nano and Full](recipes/cohere-transcribe-2.0/), [Whisper Large v3 and Turbo](recipes/whisper-v3/), [Nemotron 3.5 ASR Streaming](recipes/nemotron-3.5-asr/), [Nemotron 3.5 Transcribe 30B](recipes/nemotron-3.5-transcribe/) — with built-in Whisper silence/loop filtering and optional lock-free pure-Rust [Silero VAD v5/v6](docs/SPEECH.md#silence-filtering-and-silero-vad) |
+| **Speaker diarisation** | [Nemotron-3-Diarization](recipes/nemotron-3-diarization/) on Apple Silicon Metal, AMD RDNA 3.5 and Intel Arc Vulkan, and NVIDIA CUDA (`RTX 3090`, `RTX 4090`, `RTX PRO 6000`, `RTX 5090`, `RTX 5060 Ti`, DGX Spark `GB10`): who spoke when, and speaker-labelled transcripts with Cohere Transcribe 2.0 or Nemotron 3.5 ASR ([guide](docs/SPEECH.md#speaker-diarisation)) |
 | **Text to speech** | [Qwen3-TTS-12Hz](docs/SPEECH.md#text-to-speech) 0.6B and 1.7B on Apple Silicon Metal, AMD RDNA Vulkan and NVIDIA CUDA, with preset voices (CustomVoice) or a reference recording (Base) ([RTX 3090 recipe](recipes/qwen3-tts-12hz/qwen3-tts-12hz-rtx3090.md)) |
 
 Use `./lunatic-local catalog` to browse model and quantization presets by hardware. `./lunatic-local probe` estimates which ones fit **your** machine. Neither command downloads weights.
@@ -133,6 +137,7 @@ flowchart TB
 | Dense and mixture-of-experts models with gated delta networks and attention | Qwen 3.5–4 |
 | Hybrid Mamba-2 and attention, with dense or routed experts | Nemotron Nano, Lightning, and Super |
 | Looped transformer | Inkling-2-Mini |
+| Looped hybrid of DeltaProduct, attention and MLP layers | Dory 2.0 4B |
 | Sliding-window and global attention | Flint and Muse Glimmer |
 | Sparse attention and mixture of experts | Mistral 5 Nano (NemoChonk) |
 | Vision transformer and projector | Qwen and Inkling vision encoders |
@@ -287,10 +292,11 @@ LUNATIC_CUDA_DEVICE=0 ./lunatic-local proxy models.yaml
 | `port` | `8080` | Public port, `1`–`65535`. |
 | `default_model` | none | Optional existing model ID used when a request omits `model` or sends `default`. |
 | `wait_timeout_s` | `300` | Positive integer. Caps each request's pre-dispatch wait (queueing, draining and loading) and each group launch. Request wait expiry returns `504`; a group launch timeout returns `503` to waiters. A live response is never cut off to meet this deadline. |
-| `models` | required | Nonempty mapping of model IDs to model settings (`name`, `path`, `ctx`, `args`). |
+| `kv_cache_dir` | none | Optional directory for per-model KV cache snapshots (see `models.<id>.kv_cache`). Relative paths resolve from the YAML directory; it is created on demand, so point it at a disk or tmpfs with room for a few hundred MiB per cached model. |
+| `models` | required | Nonempty mapping of model IDs to model settings (`name`, `path`, `ctx`, `args`, `kv_cache`). |
 | `groups` | required | Nonempty mapping of group names to group settings (`models`, `startup`, `exclusive_pool`, `diarizer`). |
 
-Model fields: `path` (required) is a GGUF file or checkpoint directory that the proxy can inspect without loading weights (see the supported types below); `name` is free-form display text and defaults to the ID; `ctx` is an optional positive `u32` for text and decision models (omit to inherit `serve`'s defaults: `2048` for GGUF, `32768` for a directory); `args` is an optional array of `serve` flags, one argument per element (for example `["--tp", "2", "--devices", "0,1"]`). ASR and TTS models do not accept `ctx`.
+Model fields: `path` (required) is a GGUF file or checkpoint directory that the proxy can inspect without loading weights (see the supported types below); `name` is free-form display text and defaults to the ID; `ctx` is an optional positive `u32` for text and decision models (omit to inherit `serve`'s defaults: `2048` for GGUF, `32768` for a directory); `args` is an optional array of `serve` flags, one argument per element (for example `["--tp", "2", "--devices", "0,1"]`). ASR and TTS models do not accept `ctx`. `kv_cache: true` (default `false`, text and decision models only, needs `kv_cache_dir`) makes the child save its conversation KV cache to `<kv_cache_dir>/<id>.kv` when the proxy stops it and reload it when it starts, so switching back to the model skips the cold re-prefill of the agent's history (Qwen4 GPU engines today; see KV Snapshot in `AGENTS.md`). With `kv_cache_dir` set the YAML is authoritative: text children without `kv_cache` get `--kv-snapshot off` even if the parent shell exports `LUNATIC_KV_SNAPSHOT_DIR`.
 
 Group fields: `models` is a nonempty ordered list of model IDs; `startup` is `lazy` (default) or `eager`; `exclusive_pool` is an optional nonblank pool name independent of device names; `diarizer` is optional (`path` to a Nemotron-3-Diarization checkpoint, plus optional `attach_to`).
 
@@ -298,7 +304,7 @@ Rules and validation:
 
 - Keys are unique, nonblank and case-sensitive. Model IDs travel in CLI arguments, URLs and headers, so each is one or more `/`-separated segments matching `[A-Za-z0-9][A-Za-z0-9._:+-]*` (for example `team/qwen4:fast`). `default` is reserved. Group and pool names are arbitrary internal labels.
 - Every model ID belongs to exactly one group. At most one eager group may use an `exclusive_pool`.
-- Paths, including relative paths in child arguments (`--draft`, `--ple`, `--mmproj`, `--moe-profile`), resolve from the YAML file's directory, not the caller's working directory. There is no shell or variable expansion. Explicitly configured `--draft`, `--ple` and `--mmproj` paths must exist even alongside `--no-draft` or `--no-mmproj`, so omit disabled input paths. `--moe-profile` values `0`, `off`, `false` or `none` pass through unchanged as `serve`'s disable sentinel instead of paths.
+- Paths, including relative paths in child arguments (`--draft`, `--ple`, `--mmproj`, `--moe-profile`, `--kv-snapshot`), resolve from the YAML file's directory, not the caller's working directory. There is no shell or variable expansion. Explicitly configured `--draft`, `--ple` and `--mmproj` paths must exist even alongside `--no-draft` or `--no-mmproj`, so omit disabled input paths. `--moe-profile` and `--kv-snapshot` values `0`, `off`, `false` or `none` pass through unchanged as `serve`'s disable sentinel instead of paths; `--kv-snapshot` and `--moe-profile` need not exist beforehand because the child creates them at shutdown.
 - `args` accepts known `serve` options and their arity only. Extra positionals, duplicates, missing values, `--help` / `--version`, other modes and overrides of `--host`, `--port`, `--served-model-name`, `--ctx` or `--diarizer` are rejected. Backend-specific weight and runtime validation stays in `serve`.
 - `path` must be inspectable without loading weights: ASR (Cohere, Whisper or Nemotron 3.5), TTS (Qwen3-TTS), a NemoChonk directory, a Qwen4 or Inkling HF directory, or a GGUF architecture `mistral3` (Nemotron-3.5-Decision), `qwen4` / `qwen4exp`, `qwen35` / `qwen35moe`, `flint`, `muse-glimmer`, `hunyuan-dense`, `nemotron_h` / `nemotron_h_moe` or `inkling2` / `inkling2_loop`. Other paths — for example a NemoChonk GGUF or a Qwen3.5 HF directory — are rejected by `--check` and startup even when `serve` can load them directly.
 - Unknown fields, duplicate keys, multiple YAML documents and broken references are errors. Diagnostics name the field and offending ID.
@@ -311,7 +317,7 @@ Rules and validation:
 - The proxy does not estimate memory or schedule groups automatically. Plan the simultaneous footprint of each group (members start together) with `info` and choose `ctx`, quantization and flags for this machine. A pooled switch frees the old process's memory before the replacement loads; `.qsc`, `.asrc`, TTS caches and profiles stay on disk, so only process-local KV and warm state are lost.
 - **Small-machine setup:** in the sample config, move the `audio` group into `exclusive_pool: large` so requesting any audio member replaces the resident large LLM with the whole audio group.
 - `diarizer` is optional on any group. `path` must be a valid Nemotron-3-Diarization checkpoint. Omitting `attach_to` considers every ASR member; `attach_to` must be a nonempty list of distinct ASR IDs from that group and narrows eligibility. Non-ASR targets, out-of-group IDs and bad checkpoints are configuration errors.
-- Each eligible selected ASR child loads its own separate diarizer copy; `--check` reports the copy count so you can limit it with `attach_to`. Automatic attachment is validated on Apple Silicon Metal, AMD RDNA 3/3.5 and Intel Arc Vulkan (device 0), and NVIDIA Blackwell `sm_120a` (following `serve` device selection, including `--device` and `LUNATIC_CUDA_DEVICE`). On a CPU-only host (or `--device cpu`) the configured diarizer is skipped with `unsupported_backend`. Incompatible or unconfirmed devices log a warning and skip attachment; ordinary ASR remains available unless the child itself fails to load, which fails the group.
+- Each eligible selected ASR child loads its own separate diarizer copy; `--check` reports the copy count so you can limit it with `attach_to`. Automatic attachment is validated on Apple Silicon Metal, AMD RDNA 3/3.5 and Intel Arc Vulkan (device 0), and NVIDIA Blackwell `sm_120a` and DGX Spark `sm_121a` (following `serve` device selection, including `--device` and `LUNATIC_CUDA_DEVICE`). On a CPU-only host (or `--device cpu`) the configured diarizer is skipped with `unsupported_backend`. Incompatible or unconfirmed devices log a warning and skip attachment; ordinary ASR remains available unless the child itself fails to load, which fails the group.
 - Effective configuration appears under each ASR model's `capabilities.audio_diarization` even before first load: `{"supported":true}` or `{"supported":false,"reason":"..."}` with `estimated_word_timestamps`, `not_configured`, `not_selected`, `unsupported_backend` or `unvalidated_device`. Supported means configured, not resident. A diarised request is `response_format=diarized_json`, or `verbose_json` with `diarize=true`, `1` or `yes` (same as `asr_http`). Unsupported diarisation requests return `400` before switching groups.
 
 ### Discovery and selection
@@ -370,7 +376,7 @@ curl -fsS http://127.0.0.1:8080/v1/models
 
 ## Guides and reference
 
-- [Model and hardware recipes](recipes/) · [Qwen 3.x & `NVFP4` on DGX Spark](recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md) · [Vision](recipes/vision-mmproj-rtx3090.md) · [Translation](recipes/hy-mt3-1.8b/)
+- [Model and hardware recipes](recipes/) · [Muse Glimmer 1.5 on DGX Spark](recipes/muse-glimmer-1.5/muse-glimmer-1.5-dgx-spark.md) · [Qwen 3.x & `NVFP4` on DGX Spark](recipes/qwen35-qwen36/qwen35-qwen36-dgx-spark.md) · [Vision](recipes/vision-mmproj-rtx3090.md) · [Translation](recipes/hy-mt3-1.8b/)
 - [Speech: CLI, HTTP, and embedded libraries](docs/SPEECH.md) · [CPU-only transcription](recipes/cohere-transcribe-2.0/cohere-transcribe-2.0-cpu.md) · [Whisper on CPU](recipes/whisper-v3/whisper-v3-cpu.md)
 - [CLI and HTTP API reference](AGENTS.md) · [Benchmarks and tuning](docs/BENCHMARKS.md)
 

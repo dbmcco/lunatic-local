@@ -1128,7 +1128,8 @@ fn format_shared_prefix(dialect: ModelDialect, is_qwen4: bool, rendered_state: &
              <|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n\
              <|im_start|>user\nContent to evaluate:\n{rendered_state}\n\n"
         ),
-        ModelDialect::Qwen | ModelDialect::NemotronDecision => format!(
+        // Dory 2.0's template opens with the same ChatML system and user blocks.
+        ModelDialect::Qwen | ModelDialect::NemotronDecision | ModelDialect::Dory2 => format!(
             "<|im_start|>system\n{SYSTEM_PROMPT}<|im_end|>\n\
              <|im_start|>user\nContent to evaluate:\n{rendered_state}\n\n"
         ),
@@ -1154,6 +1155,8 @@ fn format_assistant_anchor(dialect: ModelDialect, is_qwen4: bool) -> &'static st
             "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
         }
         ModelDialect::Mistral => "[/INST]",
+        // Dory 2.0's thinking-off generation prompt.
+        ModelDialect::Dory2 => "<|im_end|>\n<|im_start|>assistant\n<think></think>",
     }
 }
 
@@ -1774,6 +1777,10 @@ fn evaluate_decisions_body(
     // Decisions renders its own prefix; clear any chat request's structural hints so they do not
     // leak into `prime_prefix`/`eval_logits` and poison anchors.
     eng.set_prompt_hints(prefix_cache::PromptHints::default());
+    // Decisions always run at the server's loop count, whatever the previous chat request used.
+    if let Err(e) = eng.set_request_loops(None) {
+        return Err(mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")));
+    }
     if (!input.images.is_empty() || has_box) && !eng.supports_vision() {
         return Err(mk_err(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -1955,16 +1962,30 @@ fn evaluate_decisions_body(
                 answers[orig_idx] = Some(build_decision_answer(&questions[orig_idx], probs));
             }
         } else if let Some((orig_idx, label_groups, suffix_ids)) = eval_items.into_iter().next() {
-            let mut full_ids = Vec::with_capacity(shared_prefix_ids.len() + suffix_ids.len());
-            full_ids.extend_from_slice(&shared_prefix_ids);
-            full_ids.extend_from_slice(&suffix_ids);
-            total_input_tokens += full_ids.len();
-            let (logits, cached) = eng
-                .eval_logits(&full_ids)
-                .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits: {e}")))?;
-            total_cached_tokens += cached;
-            let probs = score_label_groups(&eng.tok, &logits, &label_groups);
-            answers[orig_idx] = Some(build_decision_answer(&questions[orig_idx], probs));
+            if !shared_prefix_ids.is_empty()
+                && !suffix_ids.is_empty()
+                && eng.prefers_ephemeral_single_decision_batch()
+            {
+                total_input_tokens += shared_prefix_ids.len() + suffix_ids.len();
+                let (mut logits_batch, cached) = eng
+                    .eval_logits_batch(&shared_prefix_ids, &[suffix_ids.as_slice()])
+                    .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits_batch: {e}")))?;
+                total_cached_tokens += cached;
+                let logits = logits_batch.pop().unwrap_or_default();
+                let probs = score_label_groups(&eng.tok, &logits, &label_groups);
+                answers[orig_idx] = Some(build_decision_answer(&questions[orig_idx], probs));
+            } else {
+                let mut full_ids = Vec::with_capacity(shared_prefix_ids.len() + suffix_ids.len());
+                full_ids.extend_from_slice(&shared_prefix_ids);
+                full_ids.extend_from_slice(&suffix_ids);
+                total_input_tokens += full_ids.len();
+                let (logits, cached) = eng
+                    .eval_logits(&full_ids)
+                    .map_err(|e| mk_err(StatusCode::INTERNAL_SERVER_ERROR, format!("eval_logits: {e}")))?;
+                total_cached_tokens += cached;
+                let probs = score_label_groups(&eng.tok, &logits, &label_groups);
+                answers[orig_idx] = Some(build_decision_answer(&questions[orig_idx], probs));
+            }
         }
 
         let ordered_answers = answers

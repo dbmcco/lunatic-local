@@ -81,6 +81,34 @@ fn tokio_main(
     rt.block_on(serve::http::serve_with_opts(engine, addr, default_effort, default_temperature))
 }
 
+/// The `info` report for a Dory 2 GGUF: shape, the loop settings `serve`
+/// would use (`Dory2LoopSettings`, which the engine reads too) and the memory
+/// estimate (`dory2_memory_bytes`) for this context length.
+fn dory2_info(name: &str, cfg: &model::dory2::Dory2Config, ctx: usize, lookup: &dyn Fn(&str) -> Option<String>) -> Result<String> {
+    use model::dory2::{Dory2LayerKind::*, Dory2Quant};
+    let model::dory2::Dory2LoopSettings { loops, max_loops, kv_mode } =
+        model::dory2::Dory2LoopSettings::from_lookup(cfg.max_loops, lookup)?;
+    let quant = Dory2Quant::from_lookup(lookup)?;
+    let kv_mode = kv_mode.name();
+    let count = |k| cfg.layers.iter().filter(|l| **l == k).count();
+    let bytes = model::dory2::dory2_memory_bytes_quant(cfg, ctx, max_loops, quant);
+    let gib = bytes as f64 / (1u64 << 30) as f64;
+    let q_note = if quant == Dory2Quant::Bf16 { String::new() } else { format!(", quant {}", quant.name()) };
+    let mut out = format!(
+        "{name}: {} blocks ({} attention, {} DeltaProduct, {} MLP), hidden {}, arch dory2 (looped)\n",
+        cfg.layers.len(),
+        count(Attn),
+        count(Gdp),
+        count(Mlp),
+        cfg.n_embd,
+    );
+    out += &format!(
+        "\n  loops {loops} (default), max loops {max_loops}, cache mode {kv_mode}{q_note}\n  ctx {ctx} x 1 slot (model limit {})\n  memory  {gib:6.2} GiB ({bytes} bytes, weights + state + scratch)\n",
+        cfg.n_ctx_train,
+    );
+    Ok(out)
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(topic) = lunatic_local::detect_help_topic(&args) {
@@ -340,6 +368,68 @@ fn main() -> Result<()> {
                     return Ok(());
                 }
                 #[cfg(feature = "cuda")]
+                if cuda::glimmer_hf::is_glimmer_hf_dir(model) {
+                    let ctx = flag("--ctx", 8192) as u32;
+                    let slots = flag("--slots", 1) as u32;
+                    let tp = flag("--tp", 1).max(1) as u32;
+                    let bf16 = args.iter().any(|a| a == "--bf16");
+                    let draft = flag_str("--draft");
+                    let disable_draft = no_draft || flag_opt("--n-draft") == Some(0);
+                    let host = lunatic_local::probe::detect_host();
+                    let mut heap_gib = host.budget_per_gpu_gib(tp);
+                    if heap_gib <= 1.0 {
+                        heap_gib = lunatic_local::budget::LIMIT_GIB;
+                    }
+                    let (est, b, df_info) = lunatic_local::budget::report_glimmer_hf(
+                        model,
+                        ctx,
+                        slots,
+                        tp,
+                        kv_q8,
+                        bf16,
+                        disable_draft,
+                        draft.as_deref().map(Path::new),
+                        heap_gib,
+                    )?;
+                    let kv_label = if est.kv_q8 { "FP16 SWA + Q8_0 global" } else { "FP16" };
+                    println!(
+                        "{}: {} blocks ({} SWA-{}, {} global), hidden {}, arch {} ({})",
+                        model.display(),
+                        est.n_blocks,
+                        est.n_swa,
+                        est.n_swa_win,
+                        est.n_global,
+                        est.hidden,
+                        est.arch,
+                        if est.is_nvfp4 {
+                            "HF NVFP4"
+                        } else if bf16 {
+                            "HF BF16"
+                        } else {
+                            "HF BF16->Q8_0"
+                        },
+                    );
+                    if let Some((dp, df_gib)) = &df_info {
+                        println!("  dflash2 {} (~{df_gib:.2} GiB incl. KV/scratch)", dp.display());
+                    }
+                    println!(
+                        "\n  ctx {} x {} slot(s) @ TP={} ({kv_label} KV)\n  weights {:6.2} GiB\n  kv      {:6.2} GiB\n  state   {:6.2} GiB\n  fixed   {:6.2} GiB\n  ------------------\n  total   {:6.2} GiB / card   (GPU heap {:.2} GiB / card)",
+                        ctx,
+                        slots,
+                        tp,
+                        b.weights_gib,
+                        b.kv_gib,
+                        b.state_gib,
+                        b.fixed_gib,
+                        b.total_gib,
+                        b.limit_gib
+                    );
+                    if b.warn {
+                        println!("  warning: over the soft limit; lower --ctx or pass --kv-q8 if load fails");
+                    }
+                    return Ok(());
+                }
+                #[cfg(feature = "cuda")]
                 if cuda::qwen35_hf::is_qwen35_hf_dir(model) {
                     let ctx = flag("--ctx", 8192) as usize;
                     let slots = flag("--slots", 1) as usize;
@@ -386,6 +476,22 @@ fn main() -> Result<()> {
                 }
             }
             let g = gguf::Gguf::open(model)?;
+            if model::dory2::is_dory2_gguf(&g) {
+                let ctx = flag("--ctx", 8192) as usize;
+                let slots = flag("--slots", 1) as usize;
+                anyhow::ensure!(slots == 1, "Dory 2 supports only 1 slot (got --slots {slots})");
+                let quant_cli = flag_str("--quant");
+                let cfg = model::dory2::Dory2Config::from_gguf(&g)?;
+                let lookup = |k: &str| {
+                    if k == "LUNATIC_DORY_QUANT" && quant_cli.is_some() {
+                        quant_cli.clone()
+                    } else {
+                        std::env::var(k).ok()
+                    }
+                };
+                print!("{}", dory2_info(&model.display().to_string(), &cfg, ctx, &lookup)?);
+                return Ok(());
+            }
             let arch = g.meta.get_str("general.architecture").unwrap_or("qwen35");
             if glimmer::matches(&g) {
                 let draft = flag_str("--draft");
@@ -591,6 +697,23 @@ fn main() -> Result<()> {
             let served_model_name = flag_str("--served-model-name")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
+            // `--kv-snapshot <file>` (or `off`), else `LUNATIC_KV_SNAPSHOT_DIR/<model id>.kv`
+            // (proxy children inherit the env var).
+            if let Some(p) = flag_str("--kv-snapshot") {
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                unsafe { std::env::set_var("LUNATIC_KV_SNAPSHOT", if lunatic_local::kv_snapshot_disabled(&p) { "" } else { &p }) };
+            } else if std::env::var("LUNATIC_KV_SNAPSHOT").map_or(true, |v| v.is_empty()) {
+                let derived = std::env::var("LUNATIC_KV_SNAPSHOT_DIR").ok().filter(|d| !d.trim().is_empty()).map(|d| {
+                    let name = served_model_name.clone().unwrap_or_else(|| {
+                        model_path.file_stem().map_or_else(|| "model".into(), |s| s.to_string_lossy().into_owned())
+                    });
+                    lunatic_local::kv_snapshot_file(Path::new(&d), &name).to_string_lossy().into_owned()
+                });
+                if let Some(p) = derived {
+                    // FIXME: Audit that the environment access only happens in single-threaded code.
+                    unsafe { std::env::set_var("LUNATIC_KV_SNAPSHOT", p) };
+                }
+            }
             let diarizer_dir = flag_str("--diarizer");
             #[cfg(any(feature = "cuda", feature = "vulkan", feature = "cpu"))]
             {
@@ -603,15 +726,33 @@ fn main() -> Result<()> {
                 if let Some(info) = info {
                     let mode = flag_str("--mode").unwrap_or_else(|| "verbatim".into());
                     let max_tokens = flag("--max-tokens", 448) as usize;
+                    let vad_flag = args.iter().any(|a| a == "--vad");
+                    let no_vad_flag = args.iter().any(|a| a == "--no-vad");
+                    let vad_model = flag_str("--vad-model");
+                    let vad_opts = lunatic_local::asr::parse_vad_options(&args)?;
+                    let whisper_filter = lunatic_local::asr::parse_whisper_filter_options(&args)?;
                     let diar_device = match lunatic_local::asr::parse_device_arg(device.as_deref())? {
                         lunatic_local::asr::AsrDeviceArg::Gpu(n) => Some(n),
                         _ => None,
                     };
                     serve::http::watch_proxy_parent()?;
+                    let (vad_m, vad_default) = lunatic_local::asr::load_vad(
+                        model_path,
+                        info.family,
+                        vad_flag,
+                        no_vad_flag,
+                        vad_model.as_deref(),
+                    )?;
+                    let vad_cfg = lunatic_local::asr_http::VadConfig {
+                        model: vad_m,
+                        default_enabled: vad_default,
+                        default_options: vad_opts,
+                        default_whisper_filter: whisper_filter,
+                    };
                     let engine = lunatic_local::asr::load_engine(model_path, quant_opt.as_deref(), device.as_deref())?;
                     let name = served_model_name.unwrap_or(info.name);
                     let diar = lunatic_local::asr_http::load_diar_slot(diarizer_dir.as_deref().map(Path::new), diar_device)?;
-                    return lunatic_local::asr_http::serve_asr_http(bind_addr, name, engine, diar, mode, max_tokens);
+                    return lunatic_local::asr_http::serve_asr_http(bind_addr, name, engine, diar, vad_cfg, mode, max_tokens);
                 }
             }
             if diarizer_dir.is_some() {
@@ -671,6 +812,10 @@ fn main() -> Result<()> {
                 // FIXME: Audit that the environment access only happens in single-threaded code.
                 unsafe { std::env::set_var("INK_SPEC_MARGIN", sm) };
             }
+            if let Some(q) = flag_str("--quant") {
+                // FIXME: Audit that the environment access only happens in single-threaded code.
+                unsafe { std::env::set_var("LUNATIC_DORY_QUANT", q) };
+            }
             let draft = flag_str("--draft");
             let mmproj = flag_str("--mmproj");
             let no_mmproj = args.iter().any(|a| a == "--no-mmproj");
@@ -680,14 +825,34 @@ fn main() -> Result<()> {
             // loaded with drafting dead. Fixed there with saturating_add; the Metal path maps it explicitly in
             // serve/lib.rs. The measured-best depth is still under examination (load 12 on the box muddied it).
             let n_draft = if no_draft { 0 } else { n_draft_opt.unwrap_or(usize::MAX) };
+            let slots_cli = flag_opt("--slots")
+                .or_else(|| std::env::var("LUNATIC_SLOTS").ok().and_then(|s| s.parse::<u64>().ok()))
+                .unwrap_or(1);
             serve::http::watch_proxy_parent()?;
             let mut engine = {
+                #[cfg(feature = "cuda")]
+                if model_path.is_dir() && cuda::glimmer_hf::is_glimmer_hf_dir(model_path) {
+                    anyhow::ensure!(
+                        !kv_fp8 && !kv_bf16,
+                        "Glimmer supports FP16 or --kv-q8 KV (pass --bf16 only for HF BF16 import)"
+                    );
+                    anyhow::ensure!(
+                        (1..=64).contains(&slots_cli) && (slots_cli == 1 || tp == 1),
+                        "Muse Glimmer CUDA supports --slots 1..=64 on TP=1 (--tp 1); got --slots {slots_cli} --tp {tp}"
+                    );
+                }
                 if !model_path.is_dir() {
                     let g = gguf::Gguf::open(model_path)?;
                     if glimmer::matches(&g) {
-                        anyhow::ensure!(!kv_fp8 && !kv_bf16 && !bf16, "Glimmer supports GGUF quants (IQ2..Q8_0) with FP16 or --kv-q8 KV");
-                        let path = draft.as_deref().map(Path::new).filter(|_| n_draft != 0);
-                        glimmer::info(&g, ctx, flag("--slots", 1), path, tp as u32)?;
+                        anyhow::ensure!(
+                            !kv_fp8 && !kv_bf16,
+                            "Glimmer supports FP16 or --kv-q8 KV (pass --bf16 only for HF BF16 import)"
+                        );
+                        let path = draft
+                            .as_deref()
+                            .map(Path::new)
+                            .filter(|p| n_draft != 0 && p.is_file());
+                        glimmer::info(&g, ctx, slots_cli, path, tp as u32)?;
                     } else {
                         // Fail before the sidecar pass for layouts only CUDA loads (old-format Inkling),
                         // unless this process will actually dispatch the GGUF to CUDA. Mirrors
@@ -792,10 +957,16 @@ fn main() -> Result<()> {
             let max_tokens = flag("--max-tokens", 448) as usize;
             let device = flag_str("--device");
             let stdin_jsonl = args.iter().any(|a| a == "--stdin-jsonl");
+            let vad_flag = args.iter().any(|a| a == "--vad");
+            let no_vad_flag = args.iter().any(|a| a == "--no-vad");
+            let vad_model = flag_str("--vad-model");
+            let vad_opts = lunatic_local::asr::parse_vad_options(&args)?;
+            let whisper_filter = lunatic_local::asr::parse_whisper_filter_options(&args)?;
             let diarizer_dir = flag_str("--diarizer");
             let response_format = flag_str("--response-format");
+            let model_info = lunatic_asr::inspect_model(model_dir)?;
             if let Some(d) = &diarizer_dir {
-                check_diarizer(model_dir, lunatic_asr::inspect_model(model_dir)?.as_ref(), Path::new(d), device.as_deref());
+                check_diarizer(model_dir, model_info.as_ref(), Path::new(d), device.as_deref());
                 let refusal = if stdin_jsonl {
                     Some("--diarizer does not work with --stdin-jsonl".to_string())
                 } else {
@@ -817,17 +988,54 @@ fn main() -> Result<()> {
                 _ => None,
             };
             let mut engine = lunatic_local::asr::load_engine(model_dir, quant_opt.as_deref(), device.as_deref())?;
+            let (vad_m, vad_default) = lunatic_local::asr::load_vad(
+                model_dir,
+                engine.info().family,
+                vad_flag,
+                no_vad_flag,
+                vad_model.as_deref(),
+            )?;
+            let vad_cfg = lunatic_local::asr_http::VadConfig {
+                model: vad_m,
+                default_enabled: vad_default,
+                default_options: vad_opts,
+                default_whisper_filter: whisper_filter,
+            };
             let mut diar = lunatic_local::asr_http::load_diar_slot(diarizer_dir.as_deref().map(Path::new), diar_device)?;
             if stdin_jsonl {
-                run_stdin_jsonl(&mut engine, lang.as_deref(), &mode, max_tokens)?;
+                run_stdin_jsonl(&mut engine, &vad_cfg, lang.as_deref(), &mode, max_tokens)?;
             } else {
                 let wav_path = Path::new(positional.get(2).context("WAV audio path required (or pass --stdin-jsonl)")?);
                 let (pcm, _) = model::cohere_audio::load_wav_16k_mono(wav_path)?;
-                let (text, tm) = engine.transcribe(&pcm, &lunatic_asr::TranscribeOptions {
-                    language: lang.clone(), task, mode, max_tokens, ..Default::default()
-                })?;
+                let (text, tm) = if vad_cfg.default_enabled {
+                    let filtered = vad_cfg.model.as_ref().unwrap().filter_speech(&pcm, &vad_cfg.default_options);
+                    if !filtered.speech_detected() {
+                        (String::new(), filtered.silent_timing())
+                    } else {
+                        let (text, mut tm) = engine.transcribe(&filtered.speech_pcm, &lunatic_asr::TranscribeOptions {
+                            language: lang.clone(),
+                            task,
+                            mode,
+                            max_tokens,
+                            whisper_filter: vad_cfg.default_whisper_filter,
+                            ..Default::default()
+                        })?;
+                        filtered.remap_timing(&text, &mut tm);
+                        (text, tm)
+                    }
+                } else {
+                    engine.transcribe(&pcm, &lunatic_asr::TranscribeOptions {
+                        language: lang.clone(),
+                        task,
+                        mode,
+                        max_tokens,
+                        whisper_filter: vad_cfg.default_whisper_filter,
+                        ..Default::default()
+                    })?
+                };
+                let vad_str = if tm.vad_ms > 0.0 { format!(" vad={:.2}ms", tm.vad_ms) } else { String::new() };
                 eprintln!(
-                    "transcribed {:.2}s in {:.2} ms ({:.1}x RT | mel={:.2}ms enc={:.2}ms dec={:.2}ms {}toks)",
+                    "transcribed {:.2}s in {:.2} ms ({:.1}x RT |{vad_str} mel={:.2}ms enc={:.2}ms dec={:.2}ms {}toks)",
                     tm.audio_s, tm.total_ms, tm.rtfx(), tm.mel_ms, tm.enc_ms, tm.dec_ms, tm.n_tokens
                 );
                 if diarizer_dir.is_some() {
@@ -995,4 +1203,42 @@ fn main() -> Result<()> {
         _ => usage(),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dory2_info_reports_loops_mode_and_the_engine_memory_figure() {
+        let dir = std::env::temp_dir().join(format!("dory2-info-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("toy.gguf");
+        let cfg = model::dory2::write_toy_dory2_gguf(&path, &model::dory2::Dory2ToyOpts { seed: 1, logit_bias: None }).unwrap();
+        let g = gguf::Gguf::open(&path).unwrap();
+        let cfg_read = model::dory2::Dory2Config::from_gguf(&g).unwrap();
+        assert_eq!(cfg_read.layers.len(), cfg.layers.len());
+        let none = |_: &str| None;
+        let text = dory2_info("toy", &cfg_read, 4096, &none).unwrap();
+        let want = model::dory2::dory2_memory_bytes(&cfg_read, 4096, 4);
+        assert!(text.contains("loops 2 (default), max loops 4, cache mode per_loop"), "{text}");
+        assert!(text.contains(&format!("({want} bytes")), "{text}");
+        assert!(text.contains("ctx 4096 x 1 slot"), "{text}");
+        let env = |k: &str| match k {
+            "LUNATIC_DORY_LOOPS" => Some("3".to_string()),
+            "LUNATIC_DORY_MAX_LOOPS" => Some("3".to_string()),
+            _ => None,
+        };
+        let text = dory2_info("toy", &cfg_read, 4096, &env).unwrap();
+        let want = model::dory2::dory2_memory_bytes(&cfg_read, 4096, 3);
+        assert!(text.contains("loops 3 (default), max loops 3"), "{text}");
+        assert!(text.contains(&format!("({want} bytes")), "{text}");
+        let bad = |k: &str| (k == "LUNATIC_DORY_KV_MODE").then(|| "last_loop".to_string());
+        // The same refusal `serve` gives at load.
+        let err = dory2_info("toy", &cfg_read, 4096, &bad).unwrap_err();
+        assert!(err.to_string().contains(model::dory2::DORY2_LAST_LOOP_UNSUPPORTED), "{err}");
+        let too_many = |k: &str| (k == "LUNATIC_DORY_LOOPS").then(|| "5".to_string());
+        assert!(dory2_info("toy", &cfg_read, 4096, &too_many).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
