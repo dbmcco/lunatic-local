@@ -11,6 +11,8 @@ pub use model::safetensors;
 pub mod toy_ckpt;
 
 #[cfg(feature = "cuda")]
+pub mod caramel;
+#[cfg(feature = "cuda")]
 pub mod cohere_asr;
 #[cfg(feature = "cuda")]
 pub mod dflash;
@@ -87,6 +89,8 @@ pub mod voice_id;
 pub mod whisper;
 
 #[cfg(feature = "cuda")]
+pub use caramel::CaramelCuda;
+#[cfg(feature = "cuda")]
 pub use cohere_asr::CohereAsrCuda;
 #[cfg(feature = "cuda")]
 pub use dflash::{discover_dflash_gguf, DFlashCuda, DFlashGgufConfig, DFlashProposal};
@@ -129,7 +133,6 @@ pub use runner::{CudaOpts, CudaSampleCfg, CudaSpecStats, InklingCuda};
 #[cfg(feature = "cuda")]
 pub use vision::{glimmer_hf_vision_proj_dim, VisionEncoderCuda};
 #[cfg(feature = "cuda")]
-#[cfg(feature = "cuda")]
-pub use voice_id::EcapaCuda;
+pub use voice_id::{EcapaCuda, EcapaProfile};
 #[cfg(feature = "cuda")]
 pub use whisper::WhisperCuda;

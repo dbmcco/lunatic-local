@@ -52,6 +52,8 @@ pub const BOOL_FLAGS: &[&str] = &[
     "--kv-bf16",
     "--kv-fp8",
     "--kv-q8",
+    "--host-kv",
+    "--no-host-kv",
     "--ple-gpu",
     "--ple-cpu",
     "--no-moe-profile",
@@ -138,10 +140,10 @@ COMMANDS:
   transcribe <model_dir> <wav>    Speech to text with Cohere or Whisper (including x86_64 CPU) or Nemotron
                                   --diarizer <diar_dir> labels speakers (Cohere and Nemotron ASR, Metal / AMD RDNA / Intel Arc Vulkan / CUDA)
   diarize <diar_dir> <audio>      Who spoke when (RTTM or JSON) with Nemotron-3-Diarization (Metal / AMD RDNA / Intel Arc Vulkan / CUDA)
-  embed-voice <spk_dir> <audio>   Speaker embedding vector (SpeechBrain ECAPA-TDNN, CUDA or CPU)
+  embed-voice <spk_dir> <audio>   Speaker embedding vector (SpeechBrain ECAPA-TDNN, Vulkan / CUDA / CPU)
   identify-voice <spk_dir> <audio> --candidates <file.json>
-                                  Stateless open-set voiceprint identification (pure CPU)
-  speak <model_dir> <text>        Text to speech with Qwen3-TTS-12Hz (Apple Silicon Metal / AMD RDNA Vulkan / NVIDIA CUDA + CPU oracle)
+                                  Stateless open-set voiceprint identification (Vulkan / CUDA / CPU)
+  speak <model_dir> <text>        Text to speech with Qwen3-TTS-12Hz (Apple Silicon Metal / AMD RDNA & Intel Arc Vulkan / NVIDIA CUDA + CPU oracle)
   quickstart                      Print the general agent guide (probe, info, serve, discovery & proxy YAML)
   proxy <config.yaml>             Serve several configured model IDs at one address (--example-config, --check)
   help [command]                  Show general help or detailed help for a specific command
@@ -169,6 +171,7 @@ KEY `serve` OPTIONS:
   --no-mmproj                     Disable automatic sibling mmproj vision loading
   --kv-bf16 | --kv-fp8            Use BF16 or FP8 KV cache compression (CUDA / supported engines)
   --kv-q8                         Use Q8_0 KV compression (Muse Glimmer Metal & general CUDA TP=1)
+  --host-kv | --no-host-kv        Force or disable CUDA UVA pinned host-RAM KV spill for Qwen4 (default: auto)
   --bf16                          Prefer BF16 where supported (not Qwen4 HF routed experts)
   --nvfp4-moe                     CUDA Qwen4 HF: down-quantize FP8 experts to NVFP4 instead of MXFP8
   --chunk <TOKENS>                Prefill chunk size override
@@ -286,7 +289,7 @@ DESCRIPTION:
   --diarizer <diar_dir> (Apple Silicon Metal, AMD RDNA / Intel Arc Vulkan or NVIDIA CUDA; Cohere or Nemotron ASR) also loads
   Nemotron-3-Diarization: response_format=diarized_json, or verbose_json with diarize=true, labels words
   and turns with speakers.
-  --speaker-model <spk_dir> (needs --diarizer) attaches a pure-CPU `ecapa_tdnn_speaker` checkpoint:
+  --speaker-model <spk_dir> (needs --diarizer) attaches an `ecapa_tdnn_speaker` checkpoint:
   requests with identify_speakers=true + candidates, or return_speaker_embeddings=true, add
   speaker_identities / speaker_embeddings; GET /v1/models reports capabilities.voice_id.
   For an `ecapa_tdnn_speaker` checkpoint directory, serves the standalone Voice ID API instead
@@ -321,6 +324,7 @@ OPTIONS:
                                   BF16/F32 experts still use NVFP4 RTN with a warning.
   --kv-bf16 | --kv-fp8            KV cache precision override
   --kv-q8                         Q8_0 KV compression (Muse Glimmer Metal & general CUDA TP=1)
+  --host-kv | --no-host-kv        Force or disable CUDA UVA pinned host-RAM KV spill for Qwen4 (default: auto)
   --tp <1|2|4>                    CUDA tensor parallelism degree (model-dependent) [default: 1]
   --pp <1..8>                     CUDA pipeline-parallel stages (1..8, e.g. --pp 4 --tp 2 for 8x RTX 3090) [default: 1]
   --devices <d0[,d1,...]>         Explicit CUDA GPU indices (e.g. `0`, `0,1` or `0,1,2,3`)
@@ -455,7 +459,7 @@ OPTIONS:
   --margin <F>           ambiguity_margin override (with --identify-speakers)
   --min-speech-ms <MS>   min_speech_ms override (with --identify-speakers)
   Speaker embeddings and voiceprints for a `ecapa_tdnn_speaker` directory use `embed-voice`,
-  `identify-voice` or `serve <spk_dir>` (pure CPU, independent of ASR).
+  `identify-voice` or `serve <spk_dir>` (Vulkan/CUDA when available, else CPU, independent of ASR).
 "
         ),
         HelpTopic::Diarize => format!(
@@ -501,12 +505,14 @@ DESCRIPTION:
   Prints the speaker embedding vector of one clip with the SpeechBrain ECAPA-TDNN engine
   (`config.json` `model_type: \"ecapa_tdnn_speaker\"`): the native CUDA engine on an NVIDIA GPU
   when one is available (RTX 3090: ~9 ms per clip, 700x faster than the CPU engine), else the
-  CPU engine. VAD is measurement-only: the embedding is computed from the passed PCM with or
-  without `--vad-model`. Text-only models and non-speaker directories are rejected.
+  native Vulkan engine on Linux (AMD RDNA / Intel Xe), else the CPU engine. VAD is
+  measurement-only: the embedding is computed from the passed PCM with or without
+  `--vad-model`. Text-only models and non-speaker directories are rejected.
 
 OPTIONS:
-  --device <N|cpu|auto> CUDA device ordinal, \"cpu\" for the CPU engine, or \"auto\" (default: CUDA
-                        when available; LUNATIC_CUDA_DEVICE sets the default ordinal)
+  --device <N|cpu|auto> CUDA device ordinal (or 0 for the single Vulkan device), \"cpu\" for the
+                        CPU engine, or \"auto\" (default: CUDA, then Vulkan, when available;
+                        LUNATIC_CUDA_DEVICE sets the default CUDA ordinal)
   --vad-model <path>   Silero VAD model (ggml-silero-v5/v6*.bin or silero-vad*.safetensors) for speech_ms
   --json               Print one JSON object: object, model_key, dimension, embedding, duration_ms, speech_ms
 "
@@ -528,7 +534,7 @@ OPTIONS:
   --threshold <F>            accept_threshold override, in [-1, 1]
   --margin <F>               ambiguity_margin override, in [0, 2]
   --min-speech-ms <MS>       min_speech_ms override
-  --device <N|cpu|auto>      Speaker engine device (CUDA ordinal, \"cpu\" or \"auto\", default auto)
+  --device <N|cpu|auto>      Speaker engine device (CUDA ordinal, Vulkan 0, \"cpu\" or \"auto\", default auto)
   --vad-model <path>         Silero VAD model for speech_ms
   --json                     Print one JSON object: status, voiceprint_id, name, speech_ms
 "
@@ -644,6 +650,18 @@ mod tests {
         .collect();
         let pos = super::parse_positional(&args, super::BOOL_FLAGS);
         assert_eq!(pos, vec!["serve", "/models/Inkling-2-Mini"]);
+    }
+
+    #[test]
+    fn parse_positional_handles_host_kv_bool_flags_before_model() {
+        for flag in ["--host-kv", "--no-host-kv"] {
+            let args: Vec<String> = ["serve", flag, "/models/Qwen4-35B-A3B-NVFP4", "--port", "8080"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            let pos = super::parse_positional(&args, super::BOOL_FLAGS);
+            assert_eq!(pos, vec!["serve", "/models/Qwen4-35B-A3B-NVFP4"], "flag={flag}");
+        }
     }
 
     #[test]

@@ -28,7 +28,7 @@ fn main() {
 
     let tables = std::fs::read_to_string(vk_shaders.join("gemv_tables.inc"))
         .expect("gemv_tables.inc");
-    for shader in OWNED.iter().copied().chain(["glimmer", "glimmer_verify", "asr_attn_xmx", "diar_attn_wmma", "pee_attn_d128", "nemotron_pee_ops", "cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "nemotron3_diar_ops", "vit_rope_wmma", "dflash35", "qwen4_qsa_dec_wave32", "hunyuan_attn", "tts_ops", "tts_conv", "tts_sampler"]) {
+    for shader in OWNED.iter().copied().chain(["glimmer", "glimmer_verify", "asr_attn_xmx", "diar_attn_wmma", "pee_attn_d128", "nemotron_pee_ops", "cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "nemotron3_diar_ops", "vit_rope_wmma", "dflash35", "qwen4_qsa_dec_wave32", "hunyuan_attn", "tts_ops", "tts_conv", "tts_sampler", "voice_id_ops"]) {
         println!("cargo:rerun-if-changed={}", vk_shaders.join(format!("{shader}.comp")).display());
         let src = std::fs::read_to_string(vk_shaders.join(format!("{shader}.comp")))
             .expect("shader source");
@@ -265,7 +265,14 @@ fn main() {
         }
     }
     // Native Metal ASR shaders built separately from OWNED.
-    for mshader in ["cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "nemotron3_diar_ops"] {
+    for mshader in [
+        "cohere_asr_ops",
+        "nemotron_asr_ops",
+        "whisper_ops",
+        "nemotron3_diar_ops",
+        "nemotron_pee_ops",
+        "pee_attn_d128",
+    ] {
         let msl_path = metal_dir.join(format!("{mshader}.metal"));
         println!("cargo:rerun-if-changed={}", msl_path.display());
         let msl = std::fs::read_to_string(&msl_path)

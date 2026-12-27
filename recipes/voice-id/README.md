@@ -1,8 +1,8 @@
-# Stateless Voice ID (`speechbrain-ecapa-voxceleb`, CUDA or CPU)
+# Stateless Voice ID (`speechbrain-ecapa-voxceleb`, CUDA, Vulkan or CPU)
 
-`lunatic-local` extracts 192-dimensional SpeechBrain ECAPA-TDNN speaker embeddings and matches callers' inline candidate profiles, with no database, auth layer, Python runtime or extra crates. On an NVIDIA GPU (build with `--features cuda`) the fbank frontend and the ECAPA-TDNN network run as native FP32 CUDA kernels (zero cuBLAS, RTX 3090: ~9 ms per 1.5 s clip, 23 ms per 30 s clip — 700x the CPU engine); on every other host the same math runs on the CPU. Both backends return the same embedding for one `model_key` (`cosine 1.0`), so candidate profiles enrolled on one backend match on the other. Every request is stateless: callers either read the returned embedding or pass candidate embeddings inline for server-side open-set matching.
+`lunatic-local` extracts 192-dimensional SpeechBrain ECAPA-TDNN speaker embeddings and matches callers' inline candidate profiles, with no database, auth layer, Python runtime or extra crates. On an NVIDIA GPU (build with `--features cuda`) the fbank frontend and the ECAPA-TDNN network run as native FP32 CUDA kernels (zero cuBLAS, RTX 3090: ~9 ms per 1.5 s clip, 23 ms per 30 s clip — 700x the CPU engine); on Linux the same kernels run through Vulkan on an AMD RDNA or Intel Xe GPU (`gpu`/`vulkan` feature, the default build); on every other host the same math runs on the CPU. All backends return the same embedding for one `model_key` (`cosine 1.0`), so candidate profiles enrolled on one backend match on the other. Every request is stateless: callers either read the returned embedding or pass candidate embeddings inline for server-side open-set matching.
 
-- **Standalone Voice ID** (`serve <spk_dir>`, CUDA or CPU build): `POST /v1/audio/embeddings` returns an embedding; `POST /v1/audio/voiceprints/identify` matches a clip against inline `candidates`.
+- **Standalone Voice ID** (`serve <spk_dir>`, CUDA / Vulkan / CPU build): `POST /v1/audio/embeddings` returns an embedding; `POST /v1/audio/voiceprints/identify` matches a clip against inline `candidates`.
 - **Diarized speaker attribution**: `serve <asr_dir> --diarizer <diar_dir> --speaker-model <spk_dir>`, `transcribe --diarizer ... --speaker-model ...`, and `diarize <diar_dir> <audio> --format json --speaker-model <spk_dir>` identify or return embeddings for each diarised speaker (`A`, `B`, ...).
 - **Zero drift:** without `--speaker-model`, existing speech and `proxy` requests are byte-identical and pay zero Voice ID compute.
 
@@ -44,15 +44,15 @@ VOICE_ID_REF_DIR=/tmp/voice-id-ref cargo test --release --locked --no-default-fe
   --candidates candidates.json --threshold 0.5 --margin 0.1 --json
 # {"status":"matched","voiceprint_id":"alex","name":"Alex","speech_ms":2600}
 
-# Standalone HTTP server (CUDA when a GPU is present, else CPU; --device cpu forces the CPU
-# engine; optional --vad-model only measures speech_ms).
+# Standalone HTTP server (CUDA, then Vulkan, when a GPU is present, else CPU; --device cpu
+# forces the CPU engine; optional --vad-model only measures speech_ms).
 ./lunatic-local serve models/ecapa-tdnn-voxceleb --host 127.0.0.1 --port 18082 --device 0
 ```
 
 - `embed-voice` prints `<model_key> dim=<N> duration_ms=<MS> speech_ms=<MS>` and the vector JSON array on two lines, or one JSON object with `--json`. Pure silence/too-short audio fails with `insufficient_speech`.
 - `identify-voice` prints `matched|unknown|ambiguous|insufficient_audio|unavailable`, `speech_ms` and the matched `voiceprint_id`/`name`, or one JSON object with `--json`. `--vad-model` changes only `speech_ms`; embeddings are identical with or without it.
 - `serve` accepts `--host`, `--port`, `--served-model-name`, `--vad-model`. It advertises `/v1/models`, `/models`, `/v1/models/{id}`, `/models/{id}` (including `default`), `/health`, `/v1/audio/embeddings` and `/v1/audio/voiceprints/identify`.
-- `--device <N|cpu|auto>` (default `auto`): `embed-voice`, `identify-voice`, `serve <spk_dir>` and `perf_voice_id` use the native CUDA engine on device `N` when built with `--features cuda`, else the CPU engine; `LUNATIC_CUDA_DEVICE` sets the default ordinal. `transcribe --speaker-model` follows the ASR `--device`. Vulkan GPUs are not used.
+- `--device <N|cpu|auto>` (default `auto`): `embed-voice`, `identify-voice`, `serve <spk_dir>` and `perf_voice_id` use the native CUDA engine on device `N` when built with `--features cuda`, else the native Vulkan engine on a Linux `gpu`/`vulkan` build (device `0`, the only Vulkan device), else the CPU engine; `LUNATIC_CUDA_DEVICE` sets the default CUDA ordinal. `transcribe --speaker-model` follows the ASR `--device`. macOS Voice ID is CPU only.
 
 Candidate profiles JSON is the same for CLI, HTTP and proxy:
 
@@ -159,7 +159,32 @@ Measured on one RTX 3090 (`sm_86`, CUDA 13.5) against the CPU engine on the same
 | 30 s | 16.1 s | **23 ms** | 700x |
 | 45 s | 20.9 s | **41 ms** | 507x |
 
-The GPU embedding matches the CPU embedding to `cosine 1.00000000` (max `|diff|` `<= 7.6e-6` on this checkpoint over 1–45 s clips; the GPU fbank differs from the CPU fbank by `<= 6.6e-4`), so identification thresholds and enrolled candidate profiles carry over unchanged. Device memory is ~340 MiB; the diarised attribution path (`--speaker-model`) embeds each diarised speaker with the same engine.
+The GPU embedding matches the CPU embedding to `cosine 1.00000000` in FP32 (`LUNATIC_VOICE_ID_FP32=1`, max `|diff|` `<= 7.6e-6`) and `cosine >= 0.9999987` (`max |diff| <= 3.3e-4`) with default TF32 Tensor Cores (`vi_gemm_tf32_{32x32,64x64,128x128}`), so identification thresholds and enrolled candidate profiles carry over unchanged. Device memory dropped to **230.3 MiB** via algebraic ASP global-context factorization; concurrent HTTP requests serialize safely via an interior lock (`301.2 req/s` across 8 clients, `0.0` diff); the diarised attribution path (`--speaker-model`) embeds each diarised speaker with the same engine.
+
+Measured on **1× RTX 4090 (`sm_89` running `sm_86` cubin, EPYC 7742 host)** (`perf_voice_id --runs 7 --warmup 2 --profile`):
+
+| clip | RTX 4090 baseline (FP32 SIMT) | **RTX 4090 optimized (TF32 + Graphs)** | **RTFx** | speedup |
+|---|---:|---:|---:|---:|
+| 1.5 s | 6.3 ms | **1.2 ms** | **1,286×** | **5.25×** |
+| 5 s | 6.8 ms | **1.8 ms** | **2,776×** | **3.78×** |
+| 15 s | 9.4 ms | **3.3 ms** (`2.81 ms` GPU) | **4,545×** | **2.85×** |
+| 30 s | 13.5 ms | **4.9 ms** (`3.84 ms` GPU) | **6,070×** | **2.76×** |
+| 45 s | 26.2 ms | **9.9 ms** | **4,533×** | **2.65×** |
+| Diarised 7 speakers (`97.6 s`) | 53.0 ms `voice_id_ms` | **16.8–18.0 ms** `voice_id_ms` | — | **3.0×** |
+
+Optional overrides: `--profile` on `perf_voice_id` prints per-stage CUDA timings; `LUNATIC_VOICE_ID_FP32=1` forces FP32 SIMT GEMM (`cosine 1.00000000`, `7.3 ms` @ 30 s on 4090); `LUNATIC_VOICE_ID_NO_GRAPH=1` disables per-`T` LRU CUDA Graph capture.
+
+## 4b. AMD RDNA 3/3.5 Vulkan (Radeon 890M, Strix Point) and other Linux Vulkan GPUs
+
+The default Linux build (`--features vulkan`, or `gpu`) runs the same FP32 kernels through Vulkan: `SpeakerEmbeddingEngine::load` picks CUDA, then Vulkan, then the CPU engine, so nothing changes on the request side and `--device cpu` still forces the CPU engine (`--device 0` is the only Vulkan ordinal).
+
+```bash
+cargo build --release --locked --bin lunatic-local --bin perf_voice_id
+./target/release/perf_voice_id --model models/ecapa-tdnn-voxceleb --wav clip16k.wav --runs 3 --warmup 1      # backend=vulkan
+./target/release/lunatic-local embed-voice models/ecapa-tdnn-voxceleb clip16k.wav --device 0 --json
+```
+
+Measured on AMD Ryzen AI 9 HX 370 / Radeon 890M (RADV STRIX1) with a synthetic checkpoint of the real model's shapes (random weights; real-checkpoint latency is still pending on this host): **5.8 ms** (1 s clip), **15.3 ms** (5 s), **36 ms** (15 s), **67 ms** (30 s), **108 ms** (45 s) per clip, cosine `1.00000000` against the CPU engine on the synthetic tiny checkpoint. The engine is GEMM-bound at ~2 TFLOPS FP32 on this part; the GPU holds one 269 MiB arena. Intel Arc Vulkan devices run the same shaders (no 32-lane subgroup or cooperative-matrix requirement) but are not measured here.
 
 ## 5. Proxy
 

@@ -706,6 +706,7 @@ pub fn format_model_entry(meta: ModelMetadata<'_>) -> Value {
             "max_tokens",
             "max_completion_tokens",
             "max_output_tokens",
+            "ignore_eos",
             "prediction",
         ]);
         if meta.supports_tools {
@@ -765,6 +766,7 @@ pub fn format_model_entry(meta: ModelMetadata<'_>) -> Value {
         "max": { "supported": has_level("max") },
         "levels": levels
     });
+    let is_glimmer_dialect = matches!(meta.dialect, ModelDialect::Glimmer);
     let capabilities_val = json!({
         "chat": { "supported": !meta.decision_only },
         "decisions": { "supported": true },
@@ -781,6 +783,8 @@ pub fn format_model_entry(meta: ModelMetadata<'_>) -> Value {
         "async_tools": { "supported": false },
         "server_tools": { "supported": false },
         "context_management": { "supported": false },
+        "thinking_switch": supports_reasoning,
+        "thinking_applicable": supports_reasoning && !is_glimmer_dialect,
         "thinking": thinking_caps,
         "effort": effort_caps
     });
@@ -2106,7 +2110,13 @@ pub fn prepare_prompt(
             "forced tool_choice is not supported for this model architecture; use a Qwen3.5/3.6/3.8, Qwen4, Inkling, or Mistral model for tool calling".to_string(),
         ));
     }
-    let effort = if enable_thinking == Some(false) { Some("none") } else { eff };
+    let effort = if enable_thinking == Some(false) {
+        Some("none")
+    } else if eff.is_none() && dialect == ModelDialect::Glimmer {
+        Some("xhigh")
+    } else {
+        eff
+    };
     let effort_off = matches!(
         effort.map(str::trim),
         Some("none") | Some("off") | Some("0") | Some("0.0")
@@ -2286,6 +2296,7 @@ struct Job {
     inkling_thinking_open: bool,
     is_mistral: bool,
     is_glimmer_recipient: bool,
+    ignore_eos: bool,
 }
 
 fn take_gen_error(job: &Job) -> Option<String> {
@@ -2326,15 +2337,28 @@ fn check_prompt_len(prompt_tokens: usize, max_model_len: u32) -> Result<(), (Sta
     Ok(())
 }
 
+/// Parse optional OpenAI/vLLM `"ignore_eos": bool` (default `false`).
+fn parse_ignore_eos(v: &Value) -> Result<bool, String> {
+    match v.get("ignore_eos") {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err("ignore_eos must be a boolean".to_string()),
+    }
+}
+
 /// Enqueue a prepared prompt without touching the GPU mutex; spawn scheduler worker if idle.
 fn enqueue_prepared(
     ctx: Arc<SrvCtx>,
-    prepared: PreparedPrompt,
+    mut prepared: PreparedPrompt,
     max_new: usize,
     sample: Option<(model::sample::SampleCfg, u64)>,
     scores: Option<crate::logprobs::Capture>,
     num_loops: Option<u8>,
+    ignore_eos: bool,
 ) -> Result<(Arc<Job>, mpsc::UnboundedReceiver<u32>), (StatusCode, String)> {
+    if ignore_eos {
+        prepared.stops.clear();
+    }
     // Reject an over-context prompt here instead of letting the worker's Err collapse into a 200
     // with empty output: the engines refuse `prompt.len() > ctx`, and a prompt filling ctx leaves
     // no room for even one generated token.
@@ -2380,6 +2404,7 @@ fn enqueue_prepared(
         inkling_thinking_open: prepared.inkling_thinking_open,
         is_mistral: ctx.dialect == ModelDialect::Mistral,
         is_glimmer_recipient: ctx.dialect == ModelDialect::Glimmer && prepared.qwen4_thinking_open,
+        ignore_eos,
     });
     if max_new == 0 {
         drop(tx);
@@ -2537,24 +2562,37 @@ async fn drive_text_stream_inner(
         } else {
             rx.recv().await
         };
-        let Some(t) = maybe_t else { break };
-        count += 1;
-        if let Some(delta) = dec.push_token(tok, t) {
-            let (keep_going, hit) = apply_stop_step(&mut matcher, &delta, emit);
+        let Some(t0) = maybe_t else { break };
+        let mut batch_emit = String::new();
+        let mut cur_t = Some(t0);
+        while let Some(t) = cur_t {
+            count += 1;
+            if let Some(d) = dec.push_token(tok, t) {
+                let (_, hit) = apply_stop_step(&mut matcher, &d, &mut |s: String| {
+                    batch_emit.push_str(&s);
+                    true
+                });
+                if hit.is_some() {
+                    matched = hit;
+                    break;
+                }
+            }
+            cur_t = rx.try_recv().ok();
+        }
+        if !batch_emit.is_empty() {
+            if !emit(batch_emit) {
+                closed = true;
+                break;
+            }
             if let Some(sx) = sx_opt {
                 if !sx.flush().await {
                     closed = true;
                     break;
                 }
             }
-            if hit.is_some() {
-                matched = hit;
-                break;
-            }
-            if !keep_going {
-                closed = true;
-                break;
-            }
+        }
+        if closed || matched.is_some() {
+            break;
         }
     }
     if !closed && matched.is_none() {
@@ -2593,6 +2631,8 @@ pub struct GlimmerStreamParser {
     is_reasoning: bool,
     emitted_visible_msg: bool,
     emitted_in_cur_visible: bool,
+    ignore_eos: bool,
+    post_eot: bool,
     done: bool,
     buf: String,
 }
@@ -2605,11 +2645,17 @@ impl Default for GlimmerStreamParser {
 
 impl GlimmerStreamParser {
     pub fn new() -> Self {
+        Self::with_ignore_eos(false)
+    }
+
+    pub fn with_ignore_eos(ignore_eos: bool) -> Self {
         Self {
             in_header: true,
             is_reasoning: false,
             emitted_visible_msg: false,
             emitted_in_cur_visible: false,
+            ignore_eos,
+            post_eot: false,
             done: false,
             buf: String::new(),
         }
@@ -2668,6 +2714,24 @@ impl GlimmerStreamParser {
     fn drain(&mut self, out: &mut Vec<OpenAiDelta>, flushing: bool) {
         while !self.done && !self.buf.is_empty() {
             if self.in_header {
+                if self.ignore_eos && self.post_eot {
+                    if "<|start|>".starts_with(self.buf.as_str()) {
+                        if flushing {
+                            let seg = std::mem::take(&mut self.buf);
+                            self.is_reasoning = false;
+                            self.emitted_in_cur_visible = false;
+                            self.emit_body(&seg, out);
+                        }
+                        break;
+                    }
+                    if !self.buf.starts_with("<|start|>") {
+                        self.is_reasoning = false;
+                        self.emitted_in_cur_visible = false;
+                        self.in_header = false;
+                        self.post_eot = false;
+                        continue;
+                    }
+                }
                 let eot_pos = self
                     .buf
                     .find("<|eot|>")
@@ -2677,6 +2741,22 @@ impl GlimmerStreamParser {
                 let msg_pos = self.buf.find("<|message|>");
                 if let Some(ep) = eot_pos {
                     if msg_pos.is_none_or(|mp| ep < mp) {
+                        if self.ignore_eos {
+                            let tag_len = if self.buf[ep..].starts_with("<|eot|>") {
+                                "<|eot|>".len()
+                            } else {
+                                "<|end_of_text|>".len()
+                            };
+                            let seg = self.buf[..ep].to_string();
+                            self.buf.drain(..ep + tag_len);
+                            if self.post_eot && !seg.is_empty() {
+                                self.is_reasoning = false;
+                                self.emitted_in_cur_visible = false;
+                                self.emit_body(&seg, out);
+                            }
+                            self.post_eot = true;
+                            continue;
+                        }
                         self.buf.clear();
                         self.done = true;
                         break;
@@ -2692,10 +2772,18 @@ impl GlimmerStreamParser {
                     self.is_reasoning = recip == "self";
                     self.emitted_in_cur_visible = false;
                     self.in_header = false;
+                    self.post_eot = false;
                     continue;
                 }
                 if flushing {
-                    self.buf.clear();
+                    if self.ignore_eos && self.post_eot && !self.buf.is_empty() {
+                        let seg = std::mem::take(&mut self.buf);
+                        self.is_reasoning = false;
+                        self.emitted_in_cur_visible = false;
+                        self.emit_body(&seg, out);
+                    } else {
+                        self.buf.clear();
+                    }
                 }
                 break;
             } else {
@@ -2718,12 +2806,13 @@ impl GlimmerStreamParser {
                     if !self.is_reasoning && self.emitted_in_cur_visible {
                         self.emitted_visible_msg = true;
                     }
-                    if ends_turn {
+                    if ends_turn && !self.ignore_eos {
                         self.buf.clear();
                         self.done = true;
                         break;
                     } else {
                         self.in_header = true;
+                        self.post_eot = ends_turn;
                         continue;
                     }
                 }
@@ -2769,6 +2858,7 @@ pub async fn drive_openai_chat_stream(
         inkling_thinking_open,
         max_new,
         stop_seqs,
+        false,
         rx,
         None,
         emit,
@@ -2793,6 +2883,7 @@ pub async fn drive_openai_chat_stream_mistral(
         false,
         max_new,
         stop_seqs,
+        false,
         rx,
         None,
         emit,
@@ -2801,6 +2892,7 @@ pub async fn drive_openai_chat_stream_mistral(
     (n, finish)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_openai_chat_stream_inner(
     tok: &tokenizer::Tokenizer,
     split_reasoning: bool,
@@ -2809,6 +2901,7 @@ async fn drive_openai_chat_stream_inner(
     inkling_thinking_open: bool,
     max_new: usize,
     stop_seqs: Vec<String>,
+    ignore_eos: bool,
     mut rx: mpsc::UnboundedReceiver<u32>,
     sx_opt: Option<&SseSender>,
     emit: &mut (dyn FnMut(OpenAiDelta) -> bool + Send),
@@ -2832,7 +2925,7 @@ async fn drive_openai_chat_stream_inner(
     let gl_id_msg = is_glimmer_recip.then(|| tok.special_id("<|message|>")).flatten();
     let gl_id_eom = is_glimmer_recip.then(|| tok.special_id("<|eom|>")).flatten();
     let gl_id_eot = is_glimmer_recip.then(|| tok.special_id("<|eot|>")).flatten();
-    let mut gl_parser = is_glimmer_recip.then(GlimmerStreamParser::new);
+    let mut gl_parser = is_glimmer_recip.then(|| GlimmerStreamParser::with_ignore_eos(ignore_eos));
     let mut phase = (split_reasoning && !is_mistral).then(|| ChatPhase::new(tok, qwen4_thinking_open));
     let mut ink = is_inkling.then(|| InklingPhase::new(tok, inkling_thinking_open));
     let mut mis = is_mistral.then(|| MistralPhase::new(tok, qwen4_thinking_open));
@@ -2864,74 +2957,106 @@ async fn drive_openai_chat_stream_inner(
             rx.recv().await
         };
         let Some(t) = maybe_t else { break };
-        count += 1;
         if let Some(gp) = gl_parser.as_mut() {
-            let mut chunks: Vec<String> = Vec::new();
-            if Some(t) == gl_id_start {
-                if let Some(rem) = c_dec.flush() { chunks.push(rem); }
-                chunks.push("<|start|>".into());
-            } else if Some(t) == gl_id_msg {
-                if let Some(rem) = c_dec.flush() { chunks.push(rem); }
-                chunks.push("<|message|>".into());
-            } else if Some(t) == gl_id_eom {
-                if let Some(rem) = c_dec.flush() { chunks.push(rem); }
-                chunks.push("<|eom|>".into());
-            } else if Some(t) == gl_id_eot || t == tok.eos() {
-                if let Some(rem) = c_dec.flush() { chunks.push(rem); }
-                chunks.push("<|eot|>".into());
-            } else if let Some(d) = c_dec.push_token(tok, t) {
-                chunks.push(d);
-            }
-            let mut emitted_gl_reasoning = false;
-            for ch in chunks {
-                for delta in gp.push_chunk(&ch) {
-                    match delta {
-                        OpenAiDelta::Reasoning(r) => {
-                            if !r.is_empty() {
-                                emitted_gl_reasoning = true;
+            let mut pend_r = String::new();
+            let mut pend_c = String::new();
+            let mut cur_t = Some(t);
+            while let Some(t) = cur_t {
+                count += 1;
+                let mut chunks: Vec<String> = Vec::new();
+                if Some(t) == gl_id_start {
+                    if let Some(rem) = c_dec.flush() { chunks.push(rem); }
+                    chunks.push("<|start|>".into());
+                } else if Some(t) == gl_id_msg {
+                    if let Some(rem) = c_dec.flush() { chunks.push(rem); }
+                    chunks.push("<|message|>".into());
+                } else if Some(t) == gl_id_eom {
+                    if let Some(rem) = c_dec.flush() { chunks.push(rem); }
+                    chunks.push("<|eom|>".into());
+                } else if Some(t) == gl_id_eot || t == tok.eos() {
+                    if let Some(rem) = c_dec.flush() { chunks.push(rem); }
+                    chunks.push("<|eot|>".into());
+                } else if let Some(d) = c_dec.push_token(tok, t) {
+                    chunks.push(d);
+                }
+                let mut emitted_gl_reasoning = false;
+                for ch in chunks {
+                    for delta in gp.push_chunk(&ch) {
+                        match delta {
+                            OpenAiDelta::Reasoning(r) => {
+                                if !r.is_empty() {
+                                    emitted_gl_reasoning = true;
+                                    if !pend_c.is_empty() {
+                                        let pc = std::mem::take(&mut pend_c);
+                                        if !emit(OpenAiDelta::Content(pc)) {
+                                            closed = true;
+                                            break;
+                                        }
+                                    }
+                                    pend_r.push_str(&r);
+                                }
                             }
-                            if !emit(OpenAiDelta::Reasoning(r)) {
-                                closed = true;
-                                break;
+                            OpenAiDelta::Content(c) => {
+                                if !pend_r.is_empty() {
+                                    let pr = std::mem::take(&mut pend_r);
+                                    if !emit(OpenAiDelta::Reasoning(pr)) {
+                                        closed = true;
+                                        break;
+                                    }
+                                }
+                                let (keep_going, hit) =
+                                    apply_stop_step(&mut matcher, &c, &mut |s| {
+                                        pend_c.push_str(&s);
+                                        true
+                                    });
+                                if let Some(s) = hit {
+                                    matched = Some(s);
+                                    break;
+                                }
+                                if !keep_going {
+                                    closed = true;
+                                    break;
+                                }
                             }
+                            OpenAiDelta::ToolCall { .. } => {}
                         }
-                        OpenAiDelta::Content(c) => {
-                            let (keep_going, hit) =
-                                apply_stop_step(&mut matcher, &c, &mut |s| emit(OpenAiDelta::Content(s)));
-                            if let Some(s) = hit {
-                                matched = Some(s);
-                                break;
-                            }
-                            if !keep_going {
-                                closed = true;
-                                break;
-                            }
-                        }
-                        OpenAiDelta::ToolCall { .. } => {}
                     }
-                    if let Some(sx) = sx_opt {
-                        if !sx.flush().await {
-                            closed = true;
-                            break;
-                        }
+                    if closed || matched.is_some() || gp.is_done() {
+                        break;
                     }
+                }
+                if emitted_gl_reasoning {
+                    reasoning_count += 1;
                 }
                 if closed || matched.is_some() || gp.is_done() {
                     break;
                 }
+                cur_t = rx.try_recv().ok();
             }
-            if emitted_gl_reasoning {
-                reasoning_count += 1;
+            if !closed && !pend_r.is_empty() && !emit(OpenAiDelta::Reasoning(pend_r)) {
+                closed = true;
+            }
+            if !closed && !pend_c.is_empty() && !emit(OpenAiDelta::Content(pend_c)) {
+                closed = true;
+            }
+            if !closed {
+                if let Some(sx) = sx_opt {
+                    if !sx.flush().await {
+                        closed = true;
+                    }
+                }
             }
             if closed || matched.is_some() || gp.is_done() {
                 break;
             }
             continue;
         }
+        count += 1;
         if let Some(mp) = mis.as_mut() {
             match mp.step(t) {
                 MistralStep::Skip => continue,
-                MistralStep::Done => break,
+                MistralStep::Done if !ignore_eos => break,
+                MistralStep::Done => continue,
                 MistralStep::Reasoning => {
                     reasoning_count += 1;
                     if let Some(d) = r_dec.push_token(tok, t) {
@@ -3039,7 +3164,8 @@ async fn drive_openai_chat_stream_inner(
         if let Some(ip) = ink.as_mut() {
             match ip.step(t) {
                 InklingStep::Skip => continue,
-                InklingStep::Done => break,
+                InklingStep::Done if !ignore_eos => break,
+                InklingStep::Done => continue,
                 InklingStep::Reasoning => {
                     reasoning_count += 1;
                     if let Some(d) = r_dec.push_token(tok, t) {
@@ -3363,6 +3489,12 @@ async fn drive_openai_chat_stream_inner(
                     }
                 }
             }
+            if matched.is_none() {
+                let tail = matcher.finish();
+                if !tail.is_empty() {
+                    let _ = emit(OpenAiDelta::Content(tail));
+                }
+            }
         } else if phase.as_ref().is_some_and(|p| p.in_tool_call) {
             if let Some(rem) = tc_dec.flush() {
                 tc_buf.push_str(&rem);
@@ -3523,6 +3655,10 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
         Ok(s) => s,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
+    let ignore_eos = match parse_ignore_eos(&v) {
+        Ok(b) => b,
+        Err(msg) => return Ok(err_resp(&msg, StatusCode::BAD_REQUEST)),
+    };
     let max_new = clamp_max_tokens(
         v.get("max_tokens").and_then(|m| m.as_u64()).unwrap_or(16),
         ctx.max_model_len,
@@ -3535,9 +3671,27 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
         .and_then(|b| b.as_bool())
         .unwrap_or(false);
 
+    let add_special_tokens = v
+        .get("add_special_tokens")
+        .and_then(|b| b.as_bool())
+        .unwrap_or(true);
+    let bos_opt = ctx.tok.bos().or_else(|| {
+        (ctx.dialect == ModelDialect::Glimmer)
+            .then(|| ctx.tok.special_id("<|begin_of_text|>"))
+            .flatten()
+    });
     let (ids, echo_text) = match prompt {
         CompletionPrompt::Text(s) => match ctx.tok.encode(&s) {
-            Ok(ids) => (ids, s),
+            Ok(mut ids) => {
+                if add_special_tokens
+                    && !ids.is_empty()
+                    && let Some(bos) = bos_opt
+                    && ids.first().copied() != Some(bos)
+                {
+                    ids.insert(0, bos);
+                }
+                (ids, s)
+            }
             Err(e) => return Ok(err_resp(&format!("tokenization failed: {e}"), StatusCode::BAD_REQUEST)),
         },
         CompletionPrompt::Ids(ids) => {
@@ -3567,7 +3721,7 @@ async fn completions(ctx: Arc<SrvCtx>, body: &Bytes) -> anyhow::Result<Response<
         prompt_hints: prefix_cache::PromptHints::default(),
     };
     let sample = ctx.sample_of(&v);
-    let (job, rx) = match enqueue_prepared(ctx, prepared, max_new, sample, None, num_loops) {
+    let (job, rx) = match enqueue_prepared(ctx, prepared, max_new, sample, None, num_loops, ignore_eos) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -3701,6 +3855,7 @@ async fn collect_chat_text(
         job.inkling_thinking_open,
         job.max_new,
         stop_seqs,
+        job.ignore_eos,
         rx,
         None,
         &mut |delta| {
@@ -3738,6 +3893,7 @@ pub async fn collect_anthropic_text_message(
         false,
         max_new,
         stop_seqs,
+        false,
         rx,
         None,
         &mut |delta| {
@@ -3884,6 +4040,10 @@ async fn chat_completions(
         Ok(s) => s,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
+    let ignore_eos = match parse_ignore_eos(&v) {
+        Ok(b) => b,
+        Err(msg) => return Ok(err_resp(&msg, StatusCode::BAD_REQUEST)),
+    };
     let scores = match crate::logprobs::options(
         &v, ctx.is_qwen4 && ctx.native_qwen4, !images.is_empty(), !stop_seqs.is_empty(),
     ) {
@@ -3994,7 +4154,7 @@ async fn chat_completions(
         Ok(()) => {}
         Err(e) => return Ok(err_resp(&e.to_string(), StatusCode::BAD_REQUEST)),
     }
-    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, scores.clone(), num_loops) {
+    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, scores.clone(), num_loops, ignore_eos) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -4118,7 +4278,8 @@ async fn chat_completions(
             ids.push(t);
             let (is_content, is_end) = if let Some(ref mut ik) = ip {
                 match ik.step(t) {
-                    InklingStep::Done => break,
+                    InklingStep::Done if !job.ignore_eos => break,
+                    InklingStep::Done => (false, false),
                     InklingStep::Reasoning => { reasoning_tokens += 1; (false, false) }
                     InklingStep::Content => (true, false),
                     InklingStep::ContentEnd => (false, true),
@@ -4126,7 +4287,8 @@ async fn chat_completions(
                 }
             } else if let Some(ref mut mk) = mp {
                 match mk.step(t) {
-                    MistralStep::Done => break,
+                    MistralStep::Done if !job.ignore_eos => break,
+                    MistralStep::Done => (false, false),
                     MistralStep::Reasoning => { reasoning_tokens += 1; (false, false) }
                     MistralStep::Content => (true, false),
                     _ => (false, false),
@@ -4278,6 +4440,7 @@ async fn sse_openai(
         job.inkling_thinking_open,
         job.max_new,
         stop_seqs,
+        job.ignore_eos,
         rx,
         Some(sx),
         &mut |d| {
@@ -4449,7 +4612,7 @@ async fn responses_openai(
     if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
         prepared.prompt_hints.session_key = Some(sk);
     }
-    let (job, rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, None, num_loops) {
+    let (job, rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, None, num_loops, false) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -4492,6 +4655,7 @@ async fn responses_openai(
             job.inkling_thinking_open,
             job.max_new,
             stop_seqs,
+            false,
             rx,
             None,
             &mut emit,
@@ -4626,6 +4790,7 @@ async fn sse_responses(
         job.inkling_thinking_open,
         job.max_new,
         stop_seqs,
+        false,
         rx,
         Some(sx),
         &mut |d| match d {
@@ -4863,7 +5028,7 @@ async fn messages(
     if let Some(sk) = explicit_session_key(Some(&v), session_hdr) {
         prepared.prompt_hints.session_key = Some(sk);
     }
-    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, None, num_loops) {
+    let (job, mut rx) = match enqueue_prepared(ctx, prepared, req.max_new, req.sample, None, num_loops, false) {
         Ok(x) => x,
         Err((st, msg)) => return Ok(err_resp(&msg, st)),
     };
@@ -5080,6 +5245,7 @@ async fn sse_anthropic(
             job.inkling_thinking_open,
             job.max_new,
             stop_seqs.clone(),
+            false,
             rx,
             Some(sx),
             &mut |d| {
@@ -5523,6 +5689,7 @@ pub(crate) mod tests {
             inkling_thinking_open: false,
             is_mistral: false,
             is_glimmer_recipient: false,
+            ignore_eos: false,
         })
     }
 
@@ -7526,6 +7693,7 @@ pub(crate) mod tests {
                 inkling_thinking_open: false,
                 is_mistral: false,
                 is_glimmer_recipient: false,
+                ignore_eos: false,
             })
         };
 
@@ -8161,5 +8329,184 @@ mod num_loops_tests {
         assert_eq!(request_num_loops(None, &json!({"num_loops": 3})), Ok(None));
         assert_eq!(request_num_loops(None, &json!({"num_loops": "garbage"})), Ok(None));
         assert_eq!(request_num_loops(None, &json!({"vllm_xargs": {"num_loops": 0}})), Ok(None));
+    }
+}
+
+#[cfg(test)]
+mod ignore_eos_tests {
+    use super::{drive_openai_chat_stream_inner, parse_ignore_eos, OpenAiDelta};
+    use serde_json::{json, Value};
+    use tokio::sync::mpsc;
+
+    fn glimmer_test_tokenizer() -> tokenizer::Tokenizer {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vocab = serde_json::Map::new();
+        let mut extra_idx = 0u32;
+        for b in 0u8..=255u8 {
+            let cpt = if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+                b as u32
+            } else {
+                let c = 256 + extra_idx;
+                extra_idx += 1;
+                c
+            };
+            vocab.insert(char::from_u32(cpt).unwrap().to_string(), json!(b as u32));
+        }
+        let added: Vec<Value> = [
+            (256u32, "<|start|>"),
+            (257, "<|message|>"),
+            (258, "<|eom|>"),
+            (259, "<|eot|>"),
+        ]
+        .iter()
+        .map(|(id, content)| json!({"id": id, "content": content, "special": true}))
+        .collect();
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            json!({"model": {"type": "BPE", "vocab": vocab, "merges": []}, "added_tokens": added}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("config.json"),
+            json!({"model_type": "muse_glimmer"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            json!({"eos_token": "<|eot|>"}).to_string(),
+        )
+        .unwrap();
+        tokenizer::Tokenizer::from_hf_dir(dir.path()).unwrap()
+    }
+
+    fn push_glimmer_tokens(tok: &tokenizer::Tokenizer, parts: &[&str]) -> Vec<u32> {
+        let mut out = Vec::new();
+        for &p in parts {
+            if let Some(id) = tok.special_id(p) {
+                out.push(id);
+            } else {
+                out.extend(tok.encode(p).unwrap());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn ignore_eos_rejects_non_boolean() {
+        assert_eq!(parse_ignore_eos(&json!({})), Ok(false));
+        assert_eq!(parse_ignore_eos(&json!({"ignore_eos": null})), Ok(false));
+        assert_eq!(parse_ignore_eos(&json!({"ignore_eos": false})), Ok(false));
+        assert_eq!(parse_ignore_eos(&json!({"ignore_eos": true})), Ok(true));
+        for bad in [json!("yes"), json!("true"), json!(1), json!(0), json!([])] {
+            let err = parse_ignore_eos(&json!({"ignore_eos": bad})).unwrap_err();
+            assert!(err.contains("ignore_eos"), "error must mention ignore_eos: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn glimmer_stream_parser_ignore_eos_streams_past_eot_and_honors_explicit_stop() {
+        let tok = glimmer_test_tokenizer();
+        let stream_ids = push_glimmer_tokens(
+            &tok,
+            &[
+                "assistant to=user",
+                "<|message|>",
+                "Hi",
+                "<|eot|>",
+                "<|start|>",
+                "assistant to=user",
+                "<|message|>",
+                " more STOP_HERE tail",
+            ],
+        );
+
+        let run = |ignore_eos: bool, stops: Vec<String>| {
+            let tok_c = &tok;
+            let ids = stream_ids.clone();
+            async move {
+                let (tx, rx) = mpsc::unbounded_channel();
+                let max_new = ids.len();
+                for id in ids {
+                    tx.send(id).unwrap();
+                }
+                drop(tx);
+                let mut content = String::new();
+                let (_n, _rn, finish, _matched) = drive_openai_chat_stream_inner(
+                    tok_c,
+                    false,
+                    true,
+                    false,
+                    false,
+                    max_new,
+                    stops,
+                    ignore_eos,
+                    rx,
+                    None,
+                    &mut |d| {
+                        if let OpenAiDelta::Content(s) = d {
+                            content.push_str(&s);
+                        }
+                        true
+                    },
+                )
+                .await;
+                (content, finish)
+            }
+        };
+
+        let (c_default, f_default) = run(false, vec![]).await;
+        assert_eq!(c_default, "Hi");
+        assert_eq!(f_default, "stop");
+
+        let (c_ign, f_ign) = run(true, vec![]).await;
+        assert!(c_ign.contains("Hi") && c_ign.contains("more STOP_HERE tail"), "got: {c_ign:?}");
+        assert_eq!(f_ign, "length");
+
+        let (c_stop, f_stop) = run(true, vec!["STOP_HERE".into()]).await;
+        assert!(c_stop.contains("Hi") && c_stop.contains(" more ") && !c_stop.contains("STOP_HERE"), "got: {c_stop:?}");
+        assert_eq!(f_stop, "stop");
+    }
+
+    #[tokio::test]
+    async fn glimmer_stream_parser_ignore_eos_flushes_unclosed_post_eot_tail() {
+        let tok = glimmer_test_tokenizer();
+        let ids = push_glimmer_tokens(
+            &tok,
+            &[
+                "assistant to=user",
+                "<|message|>",
+                "Hi",
+                "<|eot|>",
+                "raw tail without message tag",
+            ],
+        );
+        let (tx, rx) = mpsc::unbounded_channel();
+        let max_new = ids.len();
+        for id in ids {
+            tx.send(id).unwrap();
+        }
+        drop(tx);
+        let mut content = String::new();
+        let (_n, _rn, finish, _) = drive_openai_chat_stream_inner(
+            &tok,
+            false,
+            true,
+            false,
+            false,
+            max_new,
+            vec![],
+            true,
+            rx,
+            None,
+            &mut |d| {
+                if let OpenAiDelta::Content(s) = d {
+                    content.push_str(&s);
+                }
+                true
+            },
+        )
+        .await;
+        assert!(content.contains("Hi") && content.contains("raw tail without message tag"), "got: {content:?}");
+        assert_eq!(finish, "length");
     }
 }

@@ -471,6 +471,7 @@ pub struct Tp2Qwen4 {
     comm: Q4TpComm,
     dev_names: Vec<String>,
     n_draft: usize,
+    host_kv_bytes: usize,
 }
 
 impl Tp2Qwen4 {
@@ -619,6 +620,7 @@ impl Tp2Qwen4 {
 
     fn spawn(rank0: Qwen4Cuda, rank1: Qwen4Cuda, comm: Arc<Tp2Comm>, n_draft: usize) -> Self {
         let dev_names = vec![rank0.device_name(), rank1.device_name()];
+        let host_kv_bytes = rank0.host_kv_bytes().saturating_add(rank1.host_kv_bytes());
         let peers = vec![Self::spawn_peer(1, rank1)];
         Self {
             rank0,
@@ -627,12 +629,18 @@ impl Tp2Qwen4 {
             comm: Q4TpComm::Tp2(comm),
             dev_names,
             n_draft,
+            host_kv_bytes,
         }
     }
 
     fn spawn_tp4(runners: [Qwen4Cuda; 4], comm: Arc<Tp4Comm>, n_draft: usize) -> Self {
         let [r0, r1, r2, r3] = runners;
         let dev_names = vec![r0.device_name(), r1.device_name(), r2.device_name(), r3.device_name()];
+        let host_kv_bytes = r0
+            .host_kv_bytes()
+            .saturating_add(r1.host_kv_bytes())
+            .saturating_add(r2.host_kv_bytes())
+            .saturating_add(r3.host_kv_bytes());
         let peers = vec![
             Self::spawn_peer(1, r1),
             Self::spawn_peer(2, r2),
@@ -645,7 +653,16 @@ impl Tp2Qwen4 {
             comm: Q4TpComm::Tp4(comm),
             dev_names,
             n_draft,
+            host_kv_bytes,
         }
+    }
+
+    pub fn host_kv_enabled(&self) -> bool {
+        self.rank0.host_kv_enabled()
+    }
+
+    pub fn host_kv_bytes(&self) -> usize {
+        self.host_kv_bytes
     }
 
     #[inline]
@@ -1335,6 +1352,7 @@ pub struct PpTpQwen4 {
     dev_names: Vec<String>,
     ple_label: &'static str,
     n_draft: usize,
+    host_kv_bytes: usize,
     _tp_comms: Vec<Arc<Tp2Comm>>,
     _pp_links: Vec<PpLink>,
     _pp_ple: Option<PpPleComm>,
@@ -1346,6 +1364,7 @@ impl PpTpQwen4 {
         let tp_size = bundle.tp_size;
         let mut dev_names = Vec::with_capacity(pp_stages * tp_size);
         let mut ple_label = "None";
+        let mut host_kv_bytes = 0usize;
         let expected_chunk = bundle.stages[0][0].chunk;
         for s in 0..pp_stages {
             for r in 0..tp_size {
@@ -1355,6 +1374,7 @@ impl PpTpQwen4 {
                     bundle.stages[s][r].chunk
                 );
                 dev_names.push(bundle.stages[s][r].device_name());
+                host_kv_bytes = host_kv_bytes.saturating_add(bundle.stages[s][r].host_kv_bytes());
                 let lbl = bundle.stages[s][r].ple_mode_label();
                 if ple_label == "None" && lbl != "None" {
                     ple_label = lbl;
@@ -1469,6 +1489,7 @@ impl PpTpQwen4 {
             dev_names,
             ple_label,
             n_draft,
+            host_kv_bytes,
             _tp_comms: bundle.tp_comms,
             _pp_links: bundle.pp_links,
             _pp_ple: bundle.pp_ple_comm,
@@ -2543,7 +2564,7 @@ impl CudaEngine {
         } else {
             None
         };
-        let runner = GlimmerCuda::open_with_tp(
+        let mut runner = GlimmerCuda::open_with_tp(
             &g,
             &sc,
             ctx_len,
@@ -2554,6 +2575,7 @@ impl CudaEngine {
             tp_size,
             devices_spec,
         )?;
+        runner.load_hf_input_scales(dir);
         Ok(Self::Glimmer(Box::new(runner)))
     }
 
@@ -2704,39 +2726,60 @@ impl CudaEngine {
                 },
                 if self.kv_fp8() { "fp8" } else { "bf16" }
             ),
-            Self::Qwen4Tp1 { runner, n_draft } => format!(
-                "cuda {}, qwen4exp {}, ple={}, kv={}",
-                self.device_summary(),
-                if let Some(ds) = runner.dflash_summary() {
-                    ds
-                } else if runner.has_mtp && *n_draft > 0 {
-                    format!("mtp n_draft={n_draft}")
+            Self::Qwen4Tp1 { runner, n_draft } => {
+                let hkv = if runner.host_kv_enabled() {
+                    format!(", host_kv={:.2}GiB", runner.host_kv_bytes() as f64 / (1u64 << 30) as f64)
                 } else {
-                    "plain m=1".into()
-                },
-                runner.ple_mode_label(),
-                if runner.kv_q8 { "q8_0" } else { "f16" }
-            ),
-            Self::Qwen4Tp2(tp) => format!(
-                "cuda {}, qwen4exp {}, ple={}, kv={}",
-                self.device_summary(),
-                if let Some(ds) = tp.rank0.dflash_summary() {
-                    ds
-                } else if tp.rank0.has_mtp && tp.n_draft > 0 {
-                    format!("mtp n_draft={}", tp.n_draft)
+                    String::new()
+                };
+                format!(
+                    "cuda {}, qwen4exp {}, ple={}, kv={}{hkv}",
+                    self.device_summary(),
+                    if let Some(ds) = runner.dflash_summary() {
+                        ds
+                    } else if runner.has_mtp && *n_draft > 0 {
+                        format!("mtp n_draft={n_draft}")
+                    } else {
+                        "plain m=1".into()
+                    },
+                    runner.ple_mode_label(),
+                    if runner.kv_q8 { "q8_0" } else { "f16" }
+                )
+            }
+            Self::Qwen4Tp2(tp) => {
+                let hkv = if tp.host_kv_enabled() {
+                    format!(", host_kv={:.2}GiB", tp.host_kv_bytes() as f64 / (1u64 << 30) as f64)
                 } else {
-                    "plain m=1".into()
-                },
-                tp.rank0.ple_mode_label(),
-                if tp.rank0.kv_q8 { "q8_0" } else { "f16" }
-            ),
-            Self::Qwen4Pp(pp) => format!(
-                "cuda {}, qwen4exp {}, ple={}, kv={}",
-                self.device_summary(),
-                if pp.lead.has_mtp && pp.n_draft > 0 { format!("mtp n_draft={}", pp.n_draft) } else { "plain m=1".into() },
-                pp.ple_label,
-                if pp.lead.kv_q8 { "q8_0" } else { "f16" }
-            ),
+                    String::new()
+                };
+                format!(
+                    "cuda {}, qwen4exp {}, ple={}, kv={}{hkv}",
+                    self.device_summary(),
+                    if let Some(ds) = tp.rank0.dflash_summary() {
+                        ds
+                    } else if tp.rank0.has_mtp && tp.n_draft > 0 {
+                        format!("mtp n_draft={}", tp.n_draft)
+                    } else {
+                        "plain m=1".into()
+                    },
+                    tp.rank0.ple_mode_label(),
+                    if tp.rank0.kv_q8 { "q8_0" } else { "f16" }
+                )
+            }
+            Self::Qwen4Pp(pp) => {
+                let hkv = if pp.lead.host_kv_enabled() {
+                    format!(", host_kv={:.2}GiB", pp.host_kv_bytes as f64 / (1u64 << 30) as f64)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "cuda {}, qwen4exp {}, ple={}, kv={}{hkv}",
+                    self.device_summary(),
+                    if pp.lead.has_mtp && pp.n_draft > 0 { format!("mtp n_draft={}", pp.n_draft) } else { "plain m=1".into() },
+                    pp.ple_label,
+                    if pp.lead.kv_q8 { "q8_0" } else { "f16" }
+                )
+            }
             Self::FlintTp1(r) => format!(
                 "cuda {}, flint nvfp4 {}, kv={}",
                 self.device_summary(),
@@ -2956,6 +2999,24 @@ impl CudaEngine {
             Self::Qwen35Tp2(tp) => tp.rank0.kv_q8,
             Self::Glimmer(r) => r.kv_q8(),
             Self::GlimmerTp1(_) | Self::GlimmerTpN(_) => false,
+        }
+    }
+
+    pub fn host_kv_enabled(&self) -> bool {
+        match self {
+            Self::Qwen4Tp1 { runner, .. } => runner.host_kv_enabled(),
+            Self::Qwen4Tp2(tp) => tp.host_kv_enabled(),
+            Self::Qwen4Pp(pp) => pp.lead.host_kv_enabled(),
+            _ => false,
+        }
+    }
+
+    pub fn host_kv_bytes(&self) -> usize {
+        match self {
+            Self::Qwen4Tp1 { runner, .. } => runner.host_kv_bytes(),
+            Self::Qwen4Tp2(tp) => tp.host_kv_bytes(),
+            Self::Qwen4Pp(pp) => pp.host_kv_bytes,
+            _ => 0,
         }
     }
 
@@ -4574,6 +4635,15 @@ impl Tp2Qwen4Hf {
 
     pub fn kv_fp8(&self) -> bool {
         self.rank0.kv_fp8()
+    }
+
+    pub fn host_kv_enabled(&self) -> bool {
+        self.rank0.host_kv_enabled()
+    }
+
+    /// Total process pinned host-RAM KV bytes across both TP ranks.
+    pub fn host_kv_bytes(&self) -> usize {
+        self.rank0.host_kv_bytes().saturating_mul(2)
     }
 
     pub fn experts_precision(&self) -> crate::qwen4_weights::Qwen4ExpertsPrecision {

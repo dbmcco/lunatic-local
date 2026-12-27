@@ -3,6 +3,9 @@
 pub mod asr_cache;
 pub mod blocks;
 pub mod burst_draft;
+pub mod caramel;
+#[cfg(all(feature = "vulkan", target_os = "macos"))]
+pub mod caramel_gpu;
 pub mod cohere_asr;
 pub mod cohere_asr_cpu;
 #[cfg(feature = "vulkan")]
@@ -59,7 +62,7 @@ pub mod nemotron_h;
 #[cfg(feature = "vulkan")]
 pub mod nemotron_h_gpu;
 pub mod nemotron_transcribe;
-#[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+#[cfg(feature = "vulkan")]
 pub mod nemotron_transcribe_gpu;
 pub mod qwen35;
 #[cfg(feature = "vulkan")]

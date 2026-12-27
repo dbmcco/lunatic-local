@@ -6,7 +6,7 @@ Use the CLI for one recording, `serve` for an HTTP API, or the [embedded librari
 
 ## Speech to text
 
-For Cohere Transcribe 2.0, Nemotron 3.5 ASR Streaming, and Whisper Large v3 or Turbo, download the full checkpoint directory with its config, tokenizer, and safetensors. Keep Nemotron's `processor_config.json`. The separate Nemotron 3.5 Transcribe 30B recipes ([AMD RDNA 3.5 Vulkan](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rdna35.md) · [NVIDIA RTX 3090 CUDA](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rtx3090.md)) use a pair of GGUF files instead.
+For Cohere Transcribe 2.0, Nemotron 3.5 ASR Streaming, and Whisper Large v3 or Turbo, download the full checkpoint directory with its config, tokenizer, and safetensors. Keep Nemotron's `processor_config.json`. The separate Nemotron 3.5 Transcribe 30B recipes ([Apple Silicon Metal](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-apple-silicon.md) · [AMD RDNA 3.5 Vulkan](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rdna35.md) · [NVIDIA RTX 3090 CUDA](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rtx3090.md)) use a pair of GGUF files instead.
 
 ```bash
 ./lunatic-local probe --type asr
@@ -41,7 +41,7 @@ For always-on microphones or Whisper Large v3 Turbo (whose distilled 4-layer dec
 
 ### Nemotron 3.5 Transcribe 30B-A4B
 
-`nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B` is a 63-layer Parallel Expert Encoder plus a 52-layer hybrid `nemotron_h_moe` LLM. It uses NVIDIA's official GGUF pair (`...-Encoder-F16.gguf` and `...-IQ4_NL.gguf`, about 20 GB) instead of a Hugging Face safetensors directory. It runs on Linux AMD RDNA 3/3.5 Vulkan (~20.9 GiB GPU-resident with MTP) and NVIDIA CUDA, transcribes 40 languages, and translates speech to English through `/v1/audio/translations`. Inline MTP speculative decoding is enabled by default on Vulkan (`NEMOTRON_MTP=0` disables it; see the recipe for tuning). See the [AMD RDNA 3.5 Vulkan recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rdna35.md) and [NVIDIA RTX 3090 CUDA recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rtx3090.md):
+`nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B` is a 63-layer Parallel Expert Encoder plus a 52-layer hybrid `nemotron_h_moe` LLM. It uses NVIDIA's official GGUF pair (`...-Encoder-F16.gguf` and `...-IQ4_NL.gguf`, about 20 GB) instead of a Hugging Face safetensors directory. It runs on Apple Silicon Metal (`32+ GiB` unified memory), Linux AMD RDNA 3/3.5 Vulkan (~20.9 GiB GPU-resident with MTP), and NVIDIA CUDA, transcribes 40 languages, and translates speech to English through `/v1/audio/translations`. Inline MTP speculative decoding is enabled by default on Metal and Vulkan (`NEMOTRON_MTP=0` disables it; see the recipes for tuning). See the [Apple Silicon Metal recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-apple-silicon.md), [AMD RDNA 3.5 Vulkan recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rdna35.md), and [NVIDIA RTX 3090 CUDA recipe](../recipes/nemotron-3.5-transcribe/nemotron-3.5-transcribe-rtx3090.md):
 
 ```bash
 ./lunatic-local transcribe /path/to/nemotron-3.5-transcribe-30b-a4b audio.wav --lang en
@@ -49,7 +49,7 @@ For always-on microphones or Whisper Large v3 Turbo (whose distilled 4-layer dec
 ./lunatic-local serve /path/to/nemotron-3.5-transcribe-30b-a4b --port 18080
 ```
 
-On Radeon 890M this transcribes a 10 s English FLEURS clip in 1.1 s (9.0× real time) and 25.7 s in 2.0 s (12.8×); the 28-clip FLEURS sweep runs at 9.6× pooled. GPU transcription currently supports AMD RDNA 3/3.5 Wave32 WMMA (Linux Vulkan) and CUDA; Intel Arc and Apple Metal refuse this model.
+On Radeon 890M this transcribes a 10 s English FLEURS clip in 1.1 s (9.0× real time) and 25.7 s in 2.0 s (12.8×); the 28-clip FLEURS sweep runs at 9.6× pooled. GPU transcription currently supports Apple Silicon Metal (`32+ GiB` UMA; op and full-PEE parity verified on M4, real-checkpoint Mac throughput unmeasured), AMD RDNA 3/3.5 Wave32 WMMA (Linux Vulkan), and CUDA; Intel Arc refuses this model.
 
 ### Speaker diarisation
 
@@ -115,7 +115,7 @@ The runtime selects AVX-512 (including 512-bit AVX-512 VNNI), AVX2 (+ AVX-VNNI /
 
 Use a standard Qwen3-TTS-12Hz 0.6B or 1.7B checkpoint directory (BF16, F16, or F32 safetensors). **CustomVoice** uses preset speakers; the 1.7B version also accepts style instructions. **Base** uses a reference WAV. Use a voice you have permission to reproduce.
 
-GPU synthesis runs natively on **Apple Silicon Metal** (macOS), **AMD RDNA 3/3.5 Wave32 Vulkan** (Linux, e.g. Radeon 890M / Strix Halo / RDNA dGPUs) and **NVIDIA CUDA** (Linux — `sm_86` RTX 3090, `sm_89` RTX 4090 running the `sm_86` cubin, `sm_120a` Blackwell, `sm_121a` DGX Spark/N1X; see the [RTX 3090 recipe](../recipes/qwen3-tts-12hz/qwen3-tts-12hz-rtx3090.md)). Add `--cpu` to `speak` or `serve` to use the pure-Rust FP32 reference implementation instead.
+GPU synthesis runs natively on **Apple Silicon Metal** (macOS), **32-lane Vulkan** (Linux — AMD RDNA 3/3.5 Wave32 such as Radeon 890M / Strix Halo / RDNA dGPUs, and Intel Arc Xe2/Xe3 such as Arc B390 through ANV `subgroupSizeControl`; see the [AMD recipe](../recipes/qwen3-tts-12hz/qwen3-tts-12hz-rdna35.md) and the [Intel Arc recipe](../recipes/qwen3-tts-12hz/qwen3-tts-12hz-arc-b390.md)) and **NVIDIA CUDA** (Linux — `sm_86` RTX 3090, `sm_89` RTX 4090 running the `sm_86` cubin, `sm_120a` Blackwell, `sm_121a` DGX Spark/N1X; see the [RTX 3090 recipe](../recipes/qwen3-tts-12hz/qwen3-tts-12hz-rtx3090.md)). Add `--cpu` to `speak` or `serve` to use the pure-Rust FP32 reference implementation instead.
 
 ```bash
 ./lunatic-local probe --type tts
@@ -136,6 +136,8 @@ curl -fsS http://127.0.0.1:18081/v1/audio/speech \
 ```
 
 For streaming, request `"stream": true` with `"response_format": "pcm"` instead of WAV. See the [speech API examples](../AGENTS.md#36-openai-text-to-speech-post-v1audiospeech) for streaming and reference audio. For a persistent CLI worker, use `--stdin-jsonl`.
+
+**Caramel-2 (Apple Silicon Metal, 48 kHz):** `lunatic-local speak` and `serve` also run Cloudy's 1.1B flow-matching TTS (`naklecha/caramel-2`) natively on Apple Silicon Metal (zero-copy BF16 safetensors, two voices `caramel-2-female`/`caramel-2-male`, six tones via `--tone`, best-of-N candidate scoring via `--best-of`, −16 LUFS mastering, and native Metal vocoder). See the [Caramel-2 Apple Silicon recipe](../recipes/caramel-2/caramel-2-apple-silicon.md).
 
 ## Serve ASR and TTS from one address
 

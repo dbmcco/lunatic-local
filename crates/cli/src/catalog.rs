@@ -237,7 +237,7 @@ const APPLE_ONLY_HW: &[&str] = &["apple-silicon"];
 // zero-`cuBLAS` CUDA engine on NVIDIA DGX Spark `GB10` (`sm_121a`) and RTX 3090 (`sm_86`).
 // The NVFP4 HF directory loads only on the CUDA engine (`DORY2_CUDA_HW`).
 const DORY2_CUDA_HW: &[&str] = &["nvidia-dgx-spark", "nvidia-ampere"];
-const DORY2_HW: &[&str] = &["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "nvidia-dgx-spark", "nvidia-ampere"];
+const DORY2_HW: &[&str] = &["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc", "nvidia-dgx-spark", "nvidia-ampere"];
 
 // NemoChonk GGUF (+ resident `.qsc` sidecar): Apple Silicon Metal and zero-cuBLAS CUDA
 // (`sm_86` RTX 3090 TP=2/4 for the small quants, `sm_120a`/`sm_121a` Blackwell TP=1 or TP=4).
@@ -261,21 +261,23 @@ const NEMO_CONSOLIDATED_HW: &[&str] = &[
 
 const DIAR_HW: &[&str] = &["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc", "nvidia-blackwell", "nvidia-ampere", "nvidia-dgx-spark", "nvidia-n1x"];
 
-// Qwen3-TTS-12Hz: Apple Silicon Metal on macOS, AMD RDNA Wave32 Vulkan on Linux, native CUDA on
-// NVIDIA GPUs (`sm_86`/`sm_120a`/`sm_121a`).
+// Qwen3-TTS-12Hz: Apple Silicon Metal on macOS, 32-lane Vulkan (AMD RDNA Wave32 and Intel Arc
+// Xe2/Xe3 via ANV `subgroupSizeControl`) on Linux, native CUDA on NVIDIA GPUs (`sm_86`/`sm_120a`/`sm_121a`).
 const TTS_HW: &[&str] = &[
     "apple-silicon",
     "amd-rdna-apu",
     "amd-rdna-dgpu",
+    "intel-arc",
     "nvidia-blackwell",
     "nvidia-dgx-spark",
     "nvidia-n1x",
     "nvidia-ampere",
 ];
 
-// Nemotron 3.5 Transcribe 30B-A4B: zero-cuBLAS CUDA (IQ4_NL / NVFP4 GGUF) plus the Linux Vulkan
-// AMD RDNA 3/3.5 Wave32 WMMA engine (F16 PEE encoder + IQ4_NL LLM GGUF).
+// Nemotron 3.5 Transcribe 30B-A4B: zero-cuBLAS CUDA (IQ4_NL / NVFP4 GGUF), Apple Silicon Metal
+// (32+ GiB UMA), and Linux Vulkan AMD RDNA 3/3.5 Wave32 WMMA (F16 PEE encoder + IQ4_NL LLM GGUF).
 const TRANSCRIBE_30B_HW: &[&str] = &[
+    "apple-silicon",
     "nvidia-blackwell",
     "nvidia-dgx-spark",
     "nvidia-n1x",
@@ -407,7 +409,7 @@ pub const HARDWARE_TARGETS: &[HardwareTarget] = &[
         backend: BackendKind::Vulkan,
         memory_model: MemoryModel::Unified,
         tp_modes: &[1],
-        summary: "Vulkan ANV, 8x16x16 XMX CoopMat, explicit SIMD32, Q6KP screened LM head, XMX ViT and ASR (SIMD16 + SIMD32), Qwen MoE NVMe streaming on UMA",
+        summary: "Vulkan ANV, 8x16x16 XMX CoopMat, explicit SIMD32, Q6KP screened LM head, XMX ViT and ASR (SIMD16 + SIMD32), 32-lane Qwen3-TTS, Qwen MoE NVMe streaming on UMA",
         all_formats_note: ALL_23_QSC,
     },
     HardwareTarget {
@@ -1210,7 +1212,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.15,
         supports_vision: false,
         supports_tp: false,
-        features: "1-4 loops per request (num_loops), per_loop KV cache, thinking + tool calls, single slot; Apple Silicon Metal, AMD RDNA 3/3.5 Vulkan & CUDA (sm_86 RTX 3090, sm_121a) NVFP4/Q8/BF16 QscLinear, no BurstEdit on CUDA, no last_loop",
+        features: "1-4 loops per request (num_loops), per_loop KV cache, thinking + tool calls, single slot; Apple Silicon Metal, 32-lane Vulkan (AMD RDNA 3/3.5 WMMA, Intel Arc Xe2/Xe3 with the scalar prefill GEMM) & CUDA (sm_86 RTX 3090, sm_121a) NVFP4/Q8/BF16 QscLinear, no BurstEdit on CUDA, no last_loop",
         quants: &[
             QuantEntry {
                 name: "BF16",
@@ -1218,7 +1220,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: false,
                 min_tp: 1,
                 hardware_ids: DORY2_HW,
-                notes: "NVIDIA GGUF as published (8.2 GB file); Tested on Apple M4 Max, macOS 26; AMD Radeon 890M (RDNA 3.5 Vulkan, 576/576 llama.cpp parity); CUDA engine verified on NVIDIA GB10 (sm_121a) and RTX 3090 (sm_86), 288/288 llama.cpp parity on both.",
+                notes: "NVIDIA GGUF as published (8.2 GB file); Tested on Apple M4 Max, macOS 26; AMD Radeon 890M (RDNA 3.5 Vulkan, 576/576 llama.cpp parity); Intel Arc B390 (Vulkan, 48/48 steps at every loop count, 12.7-13.2 tok/s decode at K=2); CUDA engine verified on NVIDIA GB10 (sm_121a) and RTX 3090 (sm_86), 288/288 llama.cpp parity on both.",
             },
             QuantEntry {
                 name: "NVFP4 (mixed)",
@@ -1508,7 +1510,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "40-language ASR + speech translation, 1-hour audio; zero-cuBLAS CUDA and AMD RDNA 3/3.5 Vulkan WMMA (F16 PEE encoder + LLM GGUF)",
+        features: "40-language ASR + speech translation, 1-hour audio; zero-cuBLAS CUDA, Apple Silicon Metal (32+ GiB UMA), and AMD RDNA 3/3.5 Vulkan WMMA (F16 PEE encoder + LLM GGUF)",
         quants: &[
             QuantEntry {
                 name: "IQ4_NL",
@@ -1516,7 +1518,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: true,
                 min_tp: 1,
                 hardware_ids: TRANSCRIBE_30B_HW,
-                notes: "fits single 24 GiB RTX 3090 (19.8 GiB total w/ F16 PEE) and AMD RDNA iGPUs/dGPUs with Vulkan",
+                notes: "fits single 24 GiB RTX 3090 (19.8 GiB total w/ F16 PEE), 32+ GiB Apple Silicon Macs, and AMD RDNA iGPUs/dGPUs with Vulkan",
             },
             QuantEntry {
                 name: "NVFP4",
@@ -1563,14 +1565,14 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "speaker embeddings and stateless voiceprint identification only, does not transcribe: pure-CPU 80-bin fbank + ECAPA-TDNN (embed-voice, identify-voice, serve <spk_dir>, --speaker-model)",
+        features: "speaker embeddings and stateless voiceprint identification only, does not transcribe: 80-bin fbank + ECAPA-TDNN (embed-voice, identify-voice, serve <spk_dir>, --speaker-model) on Linux Vulkan (AMD RDNA / Intel Xe) and NVIDIA CUDA, pure CPU elsewhere",
         quants: &[QuantEntry {
             name: "f16",
             weights_gib: 0.085,
             recommended: true,
             min_tp: 1,
             hardware_ids: ALL_HW_PLUS_CPU,
-            notes: "speaker embedder only, use with embed-voice / identify-voice / serve <spk_dir> or --speaker-model; pure CPU on any target",
+            notes: "speaker embedder only, use with embed-voice / identify-voice / serve <spk_dir> or --speaker-model; Vulkan (AMD RDNA / Intel Xe) on Linux, CUDA on NVIDIA, pure CPU everywhere else",
         }],
     },
     ModelSpec {
@@ -1644,6 +1646,28 @@ pub const MODELS: &[ModelSpec] = &[
             QuantEntry { name: "q8_0", weights_gib: 3.0, recommended: true, min_tp: 1, hardware_ids: TTS_HW, notes: "Q8_0 Talker/CP + F16 Vocoder (1.5 GiB .ttsc)" },
             QuantEntry { name: "f16", weights_gib: 4.5, recommended: false, min_tp: 1, hardware_ids: TTS_HW, notes: "F16 Talker/CP/Vocoder" },
         ],
+    },
+    ModelSpec {
+        id: "caramel-2",
+        name: "Caramel-2 1.1B",
+        kind: ModelKind::Tts,
+        arch: "caramel2",
+        params: "1.1B flow-matching TTS + conv vocoder",
+        kv_bytes_per_tok: 0.0,
+        state_bytes_per_slot: 0.0,
+        fixed_gib: 0.25,
+        replicated_weight_frac: 1.0,
+        supports_vision: false,
+        supports_tp: false,
+        features: "2 voices, 6 tones, pause tags, best-of-N, 48 kHz streaming PCM/WAV, BF16 safetensors (Apple Silicon Metal & NVIDIA CUDA)",
+        quants: &[QuantEntry {
+            name: "bf16",
+            weights_gib: 2.30,
+            recommended: true,
+            min_tp: 1,
+            hardware_ids: &["apple-silicon", "nvidia-ampere", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-n1x"],
+            notes: "BF16 safetensors (zero-copy mmap on Metal, fused QKV/GateUp + CUDA Graphs on CUDA); no sidecar",
+        }],
     },
 ];
 
@@ -1884,6 +1908,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn caramel2_catalog_row_lists_apple_silicon_and_cuda() {
+        let spec = MODELS.iter().find(|m| m.id == "caramel-2").expect("caramel-2 row");
+        assert_eq!(spec.arch, "caramel2");
+        assert_eq!(spec.quants.len(), 1);
+        assert_eq!(spec.quants[0].name, "bf16");
+        assert_eq!(
+            spec.quants[0].hardware_ids,
+            &["apple-silicon", "nvidia-ampere", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-n1x"]
+        );
+        for hw in ["apple-silicon", "nvidia-ampere", "nvidia-blackwell", "nvidia-dgx-spark"] {
+            let text = render_catalog(&CatalogFilter { hardware: Some(hw.into()), kind: Some(ModelKind::Tts), model: None, all_quants: false, json: false }).unwrap();
+            assert!(text.contains("Caramel-2"), "{hw}: {text}");
+        }
+        for hw in ["amd-rdna-apu", "intel-arc", "x86-cpu"] {
+            let json = render_catalog(&CatalogFilter { hardware: Some(hw.into()), kind: Some(ModelKind::Tts), model: None, all_quants: false, json: true }).unwrap();
+            assert!(!json.contains("caramel-2"), "{hw}: {json}");
+        }
+    }
+
+    #[test]
     fn catalog_covers_all_hardware_and_both_model_kinds() {
         let text = render_catalog(&CatalogFilter::default()).unwrap();
         assert!(text.contains("Apple Silicon"));
@@ -1980,10 +2024,11 @@ mod tests {
         assert!(m.quants[0].notes.contains("Tested on Apple M4 Max, macOS 26"));
         assert!(m.quants[0].notes.contains("AMD Radeon 890M (RDNA 3.5 Vulkan"));
         assert!(m.quants[0].notes.contains("RTX 3090 (sm_86), 288/288 llama.cpp parity on both."));
+        assert!(m.quants[0].notes.contains("Intel Arc B390 (Vulkan, 48/48 steps at every loop count"), "notes: {}", m.quants[0].notes);
         assert_eq!(m.quants.len(), 2);
         assert_eq!(m.quants[0].name, "BF16");
         assert!(!m.quants[0].recommended);
-        assert_eq!(m.quants[0].hardware_ids, ["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "nvidia-dgx-spark", "nvidia-ampere"]);
+        assert_eq!(m.quants[0].hardware_ids, ["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc", "nvidia-dgx-spark", "nvidia-ampere"]);
         let nvfp4 = m.quants.iter().find(|q| q.name == "NVFP4 (mixed)").expect("NVFP4 (mixed) quant");
         assert_eq!(nvfp4.weights_gib, 3.29);
         assert_eq!(nvfp4.hardware_ids, ["nvidia-dgx-spark", "nvidia-ampere"]);
@@ -1992,7 +2037,7 @@ mod tests {
         for needle in ["sm_121a", "QscLinear", "num_loops", "per_loop", "no BurstEdit", "no last_loop", "single slot"] {
             assert!(m.features.contains(needle), "features missing {needle:?}: {}", m.features);
         }
-        for hw in ["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu"] {
+        for hw in ["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc"] {
             let text = render_catalog(&CatalogFilter { hardware: Some(hw.into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
             assert!(text.contains("Dory-2.0-4B"), "{hw}: {text}");
             assert!(!text.contains("NVFP4 (mixed)"), "{hw}: {text}");
@@ -2002,8 +2047,6 @@ mod tests {
             assert!(cuda.contains("Dory-2.0-4B"), "{hw}: {cuda}");
             assert!(cuda.contains("NVFP4 (mixed)*"), "{hw}: {cuda}");
         }
-        let other = render_catalog(&CatalogFilter { hardware: Some("intel-arc".into()), kind: Some(ModelKind::Llm), ..Default::default() }).unwrap();
-        assert!(!other.contains("Dory-2.0-4B"), "{other}");
     }
 
     /// Dory 2.0 4B's real dimensions (from the GGUF header; layer pattern as in the file).
@@ -2059,7 +2102,7 @@ mod tests {
         assert_eq!(hw.len(), 1);
         assert_eq!(hw[0]["id"], "apple-silicon");
         assert!(hw[0]["models"]["llm"].as_array().unwrap().is_empty());
-        assert_eq!(hw[0]["models"]["asr"].as_array().unwrap().len(), 7);
+        assert_eq!(hw[0]["models"]["asr"].as_array().unwrap().len(), 8);
     }
 
     #[test]
@@ -2090,7 +2133,8 @@ mod tests {
                 }
                 continue;
             }
-            let has_30b = CUDA_HW.contains(&hw.id) || matches!(hw.id, "amd-rdna-apu" | "amd-rdna-dgpu");
+            let has_30b = CUDA_HW.contains(&hw.id)
+                || matches!(hw.id, "apple-silicon" | "amd-rdna-apu" | "amd-rdna-dgpu");
             let expected = if has_30b { 6 } else { 5 }
                 + usize::from(DIAR_HW.contains(&hw.id))
                 + 1;
@@ -2247,7 +2291,7 @@ mod tests {
         assert_eq!(ModelKind::parse("speech").unwrap(), ModelKind::Asr);
         assert_eq!(ModelKind::parse("audio").unwrap(), ModelKind::Asr);
 
-        for hw_id in ["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "nvidia-ampere", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-n1x"] {
+        for hw_id in ["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc", "nvidia-ampere", "nvidia-blackwell", "nvidia-dgx-spark", "nvidia-n1x"] {
             let json: Value = serde_json::from_str(&render_catalog(&CatalogFilter {
                 hardware: Some(hw_id.into()),
                 kind: Some(ModelKind::Tts),
@@ -2256,9 +2300,13 @@ mod tests {
             }).unwrap()).unwrap();
             assert!(json["hardware"][0]["all_formats_note"].as_str().unwrap().contains(".ttsc"));
             let rows = json["hardware"][0]["models"]["tts"].as_array().unwrap();
-            assert_eq!(rows.len(), 4, "{hw_id}");
+            let caramel = usize::from(matches!(
+                hw_id,
+                "apple-silicon" | "nvidia-ampere" | "nvidia-blackwell" | "nvidia-dgx-spark" | "nvidia-n1x"
+            ));
+            assert_eq!(rows.len(), 4 + caramel, "{hw_id}");
             let total_quants: usize = rows.iter().map(|r| r["quantizations"].as_array().unwrap().len()).sum();
-            assert_eq!(total_quants, 8, "{hw_id}");
+            assert_eq!(total_quants, 8 + caramel, "{hw_id}");
         }
 
         for hw in HARDWARE_TARGETS.iter().filter(|h| !TTS_HW.contains(&h.id)) {

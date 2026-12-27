@@ -1805,8 +1805,13 @@ pub struct Q4QsaPrepArgs {
     pub batched: i32,
     pub rope_theta: f32,
     pub eps: f32,
+    pub hot_k: DPtr,
+    pub hot_v: DPtr,
+    pub hot_scales: DPtr,
+    pub hot_cap: i32,
+    pub _hot_pad: i32,
 }
-const _: () = assert!(std::mem::size_of::<Q4QsaPrepArgs>() == 184);
+const _: () = assert!(std::mem::size_of::<Q4QsaPrepArgs>() == 216);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -1825,7 +1830,7 @@ pub struct Q4QsaAttendArgs {
     pub split_lse: DPtr,    // f32* [M, nh, num_splits, 2] (max, sum)
     pub split_acc: DPtr,    // f32* [M, nh, num_splits, hd]
     pub d_pos: DPtr,        // const i32* (0 = use start_pos; or slot_pos [M] when batched!=0)
-    pub slot_kv_base: DPtr, // const u64* [M * 5] when batched!=0
+    pub slot_kv_base: DPtr, // const u64* [M * 8] when batched!=0
     pub out_bf16: DPtr,     // bf16* [M, nh * hd]
     pub m: i32,
     pub start_pos: i32,
@@ -1841,8 +1846,13 @@ pub struct Q4QsaAttendArgs {
     pub num_splits: i32,
     pub kv_fp8: i32,
     pub batched: i32,
+    pub hot_k: DPtr,
+    pub hot_v: DPtr,
+    pub hot_scales: DPtr,
+    pub hot_cap: i32,
+    pub _hot_pad: i32,
 }
-const _: () = assert!(std::mem::size_of::<Q4QsaAttendArgs>() == 184);
+const _: () = assert!(std::mem::size_of::<Q4QsaAttendArgs>() == 216);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -2141,7 +2151,6 @@ pub struct NcWideResArgs {
 }
 const _: () = assert!(std::mem::size_of::<NcWideResArgs>() == 120);
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 #[repr(C)]
 pub struct NcPackRowsArgs {
@@ -2651,6 +2660,7 @@ pub struct GlimmerPagedAttnArgs {
     pub page_table: DPtr,        // const i32* [n_slots * max_pages_per_slot]
     pub part_o: DPtr,            // f32* [M * split_k * n_head * 128]
     pub part_ml: DPtr,           // float2* [M * split_k * n_head]
+    pub row_tree_masks: DPtr,    // const u32* [M] (0 = linear/prefill; else bitmask of tree ancestors in 0..W)
     pub m: i32,
     pub layer_slot: i32,
     pub n_pool_layers: i32,
@@ -2664,7 +2674,19 @@ pub struct GlimmerPagedAttnArgs {
     pub rope_base: f32,
     pub kq_scale: f32,
 }
-const _: () = assert!(std::mem::size_of::<GlimmerPagedAttnArgs>() == 136);
+const _: () = assert!(std::mem::size_of::<GlimmerPagedAttnArgs>() == 144);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct GlimmerPagedTreeCompactRec {
+    pub slot_id: i32,
+    pub p0: i32,
+    pub count: i32,
+    pub _pad: i32,
+    pub packed_lo: u64,
+    pub packed_hi: u64,
+}
+const _: () = assert!(std::mem::size_of::<GlimmerPagedTreeCompactRec>() == 32);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

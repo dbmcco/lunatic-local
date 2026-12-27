@@ -502,6 +502,51 @@ impl Drop for DeviceBuffer {
 
 /// Page-locked host buffer mapped into the CUDA device address space (`CU_MEMHOSTALLOC_DEVICEMAP`).
 /// Saves `0.86 GiB` VRAM on `embed.weight` while keeping a stable `CUdeviceptr` across CUDA Graphs.
+/// Cached page-locked host staging buffer (`CU_MEMHOSTALLOC_PORTABLE`, no device mapping and no
+/// write-combining). CPU writes stay in cache, so it is the right staging side of
+/// `cuMemcpyHtoDAsync_v2` for one-shot weight uploads (a `DEVICEMAP` buffer is device-mapped and
+/// slower to fill from the host).
+pub struct PinnedStaging {
+    host_ptr: *mut u8,
+    len: usize,
+    ctx: Context,
+}
+unsafe impl Send for PinnedStaging {}
+unsafe impl Sync for PinnedStaging {}
+
+impl PinnedStaging {
+    pub fn alloc(ctx: &Context, len: usize) -> Result<Self> {
+        let alloc_len = len.max(256);
+        let _g = CtxGuard::push(ctx.raw())?;
+        let mut host_ptr: *mut c_void = std::ptr::null_mut();
+        check(
+            unsafe { sys::cuMemHostAlloc(&mut host_ptr, alloc_len, sys::CU_MEMHOSTALLOC_PORTABLE) },
+            "cuMemHostAlloc",
+        )?;
+        Ok(Self { host_ptr: host_ptr as *mut u8, len, ctx: ctx.clone() })
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn as_ptr(&self) -> *const u8 {
+        self.host_ptr as *const u8
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.host_ptr, self.len) }
+    }
+}
+
+impl Drop for PinnedStaging {
+    fn drop(&mut self) {
+        if let Ok(_g) = CtxGuard::push(self.ctx.raw()) {
+            let _ = unsafe { sys::cuMemFreeHost(self.host_ptr as *mut c_void) };
+        }
+    }
+}
+
 pub struct HostMappedBuffer {
     host_ptr: *mut c_void,
     dev_ptr: u64,
@@ -635,6 +680,86 @@ impl Drop for HostMappedBuffer {
     }
 }
 
+/// Policy for placing Qwen4 QSA KV caches in GPU-mapped pinned host RAM (`HostMappedBuffer`)
+/// via CUDA UVA (`CU_MEMHOSTALLOC_DEVICEMAP | PORTABLE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HostKvMode {
+    /// Keep KV in VRAM when requested context/slots fit; auto-spill to UVA pinned host RAM on discrete GPUs only.
+    #[default]
+    Auto,
+    /// Force UVA pinned host-RAM KV (fails cleanly if host KV budget is insufficient).
+    ForceOn,
+    /// Never spill KV to host RAM; keep KV strictly in device VRAM.
+    ForceOff,
+}
+
+impl HostKvMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "1" | "true" | "on" | "yes" => Some(Self::ForceOn),
+            "0" | "false" | "off" | "no" => Some(Self::ForceOff),
+            _ => None,
+        }
+    }
+
+    pub fn from_env() -> Self {
+        std::env::var("LUNATIC_HOST_KV")
+            .ok()
+            .and_then(|v| Self::parse(&v))
+            .unwrap_or(Self::Auto)
+    }
+}
+
+/// GPU-addressable KV storage backed by either device VRAM or UVA-mapped pinned host RAM.
+/// Uses regular snooped pinned RAM (not write-combined) so PCIe reads benefit from CPU LLC and UVA copies stay fast.
+pub enum KvBuf {
+    Device(DeviceBuffer),
+    Host(HostMappedBuffer),
+}
+
+impl KvBuf {
+    pub fn alloc(ctx: &Context, len: usize, use_host: bool) -> Result<Self> {
+        if use_host {
+            Ok(Self::Host(HostMappedBuffer::alloc_zeroed(ctx, len)?))
+        } else {
+            Ok(Self::Device(DeviceBuffer::alloc(ctx, len)?))
+        }
+    }
+
+    pub fn ptr(&self) -> u64 {
+        match self {
+            Self::Device(d) => d.ptr(),
+            Self::Host(h) => h.ptr(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Device(d) => d.len(),
+            Self::Host(h) => h.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn is_host(&self) -> bool {
+        matches!(self, Self::Host(_))
+    }
+
+    pub fn zero(&mut self) -> Result<()> {
+        match self {
+            Self::Device(d) => d.zero(),
+            Self::Host(h) => {
+                h.host_slice_mut().fill(0);
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Default prefill chunk size: `2048` on 20+ GiB GPUs (e.g. RTX A6000 / 24 GiB RTX 3090, +38–41% MoE `pp2048`/`pp4096`
 /// for ~0.4–0.7 GiB scratch; dense `Qwen3.5` clamps to `1024`), `1024` on `TP >= 2` sub-20 GiB GPUs,
 /// and `512` on `TP=1` sub-20 GiB GPUs. The final `finish_open` clamp still requires >= 4 GiB free VRAM after upload.
@@ -712,6 +837,45 @@ pub(crate) fn compute_host_prefix_cache_budget_from_envelope(
         _ => 1024 << 20,
     };
     proc_budget.saturating_sub(unique_pinned_bytes) / div
+}
+
+/// Per-rank pinned host RAM budget for UVA host-RAM KV caches (`LUNATIC_HOST_KV_MB` overrides
+/// total process MiB; otherwise reserves `max(4 GiB, envelope / 4)` and caps at `envelope / 2`,
+/// subtracting `already_pinned_bytes` once before dividing across `world_size` ranks).
+pub fn host_kv_budget_bytes_net(world_size: usize, already_pinned_bytes: usize) -> usize {
+    let explicit_mb = std::env::var("LUNATIC_HOST_KV_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    let envelope = [
+        read_linux_mem_total_bytes(),
+        read_linux_mem_available_bytes(),
+        read_cgroup_mem_headroom_bytes(),
+    ]
+    .into_iter()
+    .filter(|&b| b > 0)
+    .min();
+    compute_host_kv_budget_from_envelope(envelope, explicit_mb, world_size, already_pinned_bytes)
+}
+
+pub(crate) fn compute_host_kv_budget_from_envelope(
+    envelope: Option<usize>,
+    explicit_mb: Option<usize>,
+    world_size: usize,
+    already_pinned_bytes: usize,
+) -> usize {
+    const MIN_OS_RESERVE: usize = 4usize << 30;
+    let div = world_size.max(1);
+    if let Some(mb) = explicit_mb {
+        return (mb << 20) / div;
+    }
+    let proc_budget = match envelope {
+        Some(e) if e > 0 => {
+            let reserve = (e / 4).max(MIN_OS_RESERVE);
+            e.saturating_sub(reserve).min(e / 2)
+        }
+        _ => 0,
+    };
+    proc_budget.saturating_sub(already_pinned_bytes) / div
 }
 
 fn read_linux_mem_total_bytes() -> usize {
@@ -948,6 +1112,14 @@ impl Module {
         check(unsafe { sys::cuModuleGetFunction(&mut raw, self.inner.raw, cname.as_ptr()) }, name)?;
         let needs_100k_smem = name.starts_with("qsc_gemm_hmma_bf16_")
             || name.starts_with("qsc_gemm_imma32_")
+            || name.starts_with("qsc_gemm_mxfp8_")
+            || name.starts_with("qsc_gemm_nvfp4_w4a16_rep_")
+            || name.starts_with("qsc_gemm_nvfp4_w4a4_rep_")
+            || name == "gl_swiglu_quant_nvfp4_sm120"
+            || name.starts_with("gl_postnorm_res_")
+            || name.starts_with("gl_embed_")
+            || name.starts_with("gl_attn_prefill_mxfp8_")
+            || name == "gl_df2_attn_paged_tc_part"
             || ((name.starts_with("qsc_moe_w13_") || name.starts_with("qsc_moe_w2_"))
                 && (name.contains("_imma") || name.contains("_hmma")))
             || name == "q4_gdn_chunk16_tc"
@@ -962,6 +1134,8 @@ impl Module {
             || name.starts_with("vit_gemm_hmma_")
             || name.starts_with("vit_fa_hmma_")
             || name.starts_with("nd_seg_fa_hmma_")
+            || name.starts_with("vi_gemm_tf32_")
+            || name.starts_with("c2_bf16_gemm_")
             || name == "fl_attn_prefill_tc"
             || name == "gl_attn_prefill_tc"
             || name == "gl_attn_prefill_tc_q256"
@@ -1399,6 +1573,52 @@ mod tests {
         assert_eq!(
             compute_host_prefix_cache_budget_from_envelope(Some(256 << 20), Some(1024), 4, 500 << 20),
             (1024 << 20) / 4
+        );
+    }
+
+    #[test]
+    fn host_kv_mode_parses_aliases_and_defaults_auto() {
+        assert_eq!(HostKvMode::parse("auto"), Some(HostKvMode::Auto));
+        assert_eq!(HostKvMode::parse("1"), Some(HostKvMode::ForceOn));
+        assert_eq!(HostKvMode::parse("true"), Some(HostKvMode::ForceOn));
+        assert_eq!(HostKvMode::parse("ON"), Some(HostKvMode::ForceOn));
+        assert_eq!(HostKvMode::parse("0"), Some(HostKvMode::ForceOff));
+        assert_eq!(HostKvMode::parse("false"), Some(HostKvMode::ForceOff));
+        assert_eq!(HostKvMode::parse("off"), Some(HostKvMode::ForceOff));
+        assert_eq!(HostKvMode::parse("invalid"), None);
+    }
+
+    #[test]
+    fn host_kv_budget_reserves_os_headroom_and_divides_across_ranks() {
+        const GIB: usize = 1usize << 30;
+        // 128 GiB host -> default cap = envelope / 2 = 64 GiB (leaves 64 GiB >= max(4 GiB, 32 GiB))
+        assert_eq!(
+            compute_host_kv_budget_from_envelope(Some(128 * GIB), None, 1, 0),
+            64 * GIB
+        );
+        // 64 GiB host, TP=2, 4 GiB already pinned -> (32 - 4) / 2 = 14 GiB per rank
+        assert_eq!(
+            compute_host_kv_budget_from_envelope(Some(64 * GIB), None, 2, 4 * GIB),
+            14 * GIB
+        );
+        // Tight 6 GiB cgroup -> reserve 4 GiB -> only 2 GiB usable (below envelope/2 = 3 GiB)
+        assert_eq!(
+            compute_host_kv_budget_from_envelope(Some(6 * GIB), None, 1, 0),
+            2 * GIB
+        );
+        // Very tight 3 GiB container -> 0 usable
+        assert_eq!(
+            compute_host_kv_budget_from_envelope(Some(3 * GIB), None, 1, 0),
+            0
+        );
+        // Explicit LUNATIC_HOST_KV_MB overrides default cap and divides across ranks
+        assert_eq!(
+            compute_host_kv_budget_from_envelope(Some(128 * GIB), Some(40_960), 2, 0),
+            20_480 << 20
+        );
+        assert_eq!(
+            compute_host_kv_budget_from_envelope(Some(128 * GIB), Some(0), 1, 0),
+            0
         );
     }
 }

@@ -934,7 +934,7 @@ pub fn render_probe(host: &HostInfo, opts: &ProbeOptions) -> Result<String> {
             continue;
         }
         if kind == ModelKind::Tts && rows.is_empty() && host.matched_target_id.is_some() {
-            out.push_str("  GPU TTS targets Apple Silicon Metal, AMD RDNA Vulkan and NVIDIA CUDA (pass --cpu to speak/serve for the CPU FP32 reference oracle).\n");
+            out.push_str("  GPU TTS targets Apple Silicon Metal, 32-lane Vulkan (AMD RDNA, Intel Arc) and NVIDIA CUDA (pass --cpu to speak/serve for the CPU FP32 reference oracle).\n");
             continue;
         }
         if rows.is_empty() {
@@ -1670,6 +1670,24 @@ mod tests {
     }
 
     #[test]
+    fn dory2_runs_on_intel_arc_vulkan_with_one_slot() {
+        let mut host = mock_mac(30.9, 23.2);
+        host.os = "Linux".into();
+        host.arch = "x86_64".into();
+        host.matched_target_id = Some("intel-arc");
+        host.gpus[0].name = "Intel(R) Arc(tm) B390 (PTL)".into();
+        host.gpus[0].vendor = GpuVendor::Intel;
+        host.gpus[0].backend = BackendKind::Vulkan;
+        let d = evaluate_fit(&host, &ProbeOptions { ctx: 8192, ..Default::default() })
+            .into_iter()
+            .find(|e| e.model.id == "dory2-4b")
+            .expect("Dory 2.0 4B on Intel Arc Vulkan");
+        assert!(d.status.runnable(), "{:?}", d.status);
+        let two = evaluate_fit(&host, &ProbeOptions { ctx: 8192, slots: 2, ..Default::default() });
+        assert!(two.iter().all(|e| e.model.id != "dory2-4b"), "Dory 2 is single-slot");
+    }
+
+    #[test]
     fn amd_strix_uma_streaming_estimate() {
         let mut host = mock_mac(60.4, 52.4);
         host.os = "Linux".into();
@@ -1752,6 +1770,29 @@ mod tests {
     }
 
     #[test]
+    fn transcribe_30b_probe_on_apple_silicon() {
+        let mac64 = mock_mac(64.0, 48.0);
+        let opts_all = ProbeOptions { kind: Some(ModelKind::Asr), show_all: true, ..Default::default() };
+        let rows64 = evaluate_fit(&mac64, &opts_all);
+        let row64 = rows64
+            .iter()
+            .find(|e| e.model.id == "nemotron-3.5-transcribe-30b-a4b")
+            .expect("Nemotron 3.5 Transcribe 30B must be listed on Apple Silicon");
+        assert_eq!(row64.quant.name, "IQ4_NL");
+        assert!(row64.status.runnable(), "64 GiB Mac status {:?} est {:.2} GiB", row64.status, row64.est_mem_per_gpu_gib);
+
+        let mac16 = mock_mac(16.0, 10.67);
+        let rows16_all = evaluate_fit(&mac16, &opts_all);
+        let row16 = rows16_all
+            .iter()
+            .find(|e| e.model.id == "nemotron-3.5-transcribe-30b-a4b")
+            .expect("Nemotron 3.5 Transcribe 30B must appear under --all on 16 GiB Mac");
+        assert!(!row16.status.runnable(), "16 GiB Mac must not mark 30B runnable: {:?}", row16.status);
+        let opts_def = ProbeOptions { kind: Some(ModelKind::Asr), show_all: false, ..Default::default() };
+        assert!(!evaluate_fit(&mac16, &opts_def).iter().any(|e| e.model.id == "nemotron-3.5-transcribe-30b-a4b"));
+    }
+
+    #[test]
     fn ada_rtx_4090_matches_ampere_audio_rows() {
         let host = mock_cuda_pair("NVIDIA GeForce RTX 4090", 23.54, (8, 9), "nvidia-ampere", 1);
         let rows = evaluate_fit(&host, &ProbeOptions { kind: Some(ModelKind::Asr), ..Default::default() });
@@ -1769,9 +1810,10 @@ mod tests {
         let tts = evaluate_fit(&host, &ProbeOptions { kind: Some(ModelKind::Tts), show_all: true, ..Default::default() });
         assert_eq!(
             tts.iter().filter(|e| e.model.kind == ModelKind::Tts).count(),
-            8,
-            "RTX 4090 must list the four Qwen3-TTS presets x 2 quants"
+            9,
+            "RTX 4090 must list the four Qwen3-TTS presets x 2 quants plus Caramel-2 1.1B"
         );
+        assert!(tts.iter().any(|e| e.model.id == "caramel-2" && e.status.runnable()));
         assert!(evaluate_fit(&host, &ProbeOptions::default()).iter().any(|e| e.model.arch == "hunyuan-dense" && e.status.runnable()));
     }
 
@@ -1857,8 +1899,8 @@ mod tests {
     }
 
     #[test]
-    fn tts_rows_on_amd_rdna_and_not_intel_arc() {
-        for target in ["amd-rdna-apu", "amd-rdna-dgpu"] {
+    fn tts_rows_on_amd_rdna_and_intel_arc() {
+        for target in ["amd-rdna-apu", "amd-rdna-dgpu", "intel-arc"] {
             let mut host = mock_mac(32.0, 23.0);
             host.matched_target_id = Some(target);
             host.gpus[0].vendor = GpuVendor::Amd;
@@ -1870,18 +1912,10 @@ mod tests {
             assert_eq!(
                 rows.iter().filter(|e| e.model.kind == ModelKind::Tts).count(),
                 8,
-                "{target} must list the four Qwen3-TTS presets x 2 quants"
+                "{} must list the four Qwen3-TTS presets x 2 quants",
+                target
             );
         }
-        let mut intel = mock_mac(32.0, 23.0);
-        intel.matched_target_id = Some("intel-arc");
-        intel.gpus[0].vendor = GpuVendor::Intel;
-        intel.gpus[0].backend = BackendKind::Vulkan;
-        let rows = evaluate_fit(
-            &intel,
-            &ProbeOptions { kind: Some(ModelKind::Tts), show_all: true, ..Default::default() },
-        );
-        assert!(rows.iter().all(|e| e.model.kind != ModelKind::Tts), "intel-arc has no TTS engine yet");
     }
 
     #[test]
@@ -2423,11 +2457,11 @@ mod tests {
         assert_eq!(v["matched_target"]["id"], "apple-silicon");
         assert!(!v["models"]["llm"].as_array().unwrap().is_empty());
         let asr_rows = v["models"]["asr"].as_array().unwrap();
-        assert_eq!(asr_rows.len(), 22); // 5 transcribers x 4 presets + diariser f16 + Voice ID embedder f16
+        assert_eq!(asr_rows.len(), 23); // 5 transcribers x 4 presets + Nemotron 3.5 Transcribe 30B IQ4_NL + diariser f16 + Voice ID embedder f16
         let mut asr_models: Vec<&str> = asr_rows.iter().map(|r| r["model_id"].as_str().unwrap()).collect();
         asr_models.sort_unstable();
         asr_models.dedup();
-        assert_eq!(asr_models.len(), 7);
+        assert_eq!(asr_models.len(), 8);
         let diar: Vec<_> = asr_rows.iter().filter(|r| r["model_id"] == "nemotron-3-diarization").collect();
         assert_eq!(diar.len(), 1);
         assert_eq!(diar[0]["transcribes"], false);
@@ -2623,16 +2657,13 @@ mod tests {
         )
         .unwrap();
         assert!(tts_text.contains("Qwen3-TTS-12Hz"), "{tts_text}");
-        // Intel Arc XMX has no 32-lane subgroup TTS engine yet.
+        // Intel Arc XMX runs the same 32-lane TTS kernels through ANV subgroup size control.
         let mut vk = mock_mac(32.0, 23.0);
         vk.matched_target_id = Some("intel-arc");
         vk.gpus[0].vendor = GpuVendor::Intel;
         vk.gpus[0].backend = BackendKind::Vulkan;
         let vk_tts = render_probe(&vk, &ProbeOptions { kind: Some(ModelKind::Tts), ..Default::default() }).unwrap();
-        assert!(
-            vk_tts.contains("GPU TTS targets Apple Silicon Metal, AMD RDNA Vulkan and NVIDIA CUDA"),
-            "{vk_tts}"
-        );
+        assert!(vk_tts.contains("Qwen3-TTS-12Hz"), "{vk_tts}");
     }
 
     #[cfg(target_os = "macos")]

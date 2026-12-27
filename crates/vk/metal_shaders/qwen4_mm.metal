@@ -736,6 +736,32 @@ inline void load_w_tile(
                 sh_a[dst1 + 3u] = half2(IQ4NL_MM[(qw1.y >> 16u) & 0xFu], IQ4NL_MM[(qw1.y >> 24u) & 0xFu]) * hd1;
                 continue;
             }
+#elif SPEC_0 == 22u
+            {
+                uint n_blk32 = K >> 5u;
+                uint b0 = row * n_blk32 + (k0 >> 5u);
+                device const half* params_h = reinterpret_cast<device const half*>(params);
+                uint dr = r_loc * STRIDE2;
+                half2 hd0 = half2(params_h[b0]);
+                uint v0 = codes[b0 * 4u + sub], v0h = v0 >> 4u;
+                sh_a[dr + sub * 2u + 0u]      = half2(IQ4NL_MM[v0  & 15u],         IQ4NL_MM[(v0  >>  8u) & 15u]) * hd0;
+                sh_a[dr + sub * 2u + 1u]      = half2(IQ4NL_MM[(v0  >> 16u) & 15u], IQ4NL_MM[(v0  >> 24u) & 15u]) * hd0;
+                sh_a[dr + 8u + sub * 2u + 0u] = half2(IQ4NL_MM[v0h & 15u],         IQ4NL_MM[(v0h >>  8u) & 15u]) * hd0;
+                sh_a[dr + 8u + sub * 2u + 1u] = half2(IQ4NL_MM[(v0h >> 16u) & 15u], IQ4NL_MM[(v0h >> 24u) & 15u]) * hd0;
+                if (k0 + 32u < K) {
+                    uint b1 = b0 + 1u;
+                    half2 hd1 = half2(params_h[b1]);
+                    uint v1 = codes[b1 * 4u + sub], v1h = v1 >> 4u;
+                    sh_a[dr + 16u + sub * 2u + 0u] = half2(IQ4NL_MM[v1  & 15u],         IQ4NL_MM[(v1  >>  8u) & 15u]) * hd1;
+                    sh_a[dr + 16u + sub * 2u + 1u] = half2(IQ4NL_MM[(v1  >> 16u) & 15u], IQ4NL_MM[(v1  >> 24u) & 15u]) * hd1;
+                    sh_a[dr + 24u + sub * 2u + 0u] = half2(IQ4NL_MM[v1h & 15u],         IQ4NL_MM[(v1h >>  8u) & 15u]) * hd1;
+                    sh_a[dr + 24u + sub * 2u + 1u] = half2(IQ4NL_MM[(v1h >> 16u) & 15u], IQ4NL_MM[(v1h >> 24u) & 15u]) * hd1;
+                } else {
+                    sh_a[dst1 + 0u] = half2(0.0h); sh_a[dst1 + 1u] = half2(0.0h);
+                    sh_a[dst1 + 2u] = half2(0.0h); sh_a[dst1 + 3u] = half2(0.0h);
+                }
+                continue;
+            }
 #endif
 #if SPEC_0 == 7u
             decode_nvfp4_32(sub, row, k0, K, codes, params, sh_a + r_loc * STRIDE2);
@@ -989,8 +1015,13 @@ kernel void main0(
     // 30 KiB max (128x256), 24 KiB (64x256 WG=1024), 6.4 KiB (64x64), 4.8 KiB (32x64) — fits in 32 KiB Apple threadgroup SRAM!
     // Ensure `sh_a` holds at least `N_SG * 64` floats (`N_SG * 64` half2s = 8 KiB @ WG=1024)
     // so `sg_stg = reinterpret_cast<threadgroup float*>(sh_a) + sg * 64u` never overflows on `(BM=64, BN=256, WG=1024)`!
+#if USE_DIRECT_MPP && SPEC_0 == 6u
+    constexpr uint SH_A_H2    = 1u;
+    constexpr uint SH_B_H2_MM = 1u;
+#else
     constexpr uint SH_A_H2 = (BM * STRIDE2 >= N_SG * 64u) ? (BM * STRIDE2) : (N_SG * 64u);
     constexpr uint SH_B_H2_MM = (USE_DIRECT_MPP != 0) ? (BM * STRIDE2) : (BN * STRIDE2);
+#endif
     threadgroup half2 sh_a[SH_A_H2];
     threadgroup half2 sh_b[SH_B_H2_MM];
     threadgroup half* sh_ah = reinterpret_cast<threadgroup half*>(sh_a);
@@ -1204,6 +1235,65 @@ kernel void main0(
 #endif
 #elif USE_DIRECT_MPP
 #define QMM_NAX_RETURNS 1
+#if SPEC_0 == 6u
+    // Zero-SLM direct `device half x device half` Metal 4 `matmul2d` over the full K slice (no barriers!).
+    if (r_base < pc.M && n_base < pc.N) {
+        uint valid_m_u = min(uint(BM), pc.M - r_base);
+        uint valid_n_u = min(uint(BN), pc.N - n_base);
+        uint sk_off_mpp = sk_id * pc.N * pc.M;
+        if (k_start >= k_end) {
+            uint total_el = valid_m_u * valid_n_u;
+            for (uint i = tid; i < total_el; i += WG_SIZE) {
+                uint tok = n_base + (i / valid_m_u);
+                uint row = r_base + (i % valid_m_u);
+                #if SPEC_2 == 1u
+                reinterpret_cast<device half*>(y_raw)[sk_off_mpp + tok * pc.M + row] = 0.0h;
+                #else
+                yf[sk_off_mpp + tok * pc.M + row] = 0.0f;
+                #endif
+            }
+            return;
+        }
+        int valid_m = int(valid_m_u);
+        int valid_n = int(valid_n_u);
+        int k_len   = int(k_end - k_start);
+        device half* w_h = reinterpret_cast<device half*>(const_cast<device uint*>(codes))
+            + ulong(r_base) * ulong(pc.K) + ulong(k_start);
+        device half* x_h = reinterpret_cast<device half*>(const_cast<device void*>(x_raw))
+            + ulong(n_base) * ulong(pc.K) + ulong(k_start);
+        constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+            int(BM), int(BN), static_cast<int>(metal::dynamic_extent),
+            false, true, false,
+            mpp::tensor_ops::matmul2d_descriptor::mode::multiply
+        );
+        mpp::tensor_ops::matmul2d<desc, execution_simdgroups<N_SG>> op;
+        auto tA = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+            w_h, dextents<int32_t, 2>(k_len, valid_m), array<int32_t, 2>{1, int(pc.K)}
+        );
+        auto tB = tensor<device half, dextents<int32_t, 2>, tensor_inline>(
+            x_h, dextents<int32_t, 2>(k_len, valid_n), array<int32_t, 2>{1, int(pc.K)}
+        );
+        auto cT = op.get_destination_cooperative_tensor<decltype(tA), decltype(tB), float>();
+        op.run(tA, tB, cT);
+        #pragma unroll
+        for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                auto coords = cT.get_multidimensional_index(i);
+                uint row = r_base + uint(coords[1]);
+                uint tok = n_base + uint(coords[0]);
+                if (row < pc.M && tok < pc.N) {
+                    float val = cT[i];
+                    #if SPEC_2 == 1u
+                    reinterpret_cast<device half*>(y_raw)[sk_off_mpp + tok * pc.M + row] = half(clamp(val, -65504.0f, 65504.0f));
+                    #else
+                    yf[sk_off_mpp + tok * pc.M + row] = val;
+                    #endif
+                }
+            }
+        }
+    }
+    return;
+#else
     if (n_base < pc.N && k_start < k_end) {
         bool sg_tok_active = (n_base + n_off < pc.N);
         device half* x_h_base = reinterpret_cast<device half*>(const_cast<device void*>(x_raw)) + ulong(sg_tok_active ? (n_base + n_off) : n_base) * ulong(pc.K);
@@ -1369,6 +1459,7 @@ kernel void main0(
         }
     }
     return;
+#endif
 #endif
 #if defined(QMM_NAX_RETURNS)
     // The NAX block above already returned; compiling the simdgroup path too would redeclare its locals.
