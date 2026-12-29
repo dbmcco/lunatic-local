@@ -33,6 +33,10 @@ pub struct Waiter {
     /// Has already written part of its answer (it stepped aside earlier). One that has not spoken yet is owed its
     /// first tokens sooner than a writer is owed its next slice.
     pub spoken: bool,
+    /// A batch caller (`LUNATIC_BATCH_AGENTS`): an interactive writer goes before it.
+    pub batch: bool,
+    /// Has waited past the queue's starvation bound.
+    pub overdue: bool,
 }
 
 /// How much of a slice a writer finishes before it steps aside for a waiter that has not spoken yet: a quarter.
@@ -43,9 +47,15 @@ pub fn first_words_after(slice_q: usize) -> usize {
 
 /// Does the writer step aside now? `written` is what it has written in this segment and `slice_q` the slice: a
 /// ready waiter that has spoken is owed after a whole slice, one that has not after `first_words_after`.
-pub fn steps_aside(written: usize, slice_q: usize, waiters: &[Waiter]) -> bool {
+/// `writer_batch` is the writer's own class: the queue gives the turn back to an interactive writer over a batch
+/// waiter, so pausing for one would only park and re-prefill for nothing, unless that waiter is overdue and the
+/// queue would promote it.
+pub fn steps_aside(written: usize, slice_q: usize, waiters: &[Waiter], writer_batch: bool) -> bool {
     waiters.iter().any(|w| {
-        !w.image && !w.cold && written >= if w.spoken { slice_q } else { first_words_after(slice_q) }
+        !w.image
+            && !w.cold
+            && (writer_batch || !w.batch || w.overdue)
+            && written >= if w.spoken { slice_q } else { first_words_after(slice_q) }
     })
 }
 
@@ -60,21 +70,22 @@ pub enum Queued {
     Hold,
 }
 
-/// Which queued request runs next: a held one first; else a request that has not spoken and is `overdue` (it has
-/// waited past the queue's starvation bound, ready or not); else a ready request in the top class present
-/// (interactive before batch, `batch[i]` false for interactive) that has not spoken yet; else the ready request
-/// in that class that has waited longest. The queue is in arrival order and a writer that stepped aside
-/// rejoins at the back, so the first ready index is the longest waiter and writers rotate. `None` when nobody is
-/// ready: the queue's existing order then decides.
+/// Which queued request runs next: a held one first; else a request that is `overdue` (it has waited past the
+/// queue's starvation bound, ready or not) that has not spoken, or a parked writer the class order would keep
+/// skipping; else a ready request in the top class present (interactive before batch, `batch[i]` false for
+/// interactive) that has not spoken yet; else the ready request in that class that has waited longest. The queue
+/// is in arrival order and a writer that stepped aside rejoins at the back, so the first ready index is the
+/// longest waiter and writers rotate. `None` when nobody is ready: the queue's existing order then decides.
 pub fn pick_ready(uncached: &[usize], state: &[Queued], overdue: &[bool], batch: &[bool]) -> Option<usize> {
     if let Some(i) = state.iter().position(|s| *s == Queued::Hold) {
         return Some(i);
     }
-    if let Some(i) = (0..uncached.len()).find(|&i| overdue[i] && state[i] == Queued::New) {
+    let top_is_interactive = batch.iter().take(uncached.len()).any(|b| !b);
+    let blocked_by_class = |i: usize| top_is_interactive && batch.get(i).copied().unwrap_or(false);
+    if let Some(i) = (0..uncached.len()).find(|&i| overdue[i] && (state[i] == Queued::New || blocked_by_class(i))) {
         return Some(i);
     }
-    let top_is_interactive = batch.iter().any(|b| !b);
-    let ready = |i: usize| batch[i] != top_is_interactive && uncached[i] <= READY_TOKENS;
+    let ready = |i: usize| !blocked_by_class(i) && uncached[i] <= READY_TOKENS;
     (0..uncached.len())
         .find(|&i| ready(i) && state[i] == Queued::New)
         .or_else(|| (0..uncached.len()).find(|&i| ready(i)))
@@ -97,6 +108,8 @@ pub struct SliceCarry {
     pub slices: u32,
     /// The engine could not hold the answer so far when it last stepped aside (`Queued::Hold`).
     pub hold: bool,
+    /// When it last stepped aside: the queue's starvation bound counts a parked writer from here.
+    pub parked_at: std::time::Instant,
 }
 
 impl SliceCarry {
@@ -134,12 +147,16 @@ mod tests {
 
     const Q: usize = 64;
 
+    fn waiter(image: bool, cold: bool, spoken: bool) -> Waiter {
+        Waiter { image, cold, spoken, batch: false, overdue: false }
+    }
+
     fn spoken(cold: bool) -> Waiter {
-        Waiter { image: false, cold, spoken: true }
+        waiter(false, cold, true)
     }
 
     fn newcomer() -> Waiter {
-        Waiter { image: false, cold: false, spoken: false }
+        waiter(false, false, false)
     }
 
     #[test]
@@ -152,40 +169,51 @@ mod tests {
 
     #[test]
     fn nobody_waiting_nobody_steps_aside() {
-        assert!(!steps_aside(Q, Q, &[]));
+        assert!(!steps_aside(Q, Q, &[], false));
     }
 
     #[test]
     fn a_writer_steps_aside_for_a_ready_waiter() {
-        assert!(steps_aside(Q, Q, &[spoken(false)]));
+        assert!(steps_aside(Q, Q, &[spoken(false)], false));
     }
 
     #[test]
     fn a_writer_finishes_its_slice_before_another_writer_gets_a_turn() {
-        assert!(!steps_aside(Q - 1, Q, &[spoken(false)]));
+        assert!(!steps_aside(Q - 1, Q, &[spoken(false)], false));
     }
 
     #[test]
     fn a_waiter_that_has_not_spoken_is_owed_after_a_quarter_slice() {
-        assert!(!steps_aside(15, Q, &[newcomer()]));
-        assert!(steps_aside(16, Q, &[newcomer()]));
+        assert!(!steps_aside(15, Q, &[newcomer()], false));
+        assert!(steps_aside(16, Q, &[newcomer()], false));
         assert_eq!(first_words_after(2), 1);
     }
 
     #[test]
     fn a_writer_keeps_writing_when_the_waiter_cannot_speak_soon() {
-        assert!(!steps_aside(Q, Q, &[spoken(true)]));
-        assert!(!steps_aside(Q, Q, &[Waiter { image: false, cold: true, spoken: false }]));
+        assert!(!steps_aside(Q, Q, &[spoken(true)], false));
+        assert!(!steps_aside(Q, Q, &[waiter(false, true, false)], false));
     }
 
     #[test]
     fn nobody_steps_aside_for_an_image_request() {
-        assert!(!steps_aside(Q, Q, &[Waiter { image: true, cold: false, spoken: false }]));
+        assert!(!steps_aside(Q, Q, &[waiter(true, false, false)], false));
     }
 
     #[test]
     fn one_ready_waiter_among_cold_ones_is_enough() {
-        assert!(steps_aside(Q, Q, &[spoken(true), spoken(false)]));
+        assert!(steps_aside(Q, Q, &[spoken(true), spoken(false)], false));
+    }
+
+    #[test]
+    fn an_interactive_writer_does_not_pause_for_a_batch_waiter_it_would_not_yield_to() {
+        let batch = Waiter { batch: true, ..newcomer() };
+        assert!(!steps_aside(Q, Q, &[batch], false));
+        // An overdue batch waiter is promoted by the queue, so the writer lets it run.
+        assert!(steps_aside(Q, Q, &[Waiter { overdue: true, ..batch }], false));
+        // A batch writer still yields to a batch waiter; an interactive waiter always gets its turn.
+        assert!(steps_aside(Q, Q, &[batch], true));
+        assert!(steps_aside(Q, Q, &[newcomer()], true));
     }
 
     const N: Queued = Queued::New;
@@ -247,5 +275,8 @@ mod tests {
     #[test]
     fn an_overdue_batch_request_still_goes_before_chat() {
         assert_eq!(pick_ready(&[20, 900], &[N, N], &[true, false], &[true, false]), Some(0));
+        // A parked batch writer the class order would keep skipping runs once it is overdue.
+        assert_eq!(pick_ready(&[0, 20], &[P, N], &[true, false], &[true, false]), Some(0));
+        assert_eq!(pick_ready(&[0, 20], &[P, N], &[false, false], &[true, false]), Some(1));
     }
 }

@@ -888,7 +888,6 @@ async fn handle(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Bod
         }
     }
     Ok(resp)
-
 }
 
 async fn handle_request(ctx: Arc<SrvCtx>, req: Request<Incoming>) -> Result<Response<Body>, Infallible> {

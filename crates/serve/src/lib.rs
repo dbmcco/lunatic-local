@@ -5024,11 +5024,13 @@ impl QueuedGenReq {
             written: 0,
             slices: 0,
             hold: false,
+            parked_at: std::time::Instant::now(),
         });
         carry.first_ms = carry.first_ms_with(seg);
         carry.written += seg.toks.len();
         carry.slices += 1;
         carry.hold = hold;
+        carry.parked_at = std::time::Instant::now();
         self.ids.extend_from_slice(&seg.toks);
         self.max_new -= seg.toks.len();
         // A sampled answer resumes on a fresh stream of draws, not a replay of the segment before.
@@ -5075,7 +5077,6 @@ fn take_translation_batch(
         true
     }).count();
     if n >= 2 { queue.drain(..n).collect() } else { Vec::new() }
-
 }
 
 /// One stderr line per finished request (no request content): caller, prompt and cached tokens, first-token and total
@@ -5536,8 +5537,25 @@ pub fn first_interactive(batch: &[bool]) -> Option<usize> {
     batch.iter().position(|b| !b)
 }
 
-/// Index of the request to run next with an optional `max_wait` starvation bound: if any queued request has
-/// waited at least `max_wait`, promote the earliest-queued overdue request; otherwise run `pick_next(uncached)`.
+/// Index of the request to run next under FIFO order: the earliest one past the starvation bound, else the earliest
+/// interactive one, else the front. `None` when nothing is queued.
+pub fn fifo_index(batch: &[bool], overdue: &[bool]) -> Option<usize> {
+    if let Some(i) = (0..batch.len()).find(|&i| overdue.get(i).copied().unwrap_or(false)) {
+        return Some(i);
+    }
+    first_interactive(batch).or((!batch.is_empty()).then_some(0))
+}
+
+/// Has `r` waited past the queue's starvation bound (`LUNATIC_QUEUE_MAX_WAIT_SECS`)? A request that has not spoken
+/// counts from when it was queued, a parked writer from when it last stepped aside: a long reply that has been
+/// moving counts as fresh after each slice.
+pub(crate) fn past_wait_bound(r: &QueuedGenReq, max_wait: std::time::Duration) -> bool {
+    match &r.slice {
+        None => r.enqueued_at.elapsed() >= max_wait,
+        Some(c) => c.parked_at.elapsed() >= max_wait,
+    }
+}
+
 /// Index of the request to run next with an optional max_wait starvation bound, treating every request as interactive
 /// (the behaviour before queue classes).
 pub fn pick_next_aged(
@@ -5545,8 +5563,7 @@ pub fn pick_next_aged(
     waited: &[std::time::Duration],
     max_wait: Option<std::time::Duration>,
 ) -> Option<usize> {
-    let batch = vec![false; uncached.len()];
-    pick_next_classed_aged(uncached, waited, max_wait, &batch)
+    pick_next_classed_aged(uncached, waited, max_wait, &[])
 }
 
 pub fn pick_next_classed_aged(
@@ -5569,12 +5586,21 @@ pub fn batch_agents() -> String {
     std::env::var("LUNATIC_BATCH_AGENTS").unwrap_or_default()
 }
 
-/// Is this caller batch? `list` is comma-separated names; one `*` in an entry matches any run of characters
-/// (`curl/*`, `companion-*-check`). Empty list means every caller is interactive.
+/// A caller name as the server compares it: whitespace and control characters become `_` and the name is capped at
+/// 128 chars, the same rule `http::caller_name` applies to the logged `agent=` name.
+fn agent_key(s: &str) -> String {
+    s.chars().take(128).map(|c| if c.is_whitespace() || c.is_control() { '_' } else { c }).collect()
+}
+
+/// Is this caller batch? `list` is comma-separated names, each matched against the caller's `agent=` name (whitespace
+/// and control characters as `_`, at most 128 chars; a pattern entry gets the same treatment, so a user-agent with
+/// spaces can be written as it is). One `*` in an entry matches any run of characters (`curl/*`,
+/// `companion-*-check`); a second `*` is a literal. Empty list means every caller is interactive.
 pub fn is_batch_agent(agent: Option<&str>, list: &str) -> bool {
     let Some(a) = agent else { return false };
     if a.is_empty() || a == "-" { return false; }
-    list.split(',').map(str::trim).filter(|e| !e.is_empty()).any(|e| match e.split_once('*') {
+    let a = agent_key(a);
+    list.split(',').map(str::trim).filter(|e| !e.is_empty()).map(agent_key).any(|e| match e.split_once('*') {
         Some((pre, suf)) => a.len() >= pre.len() + suf.len() && a.starts_with(pre) && a.ends_with(suf),
         None => a == e,
     })
@@ -5682,21 +5708,31 @@ fn slice_waiters(
     // Same lock order as `pop_next` (`queue` before `cold`): the two must never take them the other way round.
     let q = queue.lock().unwrap();
     let cold = cold.lock().unwrap();
+    let max_wait = queue_max_wait();
     q.iter()
         .filter(|r| !r.tx.is_closed() && !r.cancel.load(std::sync::atomic::Ordering::Acquire))
-        .map(|r| slice::Waiter { image: r.mm.is_some(), cold: cold.contains(&waiter_key(r)), spoken: r.slice.is_some() })
+        .map(|r| slice::Waiter {
+            image: r.mm.is_some(),
+            cold: cold.contains(&waiter_key(r)),
+            spoken: r.slice.is_some(),
+            batch: r.batch,
+            overdue: max_wait.is_some_and(|mw| past_wait_bound(r, mw)),
+        })
         .collect()
 }
 
-/// Pop the next live request: drops already-cancelled/disconnected entries first (one `dropped` line each), then pops the front (FIFO)
-/// or under `sjf` the one with the least uncached prefill (honoring `LUNATIC_QUEUE_MAX_WAIT_SECS` if set).
-/// Multimodal requests keep FIFO order when at the front and rank last behind text requests otherwise.
+/// Pop the next live request: drops already-cancelled/disconnected entries first (one `dropped` line each), then pops
+/// the front (FIFO) or under `sjf` the one with the least uncached prefill, honoring the queue's class order
+/// (interactive before batch) and `LUNATIC_QUEUE_MAX_WAIT_SECS`. `classed` false restores plain FIFO front order so a
+/// head-of-line blocker that forces the single path drains instead of waiting behind newer chat. Multimodal requests
+/// keep FIFO order when at the front and rank last behind text requests otherwise.
 fn pop_next(
     eng: &Engine,
     queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>,
     sjf: bool,
     cold: &Mutex<std::collections::HashSet<usize>>,
     slices: bool,
+    classed: bool,
 ) -> Option<QueuedGenReq> {
     let mut q = queue.lock().unwrap();
     for line in prune_gone_lines(&mut q, unix_ms()) {
@@ -5723,10 +5759,10 @@ fn pop_next(
             })
             .collect();
         let overdue: Vec<bool> = match queue_max_wait() {
-            Some(mw) => q.iter().map(|r| r.enqueued_at.elapsed() >= mw).collect(),
+            Some(mw) => q.iter().map(|r| past_wait_bound(r, mw)).collect(),
             None => vec![false; q.len()],
         };
-        let batch: Vec<bool> = q.iter().map(|r| r.batch).collect();
+        let batch: Vec<bool> = if classed { q.iter().map(|r| r.batch).collect() } else { vec![false; q.len()] };
         let pick = slice::pick_ready(&uncached, &state, &overdue, &batch);
         *cold.lock().unwrap() = q
             .iter()
@@ -5743,10 +5779,18 @@ fn pop_next(
     if q.len() < 2 || (!slices && q[0].slice.is_some()) {
         return q.pop_front();
     }
+    if !classed {
+        return q.pop_front();
+    }
     if !sjf {
-        // FIFO still, but a person's chat does not wait behind a batch request that arrived first.
+        // FIFO still, but a request past the starvation bound runs first so a steady stream of chat cannot starve
+        // the evals, and then a person's chat does not wait behind a batch request that arrived first.
         let batch: Vec<bool> = q.iter().map(|r| r.batch).collect();
-        let i = first_interactive(&batch).unwrap_or(0);
+        let overdue: Vec<bool> = match queue_max_wait() {
+            Some(mw) => q.iter().map(|r| past_wait_bound(r, mw)).collect(),
+            None => vec![false; q.len()],
+        };
+        let i = fifo_index(&batch, &overdue)?;
         return q.remove(i);
     }
     let i = sjf_index(eng, &q)?;
@@ -5762,7 +5806,10 @@ fn sjf_index(eng: &Engine, q: &std::collections::VecDeque<QueuedGenReq>) -> Opti
         .collect();
     let waited: Vec<std::time::Duration> = q
         .iter()
-        .map(|r| now.saturating_duration_since(r.enqueued_at))
+        .map(|r| match &r.slice {
+            Some(c) => now.saturating_duration_since(c.parked_at),
+            None => now.saturating_duration_since(r.enqueued_at),
+        })
         .collect();
     let batch: Vec<bool> = q.iter().map(|r| r.batch).collect();
     pick_next_classed_aged(&uncached, &waited, queue_max_wait(), &batch)
@@ -5831,6 +5878,20 @@ enum BatchedSlotCall<'a> {
     Step(&'a [usize], &'a [u32], &'a [usize]),
 }
 
+/// The next request a multi-slot batcher admits: the earliest interactive request ahead of any head-of-line
+/// blocker (`stop`), else the front. `None` when the front itself is a blocker.
+fn pop_admit(
+    q: &mut std::collections::VecDeque<QueuedGenReq>,
+    stop: impl Fn(&QueuedGenReq) -> bool,
+) -> Option<QueuedGenReq> {
+    if stop(q.front()?) {
+        return None;
+    }
+    let blocker = q.iter().position(|r| stop(r)).unwrap_or(q.len());
+    let pick = (0..blocker).find(|&i| !q[i].batch).unwrap_or(0);
+    q.remove(pick)
+}
+
 /// Multi-slot continuous batching for greedy, text-only Vulkan requests (Inkling, Qwen4): admits
 /// queued requests into free slots, prefills them, and decodes every active slot in lockstep.
 /// Sampled and multimodal requests stay queued for the `c = 1` path.
@@ -5860,17 +5921,10 @@ fn drive_batched_slots(
         {
             let mut q = queue.lock().unwrap();
             while !free_slots.is_empty() && !q.is_empty() {
-                // This arm decodes greedily (kernels are argmax-only): leave sampled
-                // requests queued for the c=1 fast path instead of dropping them.
-                if q.front().is_some_and(|r| r.sample.is_some()) {
-                    break;
-                }
-                // Ragged prefill carries text ids only; a multimodal request needs the
-                // c=1 image path, so leave it (and everything behind it) queued.
-                if q.front().is_some_and(|r| r.mm.is_some()) {
-                    break;
-                }
-                let req = q.pop_front().unwrap();
+                // This arm decodes greedily (kernels are argmax-only): leave sampled requests queued for the c=1
+                // fast path, and a multimodal request (whose ragged prefill would drop its image payload) with
+                // everything behind it. Interactive requests jump ahead of batch ones, a person's chat first.
+                let Some(req) = pop_admit(&mut q, |r| r.sample.is_some() || r.mm.is_some()) else { break; };
                 if req.tx.is_closed() || req.cancel.load(std::sync::atomic::Ordering::Acquire) {
                     continue;
                 }
@@ -6234,8 +6288,11 @@ pub fn drain_generation_queue(
         }
         if mem_alone_item.is_some() || has_queued_mm || max_slots <= 1 || front_is_sampled_vulkan || (q_len == 1 && !front_is_sampled_cuda) {
             let from_mem_alone = mem_alone_item.is_some();
+            // A queued image or a sampled request that forces the single path drains in plain FIFO order: otherwise
+            // the class order could hold it behind newer chat and pin a multi-slot server to the serial path.
+            let classed = !(has_queued_mm || front_is_sampled_vulkan);
             let Some(mut item) = mem_alone_item.or_else(|| {
-                pop_next(&eng, queue, queue_policy_sjf() && !has_queued_mm, &slice_cold, slice_tokens > 0)
+                pop_next(&eng, queue, queue_policy_sjf() && !has_queued_mm, &slice_cold, slice_tokens > 0, classed)
             }) else {
                 continue;
             };
@@ -6441,7 +6498,7 @@ pub fn drain_generation_queue(
                     }
                     stepped_aside = slice_q > 0
                         && n >= slice::first_words_after(slice_q)
-                        && slice::steps_aside(n, slice_q, &slice_waiters(queue, &slice_cold));
+                        && slice::steps_aside(n, slice_q, &slice_waiters(queue, &slice_cold), item.batch);
                     #[cfg(all(feature = "vulkan", target_os = "macos"))]
                     {
                         if from_mem_alone && !lanes.is_empty() && n >= lanes::MEM_ALONE_SLICE {
@@ -6580,12 +6637,9 @@ pub fn drain_generation_queue(
                 {
                     let mut q = queue.lock().unwrap();
                     while !free_slots.is_empty() && !q.is_empty() {
-                        // Ragged prefill carries text ids only; a multimodal request needs the
-                        // c=1 image path, so leave it (and everything behind it) queued.
-                        if q.front().is_some_and(|r| r.mm.is_some()) {
-                            break;
-                        }
-                        let req = q.pop_front().unwrap();
+                        // A multimodal request needs the c=1 image path, so leave it (and everything behind it)
+                        // queued; a person's chat goes before batch requests that arrived first.
+                        let Some(req) = pop_admit(&mut q, |r| r.mm.is_some()) else { break; };
                         if req.tx.is_closed() || req.cancel.load(std::sync::atomic::Ordering::Acquire) {
                             continue;
                         }
@@ -6869,8 +6923,8 @@ pub fn drain_generation_queue(
 #[cfg(test)]
 mod queue_order_tests {
     use super::{
-        escape_literal_sentinels, first_interactive, pick_next, pick_next_aged, pick_next_classed,
-        pick_next_classed_aged, prune_gone, split_image_sentinel_parts, QueuedGenReq,
+        escape_literal_sentinels, fifo_index, first_interactive, is_batch_agent, pick_next, pick_next_aged,
+        pick_next_classed, pick_next_classed_aged, pop_admit, prune_gone, split_image_sentinel_parts, QueuedGenReq,
         IMAGE_SENTINEL, IMAGE_SENTINEL_TEXT,
     };
 
@@ -6891,7 +6945,6 @@ mod queue_order_tests {
             prefix_report_out: None,
             error_out: None,
             batch: false,
-
             cancel: Arc::new(AtomicBool::new(false)),
             enqueued_at: std::time::Instant::now(),
             max_new: 8,
@@ -6924,6 +6977,7 @@ mod queue_order_tests {
         assert_eq!((&r.ids[..], r.max_new, r.sample.as_ref().unwrap().1), (&[1, 1, 1, 1, 1, 8, 9, 4][..], 7, 9));
         let c = r.slice.unwrap();
         assert_eq!((c.prompt_len, c.cached, c.first_ms, c.written, c.slices, c.hold), (5, 3, Some(20), 3, 2, true));
+        assert!(c.parked_at <= std::time::Instant::now());
         assert_eq!(r.log_done(&seg(&[2], 8, 900)), 3);
 
         // The first segment ended before its first token.
@@ -7017,6 +7071,7 @@ mod queue_order_tests {
             written: 32,
             slices: 2,
             hold: false,
+            parked_at: std::time::Instant::now(),
         });
         drop(ra);
         drop(rb);
@@ -7439,6 +7494,62 @@ mod queue_order_tests {
         let batch = [false, true];
         assert_eq!(pick_next_classed_aged(&uncached, &waited, None, &batch), Some(0));
         assert_eq!(pick_next_classed_aged(&uncached, &waited, Some(Duration::from_secs(180)), &batch), Some(1));
+    }
 
+    #[test]
+    fn fifo_takes_overdue_then_interactive_then_the_front() {
+        // A batch request first, then chat: chat goes first.
+        assert_eq!(fifo_index(&[true, false, true], &[false; 3]), Some(1));
+        // Nothing interactive: plain FIFO.
+        assert_eq!(fifo_index(&[true, true], &[false; 2]), Some(0));
+        // A batch request past the starvation bound runs before chat.
+        assert_eq!(fifo_index(&[true, false], &[true, false]), Some(0));
+        assert_eq!(fifo_index(&[true, false], &[true, true]), Some(0));
+        assert_eq!(fifo_index(&[], &[]), None);
+    }
+
+    #[test]
+    fn batch_agents_match_the_logged_caller_name() {
+        assert!(!is_batch_agent(None, "eval"));
+        assert!(!is_batch_agent(Some(""), "eval"));
+        assert!(!is_batch_agent(Some("-"), "*"));
+        assert!(!is_batch_agent(Some("chat"), ""));
+        assert!(!is_batch_agent(Some("chat"), "eval,replay"));
+        assert!(is_batch_agent(Some("eval"), "eval"));
+        assert!(is_batch_agent(Some("eval"), " qwen4-local , persona-evals , eval "));
+        assert!(is_batch_agent(Some("companion-1-check"), "companion-*-check"));
+        assert!(is_batch_agent(Some("curl/8.7"), "curl/*"));
+        assert!(is_batch_agent(Some("anything"), "*"));
+        assert!(!is_batch_agent(Some("evalx"), "eval"));
+        // Whitespace in a pattern is compared as `_`, the same form as the logged `agent=` name.
+        assert!(is_batch_agent(Some("OpenAI/Python_1.2.3"), "OpenAI/Python 1.2.3"));
+        // Only the first `*` in an entry is a wildcard; a second one is a literal.
+        assert!(!is_batch_agent(Some("axbyc"), "a*b*c"));
+        assert!(is_batch_agent(Some("axb*c"), "a*b*c"));
+    }
+
+    #[test]
+    fn a_multi_slot_batcher_takes_chat_ahead_of_batch_but_not_past_an_image() {
+        // (caller, batch, image) -> queue, with the receivers kept alive.
+        let queue = |spec: &[(&str, bool, bool)]| {
+            let mut q: std::collections::VecDeque<QueuedGenReq> = std::collections::VecDeque::new();
+            let mut rxs = Vec::new();
+            for &(agent, batch, image) in spec {
+                let (mut r, rx) = req(agent, 100);
+                r.batch = batch;
+                r.mm = image.then(|| (String::new(), Vec::new()));
+                q.push_back(r);
+                rxs.push(rx);
+            }
+            (q, rxs)
+        };
+        let (mut q, _rxs) = queue(&[("eval", true, false), ("chat-a", false, false), ("chat-b", false, false)]);
+        let picked: Vec<String> = std::iter::from_fn(|| pop_admit(&mut q, |r| r.mm.is_some())).map(|r| r.agent).collect();
+        assert_eq!(picked, ["chat-a", "chat-b", "eval"]);
+
+        // An image at the front stops the batcher, and chat behind it is not admitted past it.
+        let (mut q, _rxs) = queue(&[("eval", true, false), ("img", false, true), ("chat", false, false)]);
+        assert_eq!(pop_admit(&mut q, |r| r.mm.is_some()).map(|r| r.agent).as_deref(), Some("eval"));
+        assert!(pop_admit(&mut q, |r| r.mm.is_some()).is_none());
     }
 }

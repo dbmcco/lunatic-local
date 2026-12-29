@@ -697,7 +697,7 @@ fn dummy_req(len: usize) -> (QueuedGenReq, UnboundedReceiver<u32>) {
         scores: None,
         tx,
         agent: "test".into(),
-            batch: false,
+        batch: false,
         slice: None,
         alone: false,
         short_yielded: false,
@@ -775,6 +775,16 @@ fn collect_batch_admits_groups_short_cold_lanes_and_respects_barriers() {
     let batch = collect_batch_admits(&mut q, ctx, 3, false, |_| 0).expect("batch of 3");
     assert_eq!(batch.iter().map(|r| r.ids.len()).collect::<Vec<_>>(), vec![100, 105, 110]);
     assert!(q.is_empty());
+
+    // An interactive request goes before batch ones that arrived first (FIFO and SJF).
+    let (mut r0, _x0) = dummy_req(100);
+    r0.batch = true;
+    let (mut r1, _x1) = dummy_req(105);
+    r1.batch = true;
+    let (r2, _x2) = dummy_req(110);
+    let mut q = VecDeque::from([r0, r1, r2]);
+    let batch = collect_batch_admits(&mut q, ctx, 2, false, |_| 0).expect("chat and one batch");
+    assert_eq!(batch.iter().map(|r| (r.ids.len(), r.batch)).collect::<Vec<_>>(), vec![(110, false), (100, true)]);
 
     // Respect `free_lanes` cap (2 free lanes out of 3 queued).
     let (r0, _x0) = dummy_req(100);
@@ -880,7 +890,7 @@ fn batched_cold_burst_admits_all_lanes_and_matches_target() {
                 scores: None,
                 tx,
                 agent: "test".into(),
-            batch: false,
+                batch: false,
                 slice: None,
                 alone: false,
                 short_yielded: false,
@@ -976,7 +986,7 @@ fn admit_batch_max_new_zero_preserves_own_prefix_report() {
                 scores: None,
                 tx,
                 agent: "test".into(),
-            batch: false,
+                batch: false,
                 slice: None,
                 alone: false,
                 short_yielded: false,

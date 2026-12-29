@@ -130,13 +130,13 @@ pub(crate) fn collect_batch_admits(
     let mut total_tokens = 0usize;
     if use_sjf {
         if let Some(mw) = crate::queue_max_wait() {
-            let now = Instant::now();
-            if q.iter().any(|r| !left(r) && now.saturating_duration_since(r.enqueued_at) >= mw) {
+            if q.iter().any(|r| !left(r) && crate::past_wait_bound(r, mw)) {
                 return None;
             }
         }
         let mut order: Vec<usize> = (0..q.len()).collect();
-        order.sort_by_key(|&i| (q[i].ids.len(), i));
+        // A person's chat goes before batch requests, then the shortest prefill first.
+        order.sort_by_key(|&i| (q[i].batch, q[i].ids.len(), i));
         for idx in order {
             if indices.len() >= free_lanes {
                 break;
@@ -158,10 +158,10 @@ pub(crate) fn collect_batch_admits(
             indices.push(idx);
         }
     } else {
+        // The run of admissible requests at the front (a blocker ends it); within it a person's chat goes
+        // before batch requests that arrived first.
+        let mut order: Vec<usize> = Vec::new();
         for (idx, r) in q.iter().enumerate() {
-            if indices.len() >= free_lanes {
-                break;
-            }
             if left(r) {
                 continue;
             }
@@ -176,8 +176,10 @@ pub(crate) fn collect_batch_admits(
                 break;
             }
             total_tokens += r.ids.len();
-            indices.push(idx);
+            order.push(idx);
         }
+        order.sort_by_key(|&i| (q[i].batch, i));
+        indices.extend(order.into_iter().take(free_lanes));
     }
     if indices.len() < 2 {
         return None;
@@ -488,7 +490,10 @@ impl Lanes {
                         if kind(r, max_len) != Kind::Lane {
                             break;
                         }
-                        if r.ids.len() < item.ids.len()
+                        // An interactive prefill does not give way to a batch request; the queue would only
+                        // put the interactive one first again.
+                        if (item.batch || !r.batch)
+                            && r.ids.len() < item.ids.len()
                             && (self.running.len() + 1 < max_lanes || r.ids.len().saturating_mul(2) <= item.ids.len())
                         {
                             found = true;
@@ -562,7 +567,10 @@ impl Lanes {
                                 pos += 1;
                                 continue;
                             }
-                            if kind(r, max_len) != Kind::Lane || r.ids.len() >= item.ids.len() {
+                            if kind(r, max_len) != Kind::Lane
+                                || !(item.batch || !r.batch)
+                                || r.ids.len() >= item.ids.len()
+                            {
                                 break;
                             }
                             pos += 1;
@@ -831,7 +839,14 @@ pub(crate) fn run<'a>(
                         let i = if sjf && q.iter().all(|r| r.slice.is_none() && kind(r, ctx) == Kind::Lane) {
                             crate::sjf_index(&eng, &q).unwrap_or(0)
                         } else {
-                            0
+                            // FIFO: a person's chat goes before batch requests that arrived first, but never past
+                            // a request the lanes cannot take.
+                            let run = q
+                                .iter()
+                                .position(|r| r.slice.is_some() || kind(r, ctx) != Kind::Lane)
+                                .unwrap_or(q.len());
+                            let batch: Vec<bool> = q.iter().take(run).map(|r| r.batch).collect();
+                            crate::first_interactive(&batch).unwrap_or(0)
                         };
                         let item = q.remove(i);
                         let slots_left = eng.lanes().saturating_sub(set.running.len() + 1);
