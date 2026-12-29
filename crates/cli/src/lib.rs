@@ -140,9 +140,9 @@ COMMANDS:
   transcribe <model_dir> <wav>    Speech to text with Cohere or Whisper (including x86_64 CPU) or Nemotron
                                   --diarizer <diar_dir> labels speakers (Cohere and Nemotron ASR, Metal / AMD RDNA / Intel Arc Vulkan / CUDA)
   diarize <diar_dir> <audio>      Who spoke when (RTTM or JSON) with Nemotron-3-Diarization (Metal / AMD RDNA / Intel Arc Vulkan / CUDA)
-  embed-voice <spk_dir> <audio>   Speaker embedding vector (SpeechBrain ECAPA-TDNN, Vulkan / CUDA / CPU)
+  embed-voice <spk_dir> <audio>   Speaker embedding vector (SpeechBrain ECAPA-TDNN, Metal / Vulkan / CUDA / CPU)
   identify-voice <spk_dir> <audio> --candidates <file.json>
-                                  Stateless open-set voiceprint identification (Vulkan / CUDA / CPU)
+                                  Stateless open-set voiceprint identification (Metal / Vulkan / CUDA / CPU)
   speak <model_dir> <text>        Text to speech with Qwen3-TTS-12Hz (Apple Silicon Metal / AMD RDNA & Intel Arc Vulkan / NVIDIA CUDA + CPU oracle)
   quickstart                      Print the general agent guide (probe, info, serve, discovery & proxy YAML)
   proxy <config.yaml>             Serve several configured model IDs at one address (--example-config, --check)
@@ -156,8 +156,9 @@ KEY `serve` OPTIONS:
   --host <IP>                     Bind IP address [default: 127.0.0.1]
   --port <PORT>                   Listen TCP port [default: 8080]
   --ctx <TOKENS>                  Context length per slot [default: 2048 for GGUF, 32768 for HF dir]
-  --slots <N>                     KV slots [default: 1]; on Metal/Vulkan Qwen4, retains N prompt
-                                  history banks + branch/turn anchors (compatible with MTP/DFlash2/BurstEdit)
+  --slots <N>                     KV slots [default: 1]; on Linux Vulkan Qwen4/Qwen3.x, N > 1 decodes N concurrent
+                                  greedy sequences (up to 8 rows) (M=B batched rows; sampled/multimodal requests use c=1);
+                                  otherwise Metal/Vulkan Qwen4 retains N prompt history banks + anchors
   --draft <PATH>                  Draft GGUF (including Wave32 Qwen3.x DFlash and Muse Glimmer DFlash-2),
                                   or native Inkling Inco DFlash2 directory (CUDA, TP=1, one slot)
   --no-draft                      Disable automatic speculative decoding / MTP
@@ -179,13 +180,13 @@ KEY `serve` OPTIONS:
   --pp <1..8>                     Pipeline-parallel stage count for Qwen4 / Qwen3.8-Flash-Next (e.g. --pp 4 --tp 2 on 8x GPU) [default: 1]
   --devices <d0[,d1,...]>         CUDA device ordinals (e.g. `0,1,2,3` for TP=4)
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table path (e.g. `ngram/*.gguf_file` or `engram/*.gguf_file`)
-  --ple-gpu | --ple-cpu           Place Qwen4 Per-Layer Embeddings in GPU VRAM or host pread
+  --ple-gpu | --ple-cpu           Place Qwen4 Per-Layer Embeddings in GPU VRAM (CUDA only) or host pread
   --moe-stream <auto|on|off>      Stream routed MoE experts from NVMe (.moe.qsc) when model exceeds RAM [default: auto]
   --moe-cache-mb <MiB>            Override wired GPU slot-pool budget for streamed MoE experts
   --moe-cache-bias <FLOAT>        Optional tail-rank (ranks 5..8) residency tie-breaker (e.g. 0.35; 0 = lossless) [default: 0]
   --moe-profile <PATH>            Explicit persistent MoE routing stats profile path [default: <model>.moe.prof]
   --no-moe-profile                Disable reading and writing persistent <model>.moe.prof routing telemetry
-  --kv-snapshot <PATH>           Qwen4 GPU: save the active conversation's KV cache + anchors to PATH at shutdown and reload it at startup
+  --kv-snapshot <PATH>           Qwen4 (Metal/Vulkan/CUDA): save the active conversation's KV cache + anchors to PATH at shutdown and reload it at startup
                                   (off disables; or set LUNATIC_KV_SNAPSHOT_DIR for <dir>/<model name>.kv; proxy: kv_cache_dir + kv_cache)
 
 HTTP ENDPOINTS (`lunatic-local serve`):
@@ -299,8 +300,9 @@ OPTIONS:
   --host <IP>                     Bind address [default: 127.0.0.1] (use 0.0.0.0 for LAN access)
   --port <PORT>                   TCP port [default: 8080]
   --ctx <TOKENS>                  Context window per slot [default: 2048 for GGUF, 32768 for HF dir]
-  --slots <N>                     KV slots [default: 1]; on Metal/Vulkan Qwen4, retains N prompt
-                                  history banks + branch/turn anchors (compatible with MTP/DFlash2/BurstEdit)
+  --slots <N>                     KV slots [default: 1]; on Linux Vulkan Qwen4/Qwen3.x, N > 1 decodes N concurrent
+                                  greedy sequences (up to 8 rows) (M=B batched rows; sampled/multimodal requests use c=1);
+                                  otherwise Metal/Vulkan Qwen4 retains N prompt history banks + anchors
   --reasoning-effort <LEVEL>      Default reasoning effort (`none`, `low`, `medium`, `high`, `xhigh`, `max`)
   --default-temperature <T>       Temperature when a request omits `temperature` (default `1.0`, as in
                                   the OpenAI / Anthropic APIs); `0` keeps greedy decoding
@@ -329,7 +331,7 @@ OPTIONS:
   --pp <1..8>                     CUDA pipeline-parallel stages (1..8, e.g. --pp 4 --tp 2 for 8x RTX 3090) [default: 1]
   --devices <d0[,d1,...]>         Explicit CUDA GPU indices (e.g. `0`, `0,1` or `0,1,2,3`)
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table file (`*.gguf` or `*.gguf_file`)
-  --ple-gpu | --ple-cpu           Qwen4 PLE table placement override
+  --ple-gpu | --ple-cpu           Qwen4 PLE table placement override (`--ple-gpu` is CUDA only)
 
 ENDPOINTS:
   GET  /v1/models
@@ -354,8 +356,9 @@ DESCRIPTION:
 
 OPTIONS:
   --ctx <TOKENS>                  Context length to budget for [default: 8192]
-  --slots <N>                     KV slots [default: 1]; on Metal/Vulkan Qwen4, retains N prompt
-                                  history banks + branch/turn anchors
+  --slots <N>                     KV slots [default: 1]; on Linux Vulkan Qwen4/Qwen3.x, N > 1 budgets min(N, 8) concurrent
+                                  decode slots (+1 scratch region); otherwise Metal/Vulkan Qwen4 retains
+                                  N prompt history banks + branch/turn anchors
   --tp <1|2|4>                    Tensor-parallel shard count (model-dependent) [default: 1]
   --kv-q8                         Estimate Q8_0 KV for Muse Glimmer Metal or general CUDA TP=1
   --ple <PATH>                    Explicit Qwen4 PLE / n-gram table file for budget estimation
@@ -448,6 +451,8 @@ OPTIONS:
   --compression-ratio-threshold <F>  Whisper hallucination-loop ratio cutoff (> 0) [default: 2.4]
   --diarizer <dir>    Apple Silicon Metal / AMD RDNA / Intel Arc Vulkan / NVIDIA CUDA: label speakers with Nemotron-3-Diarization
                       (Cohere and Nemotron ASR only; Whisper word times are estimated)
+  --min-speaker-s <S> With --diarizer: drop speaker slots with less than S seconds of total speech
+                      in the clip [default: 5] (distinct from Voice ID's --min-speech-ms)
   --response-format <f>  With --diarizer: text (`Speaker A:` turns, default),
                       verbose_json or diarized_json
   --speaker-model <dir>  With --diarizer: attach a `ecapa_tdnn_speaker` checkpoint for Voice ID
@@ -490,7 +495,8 @@ OPTIONS:
   --accept-threshold <F>          Voice ID accept_threshold override (--threshold stays the diariser's)
   --margin <F>                    Voice ID ambiguity_margin override
   --min-speech-ms <MS>            Voice ID min_speech_ms override
-  --threshold and --min-speaker-s apply to `diarize` only; `transcribe` and `serve` use the defaults.
+  --threshold applies to `diarize` only; `--min-speaker-s` also works on `transcribe --diarizer`
+  and as the `min_speaker_s` field on diarised `/v1/audio/transcriptions` requests.
   Speaker embeddings and voiceprints (`ecapa_tdnn_speaker` directory) use `embed-voice` and
   `identify-voice` instead; `serve <spk_dir>` mounts the standalone Voice ID HTTP API.
 "
@@ -505,13 +511,14 @@ DESCRIPTION:
   Prints the speaker embedding vector of one clip with the SpeechBrain ECAPA-TDNN engine
   (`config.json` `model_type: \"ecapa_tdnn_speaker\"`): the native CUDA engine on an NVIDIA GPU
   when one is available (RTX 3090: ~9 ms per clip, 700x faster than the CPU engine), else the
-  native Vulkan engine on Linux (AMD RDNA / Intel Xe), else the CPU engine. VAD is
+  native Metal engine on Apple Silicon (or Vulkan on Linux AMD RDNA / Intel Xe), else the CPU
+  engine. VAD is
   measurement-only: the embedding is computed from the passed PCM with or without
   `--vad-model`. Text-only models and non-speaker directories are rejected.
 
 OPTIONS:
-  --device <N|cpu|auto> CUDA device ordinal (or 0 for the single Vulkan device), \"cpu\" for the
-                        CPU engine, or \"auto\" (default: CUDA, then Vulkan, when available;
+  --device <N|cpu|auto> CUDA device ordinal (or 0 for the single Metal / Vulkan device), \"cpu\" for the
+                        CPU engine, or \"auto\" (default: CUDA, then Metal / Vulkan, when available;
                         LUNATIC_CUDA_DEVICE sets the default CUDA ordinal)
   --vad-model <path>   Silero VAD model (ggml-silero-v5/v6*.bin or silero-vad*.safetensors) for speech_ms
   --json               Print one JSON object: object, model_key, dimension, embedding, duration_ms, speech_ms

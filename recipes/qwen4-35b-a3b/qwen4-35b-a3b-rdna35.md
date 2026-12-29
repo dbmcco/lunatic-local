@@ -6,11 +6,13 @@ This recipe covers running **Qwen4-35B-A3B** and **Swift-Qwen4-35B-A3B** (`qwen4
 
 ## Key Capabilities on RDNA 3.5 Vulkan
 
-- **Zero-copy `mmap` Engram / N-Gram PLE (`0 GiB` GPU VRAM):** Automatically discovers shard-2 `*-00002-of-00002.gguf` or standalone Swift-Qwen4 `engram/*.{gguf,gguf_file}` / `ngram/*.{gguf,gguf_file}` tables in `./`, `./engram/`, `./ngram/`, `../engram/`, or `../ngram/` (ranking compact `IQ4_NL`/`Q5_1`/`Q8_0` ahead of 41 GiB `BF16`), or pass `--ple <path>`.
+- **Zero-copy `mmap` Engram / N-Gram PLE (`0 GiB` GPU VRAM):** Automatically discovers shard-2 `*-00002-of-00002.gguf` or standalone Swift-Qwen4 `engram/*.{gguf,gguf_file}` / `ngram/*.{gguf,gguf_file}` tables in `./`, `./engram/`, `./ngram/`, `../engram/`, or `../ngram/` (ranking compact `IQ4_NL`/`Q5_1`/`Q8_0` ahead of 41 GiB `BF16`), or pass `--ple <path>`. The table stays in host memory on Vulkan (`--ple-cpu` forces host `pread`); `--ple-gpu` (device-resident PLE) is CUDA-only and is refused here, and `info` reports no VRAM PLE on this target.
 - **FP16 GDN State (`gdn_f16`) + `ReplaySSM` (`batch_m = 8`):** Uses a single 30 MiB FP16 GDN state slot (instead of 9 × 60 MiB = 540 MiB), unlocking **8-token `ShadowBurstDrafter` / OpenAI `"prediction"` `BurstEdit`**, **Hybrid MTP+Burst**, and **Block-8 DFlash 2** (`dflash-Qwen4-*.gguf` across all 21 quant formats) while cutting GPU memory to **`19.47 GiB`** at `ctx=4096`.
 - **Single-pass batched `Q6KP` LM head, coherent `HOST_CACHED` UMA readback & 4-row `K=256` `Q6_K` packing:** `M=1,2` use planar `Q6KP` screening (69.5% of Q6_K bytes, dedicated `DEVICE_LOCAL` bound buffer); `M=4,8` and sampled `M=2` use single-pass batched `Q6KP_OP_FULL_LOGITS` into coherent `HOST_CACHED` readback storage (`199×` faster CPU logit readback on RADV UMA: `8.30 ms → 41.7 µs` for 2×248K rows); all 80 `8192×256` `Q6_K` Hyper-Connection up-projections pack 4 rows per 32 lanes (`SINGLE_BLOCK = true`, `-16.5%` `kq_dense` at `M=8`); MTP draft LM head uses a 49,152-row Q4_K shortlist (100% lossless target verification).
 - **128-bit RDNA 3.5 GEMVs & Swift-Qwen4 GSQ-RCO quants:** 128-bit `ivec4`/`uvec4` loads in `gemv_q8.comp` and `gemv_kq.comp` (`Q4_K`/`Q5_K`), plus 16 lanes/block + LDS-cached lookup grids for `IQ3_S` and `IQ3_XXS` in `gemv_id_misc.comp`.
 - **Wave32 FP16 WMMA Prefill + Parallel LDS MoE Sort:** `qwen4_mm_wmma`, `qwen4_moe_mm_wmma`, `qwen4_gdn_chunk_wmma` (FP16 state), `qwen4_qsa_fa_wmma`, 22× faster parallel LDS atomic `PF_OP_MOE_SORT_TILES`, and register-cached fused `PF_OP_MOE_SHEXP_COMBINE`.
+- **Shape limits on Vulkan (AMD & Intel):** the MoE kernels address up to 256 routed experts, top-8 and an expert FFN width that is a multiple of 256, so `Qwen3.8-Flash-Next` (512 experts, top-10, `n_ff = 640`) is Apple Metal / CUDA only (`Qwen4Gpu` refuses it at load; `catalog` does not list it for `amd-rdna-apu`). `Qwen4-35B-A3B` (256 experts, top-8, `n_ff = 512`) and Swift-Qwen4 are unaffected.
+- **Concurrent decode slots (`--slots N`, N > 1, Linux Vulkan):** each slot prefills into its own KV/index region and state slot (N slots plus one single-sequence scratch region), and `serve` decodes every active slot in one `M = B` trunk pass (`Q4_RMODE_MULTISLOT`, batched graph, greedy). Sampled and multimodal requests stay on the `c = 1` path, which keeps MTP / DFlash-2 / `BurstEdit` and its region. `step_decode_slots` picks the smallest recorded trunk graph that fits the active rows (`cmd_m1` / `cmd_m2` / `cmd_m4` / `cmd_batch` M=8). Measured on Strix Point (Radeon 890M, `--no-draft`, `--ctx 1024`, 32-token greedy requests, aggregate tok/s, outputs identical to single-request runs): **C=2 `35.4` (`--slots 2`) vs `23.8` (`--slots 1`), C=3 `38.8` vs `23.8`, C=6 `49.9` vs `23.5`**. The gain is sublinear because each token routes to its own experts, so MoE weight traffic (most of the model) still scales with the active rows while shared/dense weights are read once. Per-slot output matched single-request runs across 8 greedy tokens × 3 independent prompts; `reset_seq_slot` + re-prefill reuses a slot cleanly. `--slots 1` (default) is unchanged (history banks + branch/turn anchors).
 
 ---
 
@@ -82,6 +84,55 @@ Measured on **AMD Strix Point (Radeon 880M/890M `gfx1150`, 16 CUs, RADV Vulkan)*
 | **GPU Footprint** | **`19.47 GiB`** (`batch_m=8`, `0 GiB` VRAM PLE) | **`19.47 GiB`** (leaves 75+ GiB on 96–128 GiB Halo) |
 
 See [`docs/superpowers/specs/2026-12-21-strix-rocm-vs-vulkan-and-rdna35-opt.md`](../../docs/superpowers/specs/2026-12-21-strix-rocm-vs-vulkan-and-rdna35-opt.md) for the full Strix `gfx1150` ROCm/HIP & HSA vs. RADV Vulkan kernel/dispatch study and interleaved A/B/B/A results.
+
+---
+
+## Concurrent decode slots (`--slots N`, Linux Vulkan)
+
+`serve --slots N` with `N > 1` runs `N` concurrent greedy sequences on `qwen4exp` without changing the
+`--slots 1` (history-bank) path:
+
+- Each slot owns KV / index-pool / raw-ring region and state slot `s + 1`; region and state slot 0 is
+  the single-sequence scratch used by per-slot prefill and by `c = 1` requests.
+- Prompts prefill one at a time (`prefill_ragged_slots`: prefills into region 0, copies KV / pool / raw
+  to the slot; state lands in the slot directly), then `step_decode_slots` decodes every active slot in
+  one `M = B` trunk pass with the multislot frame (`Q4_RMODE_MULTISLOT`, per-row position and slot) on
+  the smallest recorded trunk graph that fits (`cmd_m1` / `cmd_m2` / `cmd_m4` / `cmd_batch` M=8).
+- Batched rows are greedy and text-only: sampled or multimodal requests stay on the `c = 1` path, which
+  keeps MTP / DFlash-2 / `BurstEdit` and prefix anchors. After any batched pass, the single-sequence
+  bookkeeping is cleared so the next `c = 1` request starts cold rather than restoring stale prefix KV.
+- Memory: `N + 1` KV regions and state slots; `info --slots N` budgets the extra scratch region.
+  `--slots 1` (default) still allocates up to 6 grow-on-demand history banks + 12 recurrent anchors.
+
+Measured on Strix Point (Radeon 890M, `Qwen4-35B-A3B-UD-IQ4_XS`, `--no-draft --ctx 1024`, 32-token
+greedy requests, aggregate tok/s; outputs identical to single-request runs):
+
+| concurrent requests | `--slots 1` | `--slots N` | speedup |
+|---|---:|---:|---:|
+| 2 | 23.8 | **35.4** | 1.49× |
+| 3 | 23.8 | **38.8** | 1.63× |
+| 6 | 23.5 | **49.9** | 2.12× |
+
+The gain is sublinear because each token routes to its own experts: MoE weight traffic (most of the
+model) still scales with the active rows while shared/dense weights are read once. Engine parity test
+(`crates/model/tests/qwen4_multislot.rs`, `LUNATIC_TEST_MODEL=<gguf> cargo test --release --locked
+--features vulkan -p model --test qwen4_multislot -- --ignored --nocapture`) decodes three prompts × 8
+greedy tokens 3-at-a-time and matches single-sequence runs 8/8 per slot, plus `reset_seq_slot` +
+re-prefill and a lone post-reset step.
+
+```bash
+# Serve 4 concurrent greedy slots (capacity for 4 simultaneous requests)
+./target/release/lunatic-local serve models/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf \
+  --host 127.0.0.1 --port 8080 --ctx 4096 --no-draft --slots 4
+
+# Send concurrent requests (each runs as a row of the batched trunk pass)
+for q in "The capital of France is" "List the first three prime numbers:" "2 + 2 ="; do
+  curl -fsS http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+    -d "{\"model\":\"default\",\"temperature\":0,\"max_tokens\":32,\"messages\":[{\"role\":\"user\",\"content\":\"$q\"}]}" &
+done; wait
+```
+
+Design and frame layout: [`docs/superpowers/specs/2026-12-27-qwen4-vulkan-multislot-decode-design.md`](../../docs/superpowers/specs/2026-12-27-qwen4-vulkan-multislot-decode-design.md).
 
 ---
 

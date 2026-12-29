@@ -476,6 +476,12 @@ fn build_hint(
     if model.arch == "qwen4exp" && tp == 4 {
         parts.push("auto 4-way VramSharded PLE".into());
     }
+    if model.arch == "qwen4exp" && tp == 1 && matches!(target_id, "amd-rdna-apu" | "amd-rdna-dgpu") {
+        parts.push("Linux Vulkan --slots N > 1 runs N concurrent greedy decode slots (M=B rows; sampled/multimodal use c=1)".into());
+    }
+    if matches!(model.arch, "qwen35" | "qwen35moe") && tp == 1 && matches!(target_id, "amd-rdna-apu" | "amd-rdna-dgpu") {
+        parts.push("Linux Vulkan --slots N > 1 runs N concurrent greedy decode slots (up to 8 rows; sampled/multimodal use c=1)".into());
+    }
     // Native TP=4 + hybrid PP x TP scaling hints for Qwen4 / Qwen3.8 when 4+ cards are present.
     if model.arch == "qwen4exp" && tp == 2 && n_gpus >= 4 {
         if model.id == "qwen4-35b-a3b" {
@@ -486,8 +492,10 @@ fn build_hint(
         }
     }
     if model.arch == "muse-glimmer" {
-        if model.supports_vision_on(target_id) && tp == 1 {
+        if model.supports_vision_on(target_id) && tp == 1 && !target_id.starts_with("amd-rdna") {
             parts.push("1..64 slots (paged Global KV + batched DFlash-2); lazy CUDA vision (HF/mmproj, 0 MiB idle, +~3.65 GiB on first image); excludes optional DFlash-2 (~1.88 GiB)".into());
+        } else if model.supports_vision_on(target_id) {
+            parts.push("single slot; Vulkan mmproj vision on AMD RDNA Wave32 (50L ViT, ~1.6 GiB Q8_0 resident from startup; trunk stays K-quant GGUF only); excludes optional DFlash-2 (~1.88 GiB)".into());
         } else {
             parts.push("single-slot text only; excludes optional DFlash-2 (~1.88 GiB)".into());
         }
@@ -1762,6 +1770,27 @@ mod tests {
             .iter()
             .find(|e| e.model.id == "nemotron-3.5-transcribe-30b-a4b")
             .expect("Nemotron 3.5 Transcribe 30B must be listed on AMD RDNA APU");
+        assert_eq!(row.quant.name, "IQ4_NL");
+        assert!(row.status.runnable(), "status {:?} est {:.2} GiB", row.status, row.est_mem_per_gpu_gib);
+        host.gpus[0].supports_asr = false;
+        let rows = evaluate_fit(&host, &opts);
+        assert!(!rows.iter().any(|e| e.model.id == "nemotron-3.5-transcribe-30b-a4b"));
+    }
+
+    #[test]
+    fn transcribe_30b_is_runnable_on_intel_arc() {
+        let mut host = mock_mac(32.0, 23.0);
+        host.matched_target_id = Some("intel-arc");
+        host.gpus[0].vendor = GpuVendor::Intel;
+        host.gpus[0].backend = BackendKind::Vulkan;
+        host.gpus[0].name = "Intel(R) Arc(tm) B390 (PTL)".into();
+        host.gpus[0].supports_asr = true;
+        let opts = ProbeOptions { kind: Some(ModelKind::Asr), show_all: true, ..Default::default() };
+        let rows = evaluate_fit(&host, &opts);
+        let row = rows
+            .iter()
+            .find(|e| e.model.id == "nemotron-3.5-transcribe-30b-a4b")
+            .expect("Nemotron 3.5 Transcribe 30B must be listed on Intel Arc");
         assert_eq!(row.quant.name, "IQ4_NL");
         assert!(row.status.runnable(), "status {:?} est {:.2} GiB", row.status, row.est_mem_per_gpu_gib);
         host.gpus[0].supports_asr = false;
@@ -3122,5 +3151,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mac_cat["hardware"][0]["models"]["llm"][0]["vision"], false);
+        // Vulkan mmproj vision is Wave32 WMMA (AMD RDNA) only; Intel XMX Glimmer stays text-only.
+        for (target, vision) in [("amd-rdna-apu", true), ("amd-rdna-dgpu", true), ("intel-arc", false)] {
+            let cat: Value = serde_json::from_str(&crate::catalog::render_catalog(&crate::catalog::CatalogFilter {
+                hardware: Some(target.into()),
+                kind: Some(ModelKind::Llm),
+                model: Some("muse-glimmer-1.5-30b".into()),
+                all_quants: false,
+                json: true,
+            })
+            .unwrap())
+            .unwrap();
+            assert_eq!(cat["hardware"][0]["models"]["llm"][0]["vision"], vision, "{target}");
+        }
     }
 }

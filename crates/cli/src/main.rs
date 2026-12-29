@@ -35,7 +35,7 @@ fn usage() -> ! {
   lunatic-local catalog [--hardware <id>] [--type llm|asr|tts] [--model <name>] [--all-quants] [--json]
   lunatic-local serve <model.gguf | ckpt_dir> [--host <ip>] [--port N] [--ctx N] [--slots N] [--reasoning-effort <level>] ...
   lunatic-local transcribe <asr_model_dir> <audio.wav> [--lang en|auto] [--task transcribe|translate] [--mode verbatim|clean] [--quant q4_1|...] [--device N|cpu]
-  lunatic-local transcribe <asr_model_dir> --diarizer <diar_dir> [--speaker-model <spk_dir>] <audio> [--response-format text|verbose_json|diarized_json]
+  lunatic-local transcribe <asr_model_dir> --diarizer <diar_dir> [--min-speaker-s 5] [--speaker-model <spk_dir>] <audio> [--response-format text|verbose_json|diarized_json]
   lunatic-local diarize <diar_dir> <audio> [--format rttm|json] [--threshold 0.5] [--min-speaker-s 5] [--probs-out file.npy] [--speaker-model <spk_dir> --accept-threshold <F> --margin <F> --min-speech-ms <MS> --candidates <file.json> --identify-speakers] [--return-speaker-embeddings]
   lunatic-local embed-voice <spk_dir> <audio> [--vad-model <path>] [--json]
   lunatic-local identify-voice <spk_dir> <audio> --candidates <file.json> [--threshold <F>] [--margin <F>] [--min-speech-ms <MS>] [--vad-model <path>] [--json]
@@ -295,6 +295,31 @@ fn main() -> Result<()> {
         Some("info") => {
             let model = Path::new(positional.get(1).context("model path required")?);
             if model.is_dir() {
+                #[cfg(feature = "cuda")]
+                if model.join("neutrino-2-mac.weights").is_file() {
+                    let ctx = flag("--ctx", 2048) as usize;
+                    let tp = flag("--tp", 1) as u32;
+                    anyhow::ensure!(flag("--slots", 1) == 1, "Neutrino-2 requires one slot");
+                    anyhow::ensure!(tp == 1 || tp == 2, "Neutrino-2 CUDA supports --tp 1 or --tp 2 (got --tp {tp})");
+                    anyhow::ensure!((1..=131_072).contains(&ctx), "invalid Neutrino-2 context {ctx}");
+                    let draft = if !no_draft && flag_opt("--n-draft") != Some(0) {
+                        if let Some(path) = flag_str("--draft") {
+                            anyhow::ensure!(Path::new(&path).is_file(), "Neutrino-2 draft file not found: {path}");
+                            true
+                        } else {
+                            model.join(model::neutrino::DRAFT_FILE).is_file()
+                        }
+                    } else {
+                        false
+                    };
+                    let est = model::neutrino::host::working_set_cuda(ctx, draft, tp)?;
+                    let mode = if draft { "EAGLE3" } else { "plain" };
+                    let directory = model::neutrino::open(&model.join("neutrino-2-mac.weights"))?;
+                    println!("Neutrino-2 CUDA (Powered by Neutrino, Fermion Research)");
+                    println!("FV51MAC1, {} tensors, {mode}, FP16 KV, TP={tp}, {ctx} context", directory.len());
+                    println!("Estimated VRAM per GPU (upper bound incl. scratch): {} MiB", est >> 20);
+                    return Ok(());
+                }
                 #[cfg(all(target_os = "macos", feature = "vulkan"))]
                 if model.join("neutrino-2-mac.weights").is_file() {
                     let ctx = flag("--ctx", 32_768) as usize;
@@ -362,7 +387,13 @@ fn main() -> Result<()> {
                     #[cfg(all(target_os = "macos", feature = "vulkan"))]
                     anyhow::ensure!(tp == 1, "native NemoChonk Metal is single-GPU only (TP=1)");
                     #[allow(unused_variables)]
-                    let chunk = flag_opt("--chunk").map(|c| c as usize).unwrap_or(512);
+                    let chunk = flag_opt("--chunk").map(|c| c as usize).unwrap_or(
+                        if cfg!(all(target_os = "macos", feature = "vulkan")) {
+                            model::nemochonk_config::default_metal_chunk(false)
+                        } else {
+                            512
+                        },
+                    );
                     let mut heap_gib = lunatic_local::budget::LIMIT_GIB;
                     #[cfg(feature = "cuda")]
                     {
@@ -660,6 +691,11 @@ fn main() -> Result<()> {
                 ctx, slots, tp, b.weights_gib, b.kv_gib, b.state_gib, b.fixed_gib, b.total_gib, b.limit_gib
             );
             if arch == "qwen4exp" && g.meta.get_u32_array("qwen4exp.ple.layers").is_some_and(|v| !v.is_empty()) {
+                if !is_cuda && matches!(std::env::var("LUNATIC_PLE_MODE").ok().as_deref(), Some("gpu" | "vram" | "1")) {
+                    eprintln!(
+                        "warning: --ple-gpu is CUDA-only; this backend keeps the Qwen4 PLE table in host memory and refuses the flag"
+                    );
+                }
                 let ple_note = if b.ple_vram_gib > 0.0 && tp >= 2 {
                     format!("VramSharded across {tp} GPUs, {:.2} GiB/card included in weights", b.ple_vram_gib)
                 } else if b.ple_vram_gib > 0.0 {
@@ -961,8 +997,12 @@ fn main() -> Result<()> {
                 .or_else(|| std::env::var("LUNATIC_SLOTS").ok().and_then(|s| s.parse::<u64>().ok()))
                 .unwrap_or(1);
             if model_path.join("neutrino-2-mac.weights").is_file() {
-                anyhow::ensure!(cfg!(all(target_os = "macos", feature = "vulkan")),
-                    "Neutrino-2 Mac weights require the Metal backend");
+                let cuda_ok = cfg!(feature = "cuda");
+                let metal_ok = cfg!(all(target_os = "macos", feature = "vulkan"));
+                anyhow::ensure!(
+                    cuda_ok || metal_ok,
+                    "Neutrino-2 weights require the CUDA or Metal backend"
+                );
                 anyhow::ensure!(slots_cli == 1 && !kv_fp8 && !kv_q8 && !kv_bf16 && !bf16,
                     "Neutrino-2 supports one slot and FP16 KV");
                 anyhow::ensure!(
@@ -971,6 +1011,16 @@ fn main() -> Result<()> {
                 );
                 anyhow::ensure!(n_draft_opt.unwrap_or(0) == 0 || no_draft,
                     "Neutrino-2 chooses draft length automatically. Use --draft FILE or --no-draft");
+                if cuda_ok && !metal_ok {
+                    anyhow::ensure!(
+                        tp == 1 || tp == 2,
+                        "Neutrino-2 CUDA supports --tp 1 or --tp 2 (got --tp {tp})"
+                    );
+                } else if metal_ok && !cuda_ok {
+                    anyhow::ensure!(tp == 1, "Neutrino-2 Metal supports one GPU (got --tp {tp})");
+                } else if cuda_ok {
+                    anyhow::ensure!(tp == 1 || tp == 2, "Neutrino-2 supports --tp 1 or --tp 2 (got --tp {tp})");
+                }
             }
             serve::http::watch_proxy_parent()?;
             let mut engine = {
@@ -1037,7 +1087,7 @@ fn main() -> Result<()> {
                                             model::nemochonk::estimate_gguf_non_weight_reserve(
                                                 &c,
                                                 ctx as usize,
-                                                chunk.unwrap_or(512),
+                                                chunk.unwrap_or(model::nemochonk_config::default_metal_chunk(true)),
                                                 !kv_bf16,
                                                 true,
                                             )
@@ -1107,6 +1157,7 @@ fn main() -> Result<()> {
             let vad_opts = lunatic_local::asr::parse_vad_options(&args)?;
             let whisper_filter = lunatic_local::asr::parse_whisper_filter_options(&args)?;
             let diarizer_dir = flag_str("--diarizer");
+            let min_speaker_s = flag_str("--min-speaker-s");
             let response_format = flag_str("--response-format");
             let speaker_model_dir = flag_str("--speaker-model");
             let identify_speakers = args.iter().any(|a| a == "--identify-speakers");
@@ -1123,6 +1174,7 @@ fn main() -> Result<()> {
                 || candidates_path.is_some()
                 || has_overrides;
             let model_info = lunatic_asr::inspect_model(model_dir)?;
+            let mut diar_opts = lunatic_asr::DiarOptions::default();
             if let Some(d) = &diarizer_dir {
                 check_diarizer(model_dir, model_info.as_ref(), Path::new(d), device.as_deref());
                 let refusal = if stdin_jsonl {
@@ -1137,6 +1189,18 @@ fn main() -> Result<()> {
                     eprintln!("{msg}");
                     std::process::exit(2);
                 }
+                if let Some(v) = min_speaker_s.as_deref() {
+                    match lunatic_local::asr_http::parse_min_speaker_s(v) {
+                        Ok(s) => diar_opts.min_speaker_s = s,
+                        Err(e) => {
+                            eprintln!("{}", e.replacen("min_speaker_s", "--min-speaker-s", 1));
+                            std::process::exit(2);
+                        }
+                    }
+                }
+            } else if min_speaker_s.is_some() {
+                eprintln!("--min-speaker-s needs --diarizer");
+                std::process::exit(2);
             } else if let Some(f) = response_format.as_deref().filter(|f| *f != "text") {
                 eprintln!("--response-format {f} needs --diarizer");
                 std::process::exit(2);
@@ -1240,7 +1304,7 @@ fn main() -> Result<()> {
                 );
                 if diarizer_dir.is_some() {
                     // Diarise the same decoded PCM the ASR engine transcribed.
-                    let r = lunatic_local::asr_http::run_diar(&mut diar, &pcm)?;
+                    let r = lunatic_local::asr_http::run_diar(&mut diar, &pcm, &diar_opts)?;
                     eprintln!("{}", lunatic_local::diar::timing_line(&r));
                     let l = lunatic_local::diar_format::label_words(&text, &tm, &r);
                     let attr = match &voice {

@@ -7,7 +7,8 @@ const OWNED: &[&str] = &[
     "qwen4_gdn_chunk", "qwen4_gdn_chunk_wmma", "qwen4_qsa_fa", "qwen4_qsa_fa_wmma", "qwen4_qsa_fa_sparse", "qwen4_qsa_dec_xmx", "qwen4_qsa_idx", "qwen4_pf_ops",
     "flint_ops", "flint_attn", "flint_attn_wmma", "glimmer_ops", "vit_ops", "vit_fa_xmx", "q6kp_screen",
     "nemotron_decision_ops", "nemotron_decision_attn",
-    "nemotron_h_ops", "nemotron_h_attn", "nemotron_h_moe_mm", "nemotron_h_ssd_chunk",
+    "nemotron_h_ops", "nemotron_h_attn", "nemotron_h_moe_mm", "nemotron_h_ssd_chunk", "pee_mm_generic",
+    "voice_id_ops", "voice_id_fbank",
 ];
 
 // Shaders with a native `.metal` port: the `LUNATIC_*_NATIVE=0` fallback blob
@@ -28,7 +29,7 @@ fn main() {
 
     let tables = std::fs::read_to_string(vk_shaders.join("gemv_tables.inc"))
         .expect("gemv_tables.inc");
-    for shader in OWNED.iter().copied().chain(["glimmer", "glimmer_verify", "asr_attn_xmx", "diar_attn_wmma", "pee_attn_d128", "nemotron_pee_ops", "cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "nemotron3_diar_ops", "vit_rope_wmma", "dflash35", "qwen4_qsa_dec_wave32", "hunyuan_attn", "tts_ops", "tts_conv", "tts_sampler", "voice_id_ops"]) {
+    for shader in OWNED.iter().copied().chain(["glimmer", "glimmer_verify", "asr_attn_xmx", "diar_attn_wmma", "pee_attn_d128", "nemotron_pee_ops", "cohere_asr_ops", "nemotron_asr_ops", "whisper_ops", "nemotron3_diar_ops", "vit_rope_wmma", "dflash35", "qwen4_qsa_dec_wave32", "hunyuan_attn", "tts_ops", "tts_conv", "tts_sampler"]) {
         println!("cargo:rerun-if-changed={}", vk_shaders.join(format!("{shader}.comp")).display());
         let src = std::fs::read_to_string(vk_shaders.join(format!("{shader}.comp")))
             .expect("shader source");
@@ -66,6 +67,7 @@ fn main() {
         ("qwen4_qsa_fa_wmma", "gather", &["-DGATHER=1"]),
         ("qwen4_qsa_fa_wmma", "int8", &["-DINT8_QK=1"]),
         ("qwen4_qsa_fa_wmma", "gather_int8", &["-DGATHER=1", "-DINT8_QK=1"]),
+        ("pee_attn_d128", "wmma", &["-DRDNA3_WMMA=1"]),
     ] {
         let tmp = format!("{out}/{shader}_combined.comp");
         let ok = Command::new("glslc")
@@ -106,23 +108,33 @@ fn main() {
         }
         dory_variants.push((format!("op15_w{wf}"), vec![format!("-DOP=15"), format!("-DWFMT={wf}")]));
     }
-    // OP 13 on GPUs with `GL_KHR_cooperative_matrix` (RDNA 3 / 3.5 WMMA): 16x16x16 f16 fragments
-    // (BN=8 pads to a single 16-col B tile so BurstEdit M<=8 verify also uses WMMA).
+    // OP 13 on GPUs with `GL_KHR_cooperative_matrix`:
+    // - RDNA 3 / 3.5 WMMA (`-DDORY2_WMMA=1`): 16x16x16 f16 fragments over 32-lane subgroups
+    //   (`W_TRANS=0 && BN=8` compiles the 32-lane streaming K-major batched GEMV, shared by Intel).
+    // - Intel Xe2 / Xe3 XMX (`-DDORY2_XMX=1`): 8x16x16 f16 fragments over 16-lane subgroups.
     for wf in [0, 1, 2] {
         for t in [0, 1] {
             for bn in [8, 16, 32, 64] {
                 let mut fl = vec![format!("-DOP=13"), format!("-DWFMT={wf}"), format!("-DW_TRANS={t}"), format!("-DSPEC_BN={bn}"), "-DDORY2_WMMA=1".to_string()];
                 if t == 0 && bn == 8 { fl.push("-DSPEC_WG=256".to_string()); }
                 dory_variants.push((format!("op13_w{wf}_t{t}_bn{bn}_wmma"), fl));
+                if !(t == 0 && bn == 8) {
+                    dory_variants.push((
+                        format!("op13_w{wf}_t{t}_bn{bn}_xmx"),
+                        vec![format!("-DOP=13"), format!("-DWFMT={wf}"), format!("-DW_TRANS={t}"), format!("-DSPEC_BN={bn}"), "-DDORY2_XMX=1".to_string()],
+                    ));
+                }
             }
-            dory_variants.push((
-                format!("op13_w{wf}_t{t}_bn128_wmma"),
-                vec![
-                    "-DOP=13".to_string(), format!("-DWFMT={wf}"), format!("-DW_TRANS={t}"),
-                    "-DSPEC_BM=64".to_string(), "-DSPEC_BN=128".to_string(), "-DSPEC_WG=256".to_string(),
-                    "-DDORY2_WMMA=1".to_string(),
-                ],
-            ));
+            for (suf, def) in [("wmma", "-DDORY2_WMMA=1"), ("xmx", "-DDORY2_XMX=1")] {
+                dory_variants.push((
+                    format!("op13_w{wf}_t{t}_bn128_{suf}"),
+                    vec![
+                        "-DOP=13".to_string(), format!("-DWFMT={wf}"), format!("-DW_TRANS={t}"),
+                        "-DSPEC_BM=64".to_string(), "-DSPEC_BN=128".to_string(), "-DSPEC_WG=256".to_string(),
+                        def.to_string(),
+                    ],
+                ));
+            }
             if t == 0 {
                 for bn in [8, 16, 32, 64] {
                     let mut fl = vec![
@@ -131,15 +143,26 @@ fn main() {
                     ];
                     if bn == 8 { fl.push("-DSPEC_WG=256".to_string()); }
                     dory_variants.push((format!("op13_w{wf}_t0_bn{bn}_s1_wmma"), fl));
+                    if bn != 8 {
+                        dory_variants.push((
+                            format!("op13_w{wf}_t0_bn{bn}_s1_xmx"),
+                            vec![
+                                "-DOP=13".to_string(), format!("-DWFMT={wf}"), "-DW_TRANS=0".to_string(),
+                                format!("-DSPEC_BN={bn}"), "-DSINGLE_MAT=1".to_string(), "-DDORY2_XMX=1".to_string(),
+                            ],
+                        ));
+                    }
                 }
-                dory_variants.push((
-                    format!("op13_w{wf}_t0_bn128_s1_wmma"),
-                    vec![
-                        "-DOP=13".to_string(), format!("-DWFMT={wf}"), "-DW_TRANS=0".to_string(),
-                        "-DSPEC_BM=64".to_string(), "-DSPEC_BN=128".to_string(), "-DSPEC_WG=256".to_string(),
-                        "-DSINGLE_MAT=1".to_string(), "-DDORY2_WMMA=1".to_string(),
-                    ],
-                ));
+                for (suf, def) in [("wmma", "-DDORY2_WMMA=1"), ("xmx", "-DDORY2_XMX=1")] {
+                    dory_variants.push((
+                        format!("op13_w{wf}_t0_bn128_s1_{suf}"),
+                        vec![
+                            "-DOP=13".to_string(), format!("-DWFMT={wf}"), "-DW_TRANS=0".to_string(),
+                            "-DSPEC_BM=64".to_string(), "-DSPEC_BN=128".to_string(), "-DSPEC_WG=256".to_string(),
+                            "-DSINGLE_MAT=1".to_string(), def.to_string(),
+                        ],
+                    ));
+                }
             }
         }
     }
@@ -258,11 +281,24 @@ fn main() {
         }
     }
     // Stub AMD RDNA 3.5 Wave32 (`_wmma`) variants referenced by `kernels::qwen4` / `kernels::nemotron_h` (`use_w32` is false on Metal).
-    for w in ["qwen4_mm_wmma", "qwen4_moe_mm_wmma", "nemotron_h_moe_mm_wmma"] {
+    for w in ["qwen4_mm_wmma", "qwen4_moe_mm_wmma", "nemotron_h_moe_mm_wmma", "pee_attn_d128_wmma"] {
         let p = format!("{out}/{w}.spv");
         if !std::path::Path::new(&p).exists() {
             std::fs::write(&p, pack_stub_metal()).unwrap_or_else(|e| panic!("write {w}.spv: {e}"));
         }
+    }
+    // `pee_attn_d128` has an RDNA (`RDNA3_WMMA`) and a generic GLSL branch; Metal loads the
+    // native blob, so parse-check both branches here. The validator has no include handler, so
+    // inline `asr_common.glsl` (which has no includes of its own).
+    {
+        let common = std::fs::read_to_string(vk_shaders.join("asr_common.glsl"))
+            .expect("asr_common.glsl");
+        let src = std::fs::read_to_string(vk_shaders.join("pee_attn_d128.comp"))
+            .expect("pee_attn_d128.comp")
+            .replace("#include \"asr_common.glsl\"", &common);
+        println!("cargo:rerun-if-changed={}", vk_shaders.join("pee_attn_d128.comp").display());
+        validate_vulkan_glsl_defines("pee_attn_d128", &src, &[]);
+        validate_vulkan_glsl_defines("pee_attn_d128_wmma", &src, &[("RDNA3_WMMA", Some("1"))]);
     }
     // Native Metal ASR shaders built separately from OWNED.
     for mshader in [

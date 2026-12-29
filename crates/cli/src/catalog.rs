@@ -237,6 +237,15 @@ const APPLE_ONLY_HW: &[&str] = &["apple-silicon"];
 // zero-`cuBLAS` CUDA engine on NVIDIA DGX Spark `GB10` (`sm_121a`) and RTX 3090 (`sm_86`).
 // The NVFP4 HF directory loads only on the CUDA engine (`DORY2_CUDA_HW`).
 const DORY2_CUDA_HW: &[&str] = &["nvidia-dgx-spark", "nvidia-ampere"];
+// Neutrino-2 FV51: Apple Silicon Metal and the zero-NCCL CUDA engine on NVIDIA RTX 3090 (`sm_86`,
+// `TP = 1|2`) plus the Blackwell/DGX Spark targets (`sm_120a` / `sm_121a`).
+const NEUTRINO_HW: &[&str] = &[
+    "apple-silicon",
+    "nvidia-ampere",
+    "nvidia-blackwell",
+    "nvidia-dgx-spark",
+    "nvidia-n1x",
+];
 const DORY2_HW: &[&str] = &["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc", "nvidia-dgx-spark", "nvidia-ampere"];
 
 // NemoChonk GGUF (+ resident `.qsc` sidecar): Apple Silicon Metal and zero-cuBLAS CUDA
@@ -259,6 +268,9 @@ const NEMO_CONSOLIDATED_HW: &[&str] = &[
     "nvidia-ampere",
 ];
 
+// Muse Glimmer `mmproj` vision on Vulkan needs the Wave32 WMMA windowed-attention kernel.
+const GLIMMER_VISION_VK_HW: &[&str] = &["amd-rdna-apu", "amd-rdna-dgpu"];
+
 const DIAR_HW: &[&str] = &["apple-silicon", "amd-rdna-apu", "amd-rdna-dgpu", "intel-arc", "nvidia-blackwell", "nvidia-ampere", "nvidia-dgx-spark", "nvidia-n1x"];
 
 // Qwen3-TTS-12Hz: Apple Silicon Metal on macOS, 32-lane Vulkan (AMD RDNA Wave32 and Intel Arc
@@ -275,7 +287,8 @@ const TTS_HW: &[&str] = &[
 ];
 
 // Nemotron 3.5 Transcribe 30B-A4B: zero-cuBLAS CUDA (IQ4_NL / NVFP4 GGUF), Apple Silicon Metal
-// (32+ GiB UMA), and Linux Vulkan AMD RDNA 3/3.5 Wave32 WMMA (F16 PEE encoder + IQ4_NL LLM GGUF).
+// (32+ GiB UMA), and Linux Vulkan Intel Arc XMX (8x16x16) / AMD RDNA 3/3.5 Wave32 WMMA
+// (F16 PEE encoder + IQ4_NL LLM GGUF).
 const TRANSCRIBE_30B_HW: &[&str] = &[
     "apple-silicon",
     "nvidia-blackwell",
@@ -284,6 +297,7 @@ const TRANSCRIBE_30B_HW: &[&str] = &[
     "nvidia-ampere",
     "amd-rdna-apu",
     "amd-rdna-dgpu",
+    "intel-arc",
 ];
 
 const CUDA_HW: &[&str] = &[
@@ -430,8 +444,10 @@ impl ModelSpec {
     }
 
     /// True when multimodal vision input is supported for `self` on hardware target `hw_id`.
+    /// Muse Glimmer: CUDA `TP=1` (lazy) or the Vulkan `mmproj` ViT on AMD RDNA Wave32 WMMA.
     pub fn supports_vision_on(&self, hw_id: &str) -> bool {
-        self.supports_vision || (self.arch == "muse-glimmer" && CUDA_HW.contains(&hw_id))
+        self.supports_vision
+            || (self.arch == "muse-glimmer" && (CUDA_HW.contains(&hw_id) || GLIMMER_VISION_VK_HW.contains(&hw_id)))
     }
 
     /// True when `serve --slots 2..` batches `self` on hardware target `hw_id` at TP degree `tp`:
@@ -478,7 +494,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.08,
         supports_vision: true,
         supports_tp: true,
-        features: "vision, DFlash2, mmap PLE",
+        features: "vision, DFlash2, mmap PLE, Linux Vulkan --slots N concurrent greedy decode (M=B rows; sampled/multimodal use c=1)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -623,7 +639,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.08,
         supports_vision: true,
         supports_tp: true,
-        features: "vision, HF/GGUF NVFP4, inline MoE MTP + DFlash-2, T>=0 speculative sampling, BurstEdit, CUDA TP=1 --slots 1..64 (single slot on Metal/Vulkan/TP=2)",
+        features: "vision, HF/GGUF NVFP4, inline MoE MTP + DFlash-2, T>=0 speculative sampling, BurstEdit, CUDA TP=1 --slots 1..64 (Linux Vulkan --slots N>1 concurrent greedy decode, up to 8 rows; single slot on Metal/TP=2)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -687,7 +703,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.08,
         supports_vision: true,
         supports_tp: true,
-        features: "vision, HF/GGUF NVFP4, inline/external MTP, DFlash (B=16), T>=0 speculative sampling, BurstEdit, CUDA TP=1 --slots 1..64 (single slot on Metal/Vulkan/TP=2)",
+        features: "vision, HF/GGUF NVFP4, inline/external MTP, DFlash (B=16), T>=0 speculative sampling, BurstEdit, CUDA TP=1 --slots 1..64 (Linux Vulkan --slots N>1 concurrent greedy decode, up to 8 rows; single slot on Metal/TP=2)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -759,7 +775,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.08,
         supports_vision: true,
         supports_tp: true,
-        features: "vision, hybrid GDN + full attention, DFlash-2 + external MTP, CUDA TP=1 --slots 1..64 (single slot on Metal/Vulkan/TP=2)",
+        features: "vision, hybrid GDN + full attention, DFlash-2 + external MTP, CUDA TP=1 --slots 1..64 (Linux Vulkan --slots N>1 concurrent greedy decode, up to 8 rows; single slot on Metal/TP=2)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -831,7 +847,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.10,
         supports_vision: true,
         supports_tp: false,
-        features: "vision, fast single-GPU / laptop UMA, NVFP4 + DFlash (B=16), CUDA TP=1 --slots 1..64 (single slot on Metal/Vulkan)",
+        features: "vision, fast single-GPU / laptop UMA, NVFP4 + DFlash (B=16), CUDA TP=1 --slots 1..64 (Linux Vulkan --slots N>1 concurrent greedy decode, up to 8 rows; single slot on Metal)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -887,7 +903,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.12,
         supports_vision: true,
         supports_tp: false,
-        features: "vision, DFlash + Weaver tree, NVFP4 + external MTP, CUDA TP=1 --slots 1..64 (single slot on Metal/Vulkan)",
+        features: "vision, DFlash + Weaver tree, NVFP4 + external MTP, CUDA TP=1 --slots 1..64 (Linux Vulkan --slots N>1 concurrent greedy decode, up to 8 rows; single slot on Metal)",
         quants: &[
             QuantEntry {
                 name: "NVFP4",
@@ -1212,7 +1228,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 0.15,
         supports_vision: false,
         supports_tp: false,
-        features: "1-4 loops per request (num_loops), per_loop KV cache, thinking + tool calls, single slot; Apple Silicon Metal, 32-lane Vulkan (AMD RDNA 3/3.5 WMMA, Intel Arc Xe2/Xe3 with the scalar prefill GEMM) & CUDA (sm_86 RTX 3090, sm_121a) NVFP4/Q8/BF16 QscLinear, no BurstEdit on CUDA, no last_loop",
+        features: "1-4 loops per request (num_loops), per_loop KV cache, thinking + tool calls, single slot; Apple Silicon Metal, Vulkan (AMD RDNA 3/3.5 16x16x16 WMMA, Intel Arc Xe2/Xe3 8x16x16 XMX) & CUDA (sm_86 RTX 3090, sm_121a) NVFP4/Q8/BF16 QscLinear, no BurstEdit on CUDA, no last_loop",
         quants: &[
             QuantEntry {
                 name: "BF16",
@@ -1220,7 +1236,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: false,
                 min_tp: 1,
                 hardware_ids: DORY2_HW,
-                notes: "NVIDIA GGUF as published (8.2 GB file); Tested on Apple M4 Max, macOS 26; AMD Radeon 890M (RDNA 3.5 Vulkan, 576/576 llama.cpp parity); Intel Arc B390 (Vulkan, 48/48 steps at every loop count, 12.7-13.2 tok/s decode at K=2); CUDA engine verified on NVIDIA GB10 (sm_121a) and RTX 3090 (sm_86), 288/288 llama.cpp parity on both.",
+                notes: "NVIDIA GGUF as published (8.2 GB file); Tested on Apple M4 Max, macOS 26; AMD Radeon 890M (RDNA 3.5 Vulkan, 576/576 llama.cpp parity); Intel Arc B390 (Xe3 XMX Vulkan, 576/576 llama.cpp parity, 837 tok/s prefill & 13.3 tok/s decode at K=2); CUDA engine verified on NVIDIA GB10 (sm_121a) and RTX 3090 (sm_86), 288/288 llama.cpp parity on both.",
             },
             QuantEntry {
                 name: "NVFP4 (mixed)",
@@ -1245,17 +1261,17 @@ pub const MODELS: &[ModelSpec] = &[
         kv_bytes_per_tok: 32_768.0,
         state_bytes_per_slot: 0.0,
         fixed_gib: 2.23,
-        replicated_weight_frac: 1.0,
+        replicated_weight_frac: 0.15,
         supports_vision: false,
-        supports_tp: false,
-        features: "text only, one slot, FP16 KV, optional EAGLE3 draft, one Metal GPU",
+        supports_tp: true,
+        features: "text only, one slot, FP16 KV, optional EAGLE3 draft, CUDA TP=1|2 (sm_86/sm_120a/sm_121a) or one Metal GPU",
         quants: &[QuantEntry {
             name: "FV51",
             weights_gib: 5.695,
             recommended: true,
             min_tp: 1,
-            hardware_ids: APPLE_ONLY_HW,
-            notes: "Fermion-2 Mac checkpoint directory (4.8 GB); expanded codes need 24 GB+, fused decode 16 GB.",
+            hardware_ids: NEUTRINO_HW,
+            notes: "Fermion-2 checkpoint directory (4.8 GB); CUDA TP=1|2 (expert-parallel + head-sharded attention), fused decode 16 GB+, Metal 16 GB+.",
         }],
     },
     ModelSpec {
@@ -1510,7 +1526,7 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "40-language ASR + speech translation, 1-hour audio; zero-cuBLAS CUDA, Apple Silicon Metal (32+ GiB UMA), and AMD RDNA 3/3.5 Vulkan WMMA (F16 PEE encoder + LLM GGUF)",
+        features: "40-language ASR + speech translation, 1-hour audio; zero-cuBLAS CUDA, Apple Silicon Metal (32+ GiB UMA), and Intel Arc XMX / AMD RDNA 3/3.5 Vulkan (F16 PEE encoder + LLM GGUF)",
         quants: &[
             QuantEntry {
                 name: "IQ4_NL",
@@ -1518,7 +1534,7 @@ pub const MODELS: &[ModelSpec] = &[
                 recommended: true,
                 min_tp: 1,
                 hardware_ids: TRANSCRIBE_30B_HW,
-                notes: "fits single 24 GiB RTX 3090 (19.8 GiB total w/ F16 PEE), 32+ GiB Apple Silicon Macs, and AMD RDNA iGPUs/dGPUs with Vulkan",
+                notes: "fits single 24 GiB RTX 3090 (19.8 GiB total w/ F16 PEE), 32+ GiB Apple Silicon Macs, and Intel Arc XMX / AMD RDNA iGPUs/dGPUs with Vulkan",
             },
             QuantEntry {
                 name: "NVFP4",
@@ -1565,14 +1581,14 @@ pub const MODELS: &[ModelSpec] = &[
         replicated_weight_frac: 1.0,
         supports_vision: false,
         supports_tp: false,
-        features: "speaker embeddings and stateless voiceprint identification only, does not transcribe: 80-bin fbank + ECAPA-TDNN (embed-voice, identify-voice, serve <spk_dir>, --speaker-model) on Linux Vulkan (AMD RDNA / Intel Xe) and NVIDIA CUDA, pure CPU elsewhere",
+        features: "speaker embeddings and stateless voiceprint identification only, does not transcribe: 80-bin fbank + ECAPA-TDNN (embed-voice, identify-voice, serve <spk_dir>, --speaker-model) on Apple Silicon Metal, Linux Vulkan (AMD RDNA / Intel Xe) and NVIDIA CUDA, pure CPU elsewhere",
         quants: &[QuantEntry {
             name: "f16",
             weights_gib: 0.085,
             recommended: true,
             min_tp: 1,
             hardware_ids: ALL_HW_PLUS_CPU,
-            notes: "speaker embedder only, use with embed-voice / identify-voice / serve <spk_dir> or --speaker-model; Vulkan (AMD RDNA / Intel Xe) on Linux, CUDA on NVIDIA, pure CPU everywhere else",
+            notes: "speaker embedder only, use with embed-voice / identify-voice / serve <spk_dir> or --speaker-model; Metal on Apple Silicon, Vulkan (AMD RDNA / Intel Xe) on Linux, CUDA on NVIDIA, pure CPU everywhere else",
         }],
     },
     ModelSpec {
@@ -2024,7 +2040,7 @@ mod tests {
         assert!(m.quants[0].notes.contains("Tested on Apple M4 Max, macOS 26"));
         assert!(m.quants[0].notes.contains("AMD Radeon 890M (RDNA 3.5 Vulkan"));
         assert!(m.quants[0].notes.contains("RTX 3090 (sm_86), 288/288 llama.cpp parity on both."));
-        assert!(m.quants[0].notes.contains("Intel Arc B390 (Vulkan, 48/48 steps at every loop count"), "notes: {}", m.quants[0].notes);
+        assert!(m.quants[0].notes.contains("Intel Arc B390 (Xe3 XMX Vulkan, 576/576 llama.cpp parity"), "notes: {}", m.quants[0].notes);
         assert_eq!(m.quants.len(), 2);
         assert_eq!(m.quants[0].name, "BF16");
         assert!(!m.quants[0].recommended);
@@ -2133,8 +2149,7 @@ mod tests {
                 }
                 continue;
             }
-            let has_30b = CUDA_HW.contains(&hw.id)
-                || matches!(hw.id, "apple-silicon" | "amd-rdna-apu" | "amd-rdna-dgpu");
+            let has_30b = TRANSCRIBE_30B_HW.contains(&hw.id);
             let expected = if has_30b { 6 } else { 5 }
                 + usize::from(DIAR_HW.contains(&hw.id))
                 + 1;

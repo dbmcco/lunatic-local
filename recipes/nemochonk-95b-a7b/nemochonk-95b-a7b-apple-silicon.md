@@ -24,7 +24,7 @@ DEVELOPER_DIR=/Library/Developer/CommandLineTools MACOSX_DEPLOYMENT_TARGET=15.0 
 
 `lunatic-local` runs standard `nemochonk` GGUF quantizations across all 24 `.qsc` formats (including `MXFP4`, `DMix-IQ2_XXS`, `DMix-Q2_K`, `UD-Q2_K_XL`, `UD-IQ3_XXS`, `Q4_K_XL`, `Q8_K_XL`):
 - **16–36 GiB Macs (automatic Shortcut-MoE NVMe streaming):** `lunatic-local` automatically builds a compact trunk-only `<model>.moe.qsc` (`~2.8–4.3 GiB`), keeps `token_embd.weight` (`262,144 × 3,072`) demand-paged on host (`0 GiB` wired GPU VRAM), wires the rest of the Metal working set as a GPU `ExpertSlotPool` seeded from `<model>.moe.prof`, and overlaps `[Ready Hit Experts + GDP/DSA Mixer + Shared Expert]` with async `F_NOCACHE` NVMe expert reads (`0` OS swapouts).
-- **48–128+ GiB Macs (automatic full-resident `.qsc` + optional `mtp-*.gguf`):** When the full GGUF fits the Metal working set (`30.7G-DMix-Q2_K` on 48 GiB Macs, `41.4G-DMix-Q3_K_S` / `UD-IQ3_XXS` on 64 GiB Macs, `MXFP4.gguf` / `UD-Q4_K_XL` on 96+ GiB Macs), `lunatic-local` zero-copy imports all experts from `<model>.qsc`, enables full Metal 4 `RecordedCmd` replay, and auto-discovers inline or sibling `mtp-*.gguf` depth-3 speculative decoding.
+- **48–128+ GiB Macs (automatic full-resident `.qsc` + optional `mtp-*.gguf`):** When the full GGUF fits the Metal working set (`30.7G-DMix-Q2_K` on 48 GiB Macs, `41.4G-DMix-Q3_K_S` / `UD-IQ3_XXS` on 64 GiB Macs, `MXFP4.gguf` / `UD-Q4_K_XL` on 96+ GiB Macs), `lunatic-local` zero-copy imports all experts from `<model>.qsc`, enables full Metal 4 `RecordedCmd` replay, defaults to **`--chunk 1024`** (the Metal ceiling, ~18–21% faster prefill than `512` while NVMe streaming keeps `512`), and auto-discovers inline or sibling `mtp-*.gguf` depth-3 speculative decoding.
 
 ```bash
 # Check memory & NVMe streaming fit on your Mac
@@ -144,6 +144,28 @@ Directly measured on **Apple M4 Mac Mini (`16.0 GiB` UMA, `11.84 GiB` Metal 4 wo
 |---|---|---|---|---:|---:|---:|---:|---:|
 | **`26.8G-DMix-IQ2_XXS.gguf`** | `0.127` / `95.0%` | `24.92` + `2.78 GiB` | `2.78` + `6.78 GiB` (`4,444` / `14,336` slots = `31.0%`) | **`4.07 s`** | `46.6` / **`105.5 tok/s`** | **`13.5`** (`90.7%` hit) / **`11.4 tok/s`** (`84.4%` hit) | `8.0–9.8+ tok/s` | **`0`** |
 | **`30.7G-DMix-Q2_K.gguf`** *(48 GB Mac tier)* | **`0.0924`** / **`96.5%`** | `28.21` + `3.35 GiB` | `3.35` + `6.21 GiB` (`3,617` / `14,336` slots = `25.2%`) | **`3.67 s`** | `35.5` / **`88.0 tok/s`** | **`11.7`** / **`10.5 tok/s`** (`81.4%` hit) | `6.2–8.5 tok/s` | **`0`** |
+
+---
+
+## 6. Full-Resident GGUF Benchmarks on `192 GiB` Apple M2 Ultra (Community Report, issue #239)
+
+Reported by `@gutelius` on **Apple M2 Ultra (`Apple8`, 60-core GPU, 192 GiB UMA, macOS 26.7.4, default `iogpu.wired_limit_mb`)** with published `lunatic-local v0.7.1`, `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` `MXFP4` (`53.38 GB`) + sibling `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (`3.53 GB`, `info --ctx 8192 --slots 1`: `50.40 GiB` weights / `51.02 GiB` total of `161.28 GiB` working set; `metal4 nemochonk (Apple M2 Ultra) mtp-d3, kv=fp8_ds_mla, w=gguf-qsc`). Greedy, `--reasoning-effort none`, `max_tokens=256`, decode from warm repeat (single run per row except where both directions are shown; ±3% noise):
+
+| Config | 623-tok decode | 17.7K-tok decode | 623-tok prefill | 17.7K-tok prefill |
+|---|---:|---:|---:|---:|
+| Defaults (`--chunk 512`, MTP depth 3) | `34.9 tok/s` | `27.3 tok/s` | `1,977 ms` | `62.5 s` |
+| **`--chunk 1024`** (MTP depth 3) | `35.7 tok/s` | `26.6 tok/s` | **`1,639 ms`** | **`53.0 s`** |
+| `--chunk 1024`, `--n-draft 1` | `30.7 tok/s` | `22.1 tok/s` | `1,630 ms` | `53.0 s` |
+| **`--chunk 1024`, `--n-draft 2`** | **`37.2 tok/s`** | **`27.0 tok/s`** | `1,631 ms` | `53.0 s` |
+| `--chunk 1024`, `--no-draft` | `26.9 tok/s` | `17.3 tok/s` | `1,564 ms` | `50.1 s` |
+| `--chunk 1024`, `LUNATIC_SUFFIX=0` | `36.6 tok/s` | `26.6 tok/s` | `1,622 ms` | `52.6 s` |
+| `--chunk 1024`, `--n-draft 2`, `MPP=1` *(2 dirs)* | `37.1 / 38.0 tok/s` | `27.6 / 27.3 tok/s` | `1,603 / 1,587 ms` | `52.2 / 52.1 s` |
+
+- **Tuning takeaways on Apple8 (`M2 Ultra`):** **`--chunk 1024`** (the Metal clamp ceiling, now the default on full-resident Macs while NVMe streaming keeps `512`) speeds up prefill by **~18–21%** across both short and 17.7K prompts (`1,977 → 1,639 ms`, `62.5 → 53.0 s`); MTP depth 2 and depth 3 match within noise and lift decode **+33–58%** over `--no-draft`, while `--n-draft 1` is slower; `LUNATIC_NEMOCHONK_MPP=1` (`36.5 tok/s` / `1,623 ms`), `LUNATIC_NEMOCHONK_NO_RECORD=1` (`35.0` / `1,620 ms`), and `LUNATIC_METAL4=0` (`35.3` / `1,654 ms`) measured within noise on 623-token prompts (M2 has no NAX).
+- **Correctness checks (M2 Ultra):**
+  - **NIAH:** `3/3` exact pass (`"73918426"` at 25% depth) at **`8,251` (`24.3 s`), `32,713` (`97.8 s`), and `65,361` (`198.1 s`)** prompt tokens (`~330 tok/s` sustained prefill).
+  - **MTP parity:** `12/12` identical greedy replies and finish reasons (seed 42, MTP depth 3 vs `--no-draft`).
+  - **HumanEval+ anchor (60 problems, own harness, greedy):** `32/60` (`53.3%`, median `2.0 s`/problem).
 
 ### Hardware Notes & Diagnostics
 - **16–36 GiB Macs:** Use GGUF (`26.8G-DMix-IQ2_XXS` or `30.7G-DMix-Q2_K`); `--moe-stream auto` enables Shortcut-MoE NVMe expert streaming automatically with `0` swapouts.

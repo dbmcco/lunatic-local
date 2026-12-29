@@ -143,6 +143,7 @@ pub enum CudaGraph {
     NemotronDecision(Box<cuda::NemotronDecisionCuda>),
     Hunyuan(Box<cuda::HunyuanCuda>),
     Dory2(Box<cuda::dory2::Dory2Cuda>),
+    Neutrino(Box<cuda::neutrino::NeutrinoCuda>),
 }
 
 #[cfg(feature = "cuda")]
@@ -158,6 +159,47 @@ impl CudaGraph {
             Self::NemotronDecision(_) => Ok(()),
             Self::Hunyuan(r) => r.reset(),
             Self::Dory2(r) => r.reset_state(),
+            Self::Neutrino(r) => r.reset(),
+        }
+    }
+    /// `--kv-snapshot`: only the Qwen4 engines (`TP = 1` GGUF and HF) persist a conversation;
+    /// every other engine reports it once when a snapshot path is configured.
+    /// Only the Qwen4 engines (`TP = 1` GGUF and HF) persist a conversation; every other engine
+    /// reports the ignored snapshot once (`CudaEngine` does the same for its own variants).
+    pub fn save_kv_snapshot(&mut self) -> Result<bool> {
+        match self {
+            Self::Engine(r) => r.save_kv_snapshot(),
+            Self::Qwen4Hf(r) => r.save_kv_snapshot(),
+            other => {
+                static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if cuda::kv_snapshot::env_path(Path::new("")).is_some()
+                    && !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed)
+                {
+                    eprintln!("lunatic-local serve: kv snapshot ignored: {} does not support snapshots", other.engine_name());
+                }
+                Ok(false)
+            }
+        }
+    }
+    pub fn restore_kv_snapshot(&mut self) -> Result<bool> {
+        match self {
+            Self::Engine(r) => r.restore_kv_snapshot(),
+            Self::Qwen4Hf(r) => r.restore_kv_snapshot(),
+            _ => Ok(false),
+        }
+    }
+    fn engine_name(&self) -> &'static str {
+        match self {
+            Self::Engine(r) => r.engine_name(),
+            Self::Qwen4Hf(_) => "Qwen4 HF",
+            Self::Qwen4HfTp2(_) => "Qwen4 HF TP=2",
+            Self::NemoChonk(_) => "NemoChonk",
+            Self::Glimmer(_) => "Glimmer",
+            Self::NemotronH { .. } => "Nemotron-H",
+            Self::NemotronDecision(_) => "Nemotron Decision",
+            Self::Hunyuan(_) => "Hy-MT3",
+            Self::Dory2(_) => "Dory 2",
+            Self::Neutrino(_) => "Neutrino-2",
         }
     }
     pub fn reset_seq_slot(&mut self, slot: usize) -> Result<()> {
@@ -171,6 +213,7 @@ impl CudaGraph {
             Self::NemotronDecision(_) => Ok(()),
             Self::Hunyuan(r) => r.reset(),
             Self::Dory2(r) => r.reset_state(),
+            Self::Neutrino(r) => r.reset(),
         }
     }
     pub fn has_draft(&self) -> bool {
@@ -183,6 +226,7 @@ impl CudaGraph {
             Self::NemotronH { runner, use_spec } => runner.has_mtp && *use_spec,
             Self::NemotronDecision(_) => false,
             Self::Hunyuan(_) | Self::Dory2(_) => false,
+            Self::Neutrino(r) => r.has_draft(),
         }
     }
     pub fn batched_sampling_with_draft(&self) -> bool {
@@ -203,7 +247,7 @@ impl CudaGraph {
             Self::Qwen4Hf(r) => r.kv_fp8(),
             Self::Qwen4HfTp2(r) => r.kv_fp8(),
             Self::NemoChonk(r) => r.kv_fp8(),
-            Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) => false,
+            Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
         }
     }
     pub fn backend_summary(&self) -> String {
@@ -242,6 +286,7 @@ impl CudaGraph {
             Self::NemotronDecision(r) => r.backend_summary(),
             Self::Hunyuan(r) => r.backend_summary(),
             Self::Dory2(r) => r.backend_summary(),
+            Self::Neutrino(r) => r.backend_summary(),
         }
     }
     pub fn is_inkling(&self) -> bool {
@@ -254,14 +299,15 @@ impl CudaGraph {
             | Self::NemotronH { .. }
             | Self::NemotronDecision(_)
             | Self::Hunyuan(_)
-            | Self::Dory2(_) => false,
+            | Self::Dory2(_)
+            | Self::Neutrino(_) => false,
         }
     }
     pub fn is_qwen4(&self) -> bool {
         match self {
             Self::Engine(r) => r.is_qwen4(),
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => true,
-            Self::NemoChonk(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) => false,
+            Self::NemoChonk(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
         }
     }
     pub fn is_flint(&self) -> bool {
@@ -274,7 +320,8 @@ impl CudaGraph {
             | Self::NemotronH { .. }
             | Self::NemotronDecision(_)
             | Self::Hunyuan(_)
-            | Self::Dory2(_) => false,
+            | Self::Dory2(_)
+            | Self::Neutrino(_) => false,
         }
     }
     pub fn is_glimmer(&self) -> bool {
@@ -299,7 +346,7 @@ impl CudaGraph {
             Self::NemoChonk(r) => r.num_slots(),
             Self::Glimmer(r) => r.num_slots(),
             Self::NemotronH { .. } | Self::NemotronDecision(_) => 1,
-            Self::Hunyuan(_) | Self::Dory2(_) => 1,
+            Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => 1,
         }
     }
     pub fn slot_ctx_cap(&self) -> usize {
@@ -313,6 +360,7 @@ impl CudaGraph {
             Self::NemotronDecision(r) => r.cfg.ctx_len as usize,
             Self::Hunyuan(r) => r.slot_ctx_cap(),
             Self::Dory2(r) => r.slot_ctx_cap(),
+            Self::Neutrino(r) => r.slot_ctx_cap(),
         }
     }
     pub fn trained_ctx_len(&self) -> usize {
@@ -326,6 +374,7 @@ impl CudaGraph {
             Self::NemotronDecision(r) => r.cfg.ctx_len as usize,
             Self::Hunyuan(r) => r.cfg.max_ctx as usize,
             Self::Dory2(r) => r.trained_ctx_len(),
+            Self::Neutrino(r) => r.trained_ctx_len(),
         }
     }
     pub fn prime_prefix(&mut self, prefix: &[u32]) -> Result<usize> {
@@ -339,6 +388,7 @@ impl CudaGraph {
             Self::NemotronH { runner, .. } => runner.prime_prefix(prefix, true),
             Self::Hunyuan(r) => r.prime_prefix(prefix),
             Self::Dory2(r) => r.prime_prefix(prefix, true),
+            Self::Neutrino(r) => r.prime_prefix(prefix),
         }
     }
     /// Ephemeral variant for one-off decision primes (`/v1/decisions`, `/v1/systemone`):
@@ -353,12 +403,14 @@ impl CudaGraph {
             Self::NemotronH { runner, .. } => runner.prime_prefix(prefix, true),
             Self::Hunyuan(r) => r.prime_prefix(prefix),
             Self::Dory2(r) => r.prime_prefix(prefix, true),
+            Self::Neutrino(r) => r.prime_prefix(prefix),
         }
     }
     pub fn set_prompt_hints(&mut self, hints: prefix_cache::PromptHints) {
         match self {
             Self::Engine(r) => r.set_prompt_hints(hints),
             Self::Dory2(r) => r.set_prompt_hints(hints),
+            Self::Neutrino(r) => r.set_prompt_hints(hints),
             _ => {}
         }
     }
@@ -366,6 +418,7 @@ impl CudaGraph {
         match self {
             Self::Engine(r) => r.reusable_prefix_len(prompt),
             Self::Dory2(r) => r.reusable_prefix_len(prompt),
+            Self::Neutrino(r) => r.reusable_prefix_len(prompt),
             Self::Qwen4Hf(_) | Self::Qwen4HfTp2(_) => 0,
             Self::NemoChonk(_) | Self::Glimmer(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) => 0,
         }
@@ -381,12 +434,14 @@ impl CudaGraph {
             Self::NemotronH { runner, .. } => runner.last_prefix_hit,
             Self::Hunyuan(r) => r.last_prefix_hit,
             Self::Dory2(r) => r.last_prefix_hit(),
+            Self::Neutrino(r) => r.last_prefix_hit(),
         }
     }
     pub fn last_prefix_report(&self, prompt_tokens: usize) -> prefix_cache::PrefixReport {
         match self {
             Self::Engine(r) => r.last_prefix_report(),
             Self::Dory2(r) => r.last_prefix_report(),
+            Self::Neutrino(r) => r.last_prefix_report(prompt_tokens),
             Self::Qwen4Hf(_)
             | Self::Qwen4HfTp2(_)
             | Self::NemoChonk(_)
@@ -435,6 +490,9 @@ impl CudaGraph {
                 .generate_stream_with_burst(ids, max_new, sample, prediction_tokens, shadow_views, sink)
                 .map(|(_, st)| st),
             Self::Dory2(r) => r.generate_stream(ids, max_new, sample, sink).map(|(_, st)| st),
+            Self::Neutrino(r) => {
+                r.chat_stream_with_prediction(ids, max_new, sample, prediction_tokens, shadow_views, sink)
+            }
         }
     }
     pub fn generate_stream(
@@ -459,6 +517,7 @@ impl CudaGraph {
             }
             Self::Hunyuan(r) => r.generate_stream(ids, max_new, sample, sink).map(|(_, st)| st),
             Self::Dory2(r) => r.generate_stream(ids, max_new, sample, sink).map(|(_, st)| st),
+            Self::Neutrino(r) => r.generate_stream(ids, max_new, sample, sink),
         }
     }
     pub fn eval_logits(&mut self, ids: &[u32]) -> Result<(Vec<f32>, usize)> {
@@ -474,6 +533,7 @@ impl CudaGraph {
             }
             Self::Hunyuan(r) => r.eval_logits(ids),
             Self::Dory2(r) => r.eval_logits(ids),
+            Self::Neutrino(r) => r.eval_logits(ids),
         }
     }
     pub fn eval_logits_mm(&mut self, segs: &[model::vision::InputSegment<'_>]) -> Result<(Vec<f32>, usize)> {
@@ -487,6 +547,7 @@ impl CudaGraph {
             Self::NemotronDecision(_) => bail!("model is a decision-only model and does not support vision or generation"),
             Self::Hunyuan(_) => bail!("Hy-MT3 is text-only and does not support vision"),
             Self::Dory2(_) => bail!("Dory 2 is text only"),
+            Self::Neutrino(_) => bail!("Neutrino-2 is text only"),
         }
     }
     pub fn chat_stream_mm(
@@ -507,6 +568,7 @@ impl CudaGraph {
             Self::NemotronDecision(_) => bail!("model is a decision-only model and does not support vision or generation"),
             Self::Hunyuan(_) => bail!("Hy-MT3 is text-only and does not support vision"),
             Self::Dory2(_) => bail!("Dory 2 is text only"),
+            Self::Neutrino(_) => bail!("Neutrino-2 is text only"),
         }
     }
     pub fn prefill_ragged_slots(
@@ -517,7 +579,7 @@ impl CudaGraph {
             Self::Engine(r) => r.prefill_ragged_slots(reqs),
             Self::Qwen4Hf(r) => r.prefill_ragged_slots(reqs),
             Self::Glimmer(r) => r.prefill_ragged_slots(reqs),
-            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) => {
+            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
                 bail!("multi-slot prefill_ragged_slots not supported for this CUDA engine")
             }
         }
@@ -533,7 +595,7 @@ impl CudaGraph {
             Self::Engine(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
             Self::Qwen4Hf(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
             Self::Glimmer(r) => r.step_batched_slots(slot_ids, toks, positions, samples),
-            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) => {
+            Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
                 bail!("multi-slot step_batched_slots not supported for this CUDA engine")
             }
         }
@@ -542,7 +604,7 @@ impl CudaGraph {
         match self {
             Self::Qwen4Hf(r) => r.can_batched_spec(slot_ids, positions),
             Self::Glimmer(r) => r.can_batched_spec(slot_ids, positions),
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) => false,
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
         }
     }
     pub fn can_batched_spec_with_samples(
@@ -557,7 +619,7 @@ impl CudaGraph {
                     && r.can_batched_spec(slot_ids, positions)
             }
             Self::Glimmer(r) => r.can_batched_spec_with_samples(slot_ids, positions, samples),
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) => false,
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => false,
         }
     }
     pub fn step_batched_spec_slots(
@@ -569,7 +631,7 @@ impl CudaGraph {
         match self {
             Self::Qwen4Hf(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
             Self::Glimmer(r) => r.step_batched_spec_slots(slot_ids, toks, positions),
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) => {
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
                 anyhow::bail!("batched spec not supported for this CUDA engine")
             }
         }
@@ -590,7 +652,7 @@ impl CudaGraph {
                 r.step_batched_spec_slots(slot_ids, toks, positions)
             }
             Self::Glimmer(r) => r.step_batched_spec_slots_with_samples(slot_ids, toks, positions, samples),
-            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) => {
+            Self::Engine(_) | Self::Qwen4HfTp2(_) | Self::NemoChonk(_) | Self::NemotronH { .. } | Self::NemotronDecision(_) | Self::Hunyuan(_) | Self::Dory2(_) | Self::Neutrino(_) => {
                 anyhow::bail!("batched spec not supported for this CUDA engine")
             }
         }
@@ -1226,6 +1288,10 @@ impl Engine {
     pub fn open(model: &Path, ctx: u32) -> Result<Self> {
         let (tp, devices) = Self::default_devices();
         Self::open_impl(model, None, None, ctx, None, false, false, false, tp, devices.as_deref(), None, false)
+            .map(|mut me| {
+                me.restore_kv_snapshot();
+                me
+            })
     }
 
     fn default_devices() -> (usize, Option<String>) {
@@ -1352,6 +1418,10 @@ impl Engine {
     ) -> Result<Self> {
         Self::open_impl(model, draft_path, Some(n_draft), ctx, chunk, bf16, kv_bf16, _kv_fp8_compat,
             tp_size, devices_spec, mmproj_path, no_mmproj)
+            .map(|mut me| {
+                me.restore_kv_snapshot();
+                me
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1402,7 +1472,7 @@ impl Engine {
                     .and_then(|s| s.to_str())
                     .unwrap_or("NemoChonk-Nano-95B-A7B-Preview")
                     .to_string();
-                let eff_chunk = chunk.unwrap_or(512);
+                let eff_chunk = chunk.unwrap_or(model::nemochonk_config::default_metal_chunk(false));
                 let mut opts = model::nemochonk::NemoChonkMetalOpts::default();
                 if bf16 {
                     opts.fp8_weights = false;
@@ -1442,6 +1512,55 @@ impl Engine {
             }
             #[cfg(feature = "cuda")]
             {
+                let neutrino_w = model.join("neutrino-2-mac.weights");
+                if neutrino_w.is_file() {
+                    anyhow::ensure!(
+                        tp_size == 1 || tp_size == 2,
+                        "Neutrino-2 CUDA supports --tp 1 or --tp 2 (got --tp {tp_size})"
+                    );
+                    anyhow::ensure!(mmproj_path.is_none(), "Neutrino-2 is text only");
+                    if let Ok(raw) = std::env::var("LUNATIC_SLOTS") {
+                        if let Ok(n) = raw.parse::<usize>() {
+                            anyhow::ensure!(
+                                n <= 1,
+                                "Neutrino-2 CUDA supports only 1 slot (got LUNATIC_SLOTS={n})"
+                            );
+                        }
+                    }
+                    let tok = Arc::new(Tokenizer::from_hf_dir(model)?);
+                    anyhow::ensure!(
+                        tok.is_neutrino() && tok.vocab_size() == 200058 && tok.eos() == 200006,
+                        "expected the Neutrino-2 tokenizer and config"
+                    );
+                    let auto = model.join(model::neutrino::DRAFT_FILE);
+                    let draft = if n_draft == 0 {
+                        None
+                    } else {
+                        draft_path.or_else(|| auto.is_file().then_some(auto.as_path()))
+                    };
+                    if let Some(dp) = draft_path {
+                        anyhow::ensure!(dp.is_file(), "Neutrino-2 draft checkpoint not found: {}", dp.display());
+                    }
+                    let devs = cuda::tp::resolve_tp_devices(tp_size, devices_spec)?;
+                    let eng = cuda::neutrino::NeutrinoCuda::open_tp(
+                        &devs,
+                        &neutrino_w,
+                        ctx as usize,
+                        draft,
+                    )?;
+                    let max_model_len = eng.slot_ctx_cap() as u32;
+                    let extra_stops = tok.extra_stops().to_vec();
+                    return Ok(Self {
+                        backend: Backend::Cuda {
+                            graph: CudaGraph::Neutrino(Box::new(eng)),
+                            vision: None,
+                        },
+                        tok,
+                        model_name: "neutrino-2".into(),
+                        max_model_len,
+                        extra_stops,
+                    });
+                }
                 let is_dory2 = model::dory2_hf::is_dory2_hf_dir(model);
                 let mut tok = Tokenizer::from_hf_dir(model)?;
                 // `tokenizer.json` and `tekken.json` carry no architecture: mark Dory 2.0's here so
@@ -2417,7 +2536,7 @@ impl Engine {
                     model::nemochonk::estimate_gguf_non_weight_reserve(
                         &cfg_nc,
                         ctx as usize,
-                        chunk.unwrap_or(512),
+                        chunk.unwrap_or(model::nemochonk_config::default_metal_chunk(true)),
                         !kv_bf16,
                         true,
                     )
@@ -2516,11 +2635,12 @@ impl Engine {
                 let eff_nd = if n_draft == usize::MAX { 7 } else { n_draft };
                 let cfg = model::qwen4::Qwen4Config::from_gguf(&g)?;
                 let load_mtp = eff_nd > 0 || draft_path.is_some();
-                let batch_m = if load_mtp { (eff_nd + 1).max(8) } else { 1 };
                 let slots = std::env::var("LUNATIC_SLOTS")
                     .ok()
                     .and_then(|s| s.parse::<usize>().ok())
                     .unwrap_or(1);
+                // `--slots > 1` (Linux Vulkan concurrent decode) needs the M=8 batched graph even without a drafter.
+                let batch_m = if load_mtp || slots > 1 { (eff_nd + 1).max(8) } else { 1 };
                 let mut q4 = model::qwen4_gpu::Qwen4Gpu::new_planned(
                     &g,
                     &cfg,
@@ -2613,7 +2733,7 @@ impl Engine {
                             anyhow::ensure!(n <= 1, "NemoChonk Metal supports only 1 slot (got LUNATIC_SLOTS={n})");
                         }
                     }
-                    let eff_chunk = chunk.unwrap_or(512);
+                    let eff_chunk = chunk.unwrap_or(model::nemochonk_config::default_metal_chunk(!sc.bundles().is_empty()));
                     let mut opts = model::nemochonk::NemoChonkMetalOpts::default();
                     if bf16 {
                         opts.fp8_weights = false;
@@ -2800,7 +2920,7 @@ impl Engine {
             #[cfg(not(target_os = "linux"))]
             let selected: Option<Option<std::path::PathBuf>> = None;
             let resolved_mmproj = if let Some(path) = selected { path }
-            else if no_mmproj || matches!(arch, "flint" | "hunyuan-dense" | "muse-glimmer" | "dory2") || is_nd || is_nh {
+            else if no_mmproj || matches!(arch, "flint" | "hunyuan-dense" | "dory2") || is_nd || is_nh {
                 None
             } else if let Some(p) = mmproj_path {
                 Some(p.to_path_buf())
@@ -2816,7 +2936,9 @@ impl Engine {
                     ModelGraph::Inkling(ig, _) => ig.cfg.n_embd as u32,
                     ModelGraph::Flint(_) | ModelGraph::NemotronH(..) | ModelGraph::NemotronDecision { .. } => 0,
                     #[cfg(not(target_os = "macos"))]
-                    ModelGraph::GlimmerVk(..) | ModelGraph::Hunyuan(_) => 0,
+                    ModelGraph::GlimmerVk(gl, _) => gl.cfg.n_embd,
+                    #[cfg(not(target_os = "macos"))]
+                    ModelGraph::Hunyuan(_) => 0,
 #[cfg(not(target_os = "macos"))]
                     ModelGraph::Dory2(_) => 0,
                     #[cfg(target_os = "macos")]
@@ -3091,7 +3213,7 @@ impl Engine {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph, .. } => self.tok.is_neutrino() || matches!(graph, ModelGraph::Inkling(_, _)),
             #[cfg(feature = "cuda")]
-            Backend::Cuda { graph: r, .. } => r.is_inkling(),
+            Backend::Cuda { graph: r, .. } => self.tok.is_neutrino() || r.is_inkling(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => unreachable!(),
         }
@@ -3165,9 +3287,21 @@ impl Engine {
                 _ => Ok(false),
             },
             #[cfg(feature = "cuda")]
-            Backend::Cuda { .. } => Ok(false),
+            Backend::Cuda { graph, .. } => graph.save_kv_snapshot(),
             #[cfg(not(any(feature = "vulkan", feature = "cuda")))]
             _ => Ok(false),
+        }
+    }
+
+    /// Reload the `--kv-snapshot` written by the previous process (CUDA engines; Metal and
+    /// Vulkan restore while opening). A missing or rejected file is an ordinary cold start.
+    fn restore_kv_snapshot(&mut self) {
+        #[cfg(feature = "cuda")]
+        #[allow(irrefutable_let_patterns)]
+        if let Backend::Cuda { graph, .. } = &mut self.backend {
+            if let Err(e) = graph.restore_kv_snapshot() {
+                eprintln!("lunatic-local serve: kv snapshot restore failed: {e:#}");
+            }
         }
     }
 
@@ -3240,6 +3374,10 @@ impl Engine {
         match &self.backend {
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph: ModelGraph::Inkling(ig, _), .. } => ig.n_seq_slots,
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph: ModelGraph::Qwen4(q4, _), .. } => q4.n_conc_slots().max(1),
+            #[cfg(feature = "vulkan")]
+            Backend::Vulkan { graph: ModelGraph::Qwen35(q35, _), .. } => q35.n_conc_slots().max(1),
             #[cfg(feature = "vulkan")]
             Backend::Vulkan { graph: ModelGraph::Qwen35Metal(qm), .. } if qm.cfg.hunyuan => {
                 std::env::var("LUNATIC_HY_BATCH")
@@ -3477,6 +3615,8 @@ impl Engine {
                 ModelGraph::Qwen35Metal(qm) => qm.eval_logits_mm(gpu, g.as_ref().expect("gguf"), &segs),
                 ModelGraph::Qwen35(q35, _) => q35.eval_logits_mm(gpu, &segs),
                 ModelGraph::Qwen4(q4, _) => q4.eval_logits_mm(gpu, &segs),
+                #[cfg(not(target_os = "macos"))]
+                ModelGraph::GlimmerVk(gl, _) => gl.eval_logits_mm(g.as_ref().expect("gguf"), gpu, &segs).map(|(l, _)| (l, 0)),
                 #[cfg(target_os = "macos")]
                 ModelGraph::Neutrino(_) => bail!("Neutrino-2 is text only"),
                 #[cfg(target_os = "macos")]
@@ -3484,8 +3624,6 @@ impl Engine {
                 #[cfg(target_os = "macos")]
                 ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
                 ModelGraph::Dory2(_) => bail!("Dory 2 is text only"),
-                #[cfg(not(target_os = "macos"))]
-                ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
                 #[cfg(not(target_os = "macos"))]
                 ModelGraph::Hunyuan(_) => bail!("Hy-MT3 is text only"),
                 ModelGraph::Inkling(ig, _) => ig.eval_logits_mm(gpu, &segs),
@@ -3543,13 +3681,18 @@ impl Engine {
         }
         match &mut self.backend {
             #[cfg(feature = "vulkan")]
-            Backend::Vulkan { g, gpu, graph, .. } => {
+            Backend::Vulkan { g, gpu, graph, sc, .. } => {
                 publish_cached_out(cached_out, 0);
                 let n = match graph {
                     ModelGraph::Qwen(_, qg) => qg.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),
                     ModelGraph::Qwen35Metal(qm) => qm.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink),
                     ModelGraph::Qwen35(q35, _) => q35.generate_stream_mm(gpu, &segs, max_new, sample, sink),
                     ModelGraph::Qwen4(q4, _) => q4.generate_stream_mm(gpu, &segs, max_new, sample, sink),
+                    #[cfg(not(target_os = "macos"))]
+                    ModelGraph::GlimmerVk(gl, _) => {
+                        let sc_ref = sc.as_ref().expect("GlimmerVk requires sidecar");
+                        gl.generate_stream_mm(g.as_ref().expect("gguf"), sc_ref, gpu, &segs, max_new, sample, None, &[], sink).map(|v| v.len())
+                    }
                     #[cfg(target_os = "macos")]
                     ModelGraph::Neutrino(_) => bail!("Neutrino-2 is text only"),
                     #[cfg(target_os = "macos")]
@@ -3557,8 +3700,6 @@ impl Engine {
                     #[cfg(target_os = "macos")]
                     ModelGraph::NemoChonk(_) => bail!("NemoChonk Metal is text only"),
                     ModelGraph::Dory2(_) => bail!("Dory 2 is text only"),
-                    #[cfg(not(target_os = "macos"))]
-                    ModelGraph::GlimmerVk(..) => bail!("Glimmer is text only"),
                     #[cfg(not(target_os = "macos"))]
                     ModelGraph::Hunyuan(_) => bail!("Hy-MT3 is text only"),
                     ModelGraph::Inkling(ig, _) => ig.generate_stream_mm(gpu, g.as_ref().expect("gguf"), &segs, max_new, sample, sink).map(|v| v.len()),
@@ -5481,6 +5622,175 @@ fn requeue_progress(
     queue.lock().unwrap().push_back(item);
 }
 
+/// Engine call for one step of the multi-slot continuous batcher.
+enum BatchedSlotCall<'a> {
+    Reset(usize),
+    Prefill(&'a [(usize, &'a [u32])]),
+    Step(&'a [usize], &'a [u32], &'a [usize]),
+}
+
+/// Multi-slot continuous batching for greedy, text-only Vulkan requests (Inkling, Qwen4): admits
+/// queued requests into free slots, prefills them, and decodes every active slot in lockstep.
+/// Sampled and multimodal requests stay queued for the `c = 1` path.
+fn drive_batched_slots(
+    ctx_cap: u32,
+    max_slots: usize,
+    queue: &Mutex<std::collections::VecDeque<QueuedGenReq>>,
+    eng_tok: &Arc<Tokenizer>,
+    call: &mut dyn FnMut(BatchedSlotCall<'_>) -> Result<Vec<u32>>,
+) {
+    struct SlotState {
+        slot: usize,
+        cur_tok: u32,
+        pos: u32,
+        emitted: usize,
+        max_new: usize,
+        stops: Vec<u32>,
+        error_out: Option<Arc<Mutex<Option<String>>>>,
+        tx: tokio::sync::mpsc::UnboundedSender<u32>,
+    }
+    let mut free_slots: Vec<usize> = (0..max_slots).rev().collect();
+    let mut active: Vec<SlotState> = Vec::with_capacity(max_slots);
+
+    loop {
+        // Admit any waiting greedy requests into free slots & ragged-prefill them together!
+        let mut to_admit: Vec<(usize, QueuedGenReq)> = Vec::new();
+        {
+            let mut q = queue.lock().unwrap();
+            while !free_slots.is_empty() && !q.is_empty() {
+                // This arm decodes greedily (kernels are argmax-only): leave sampled
+                // requests queued for the c=1 fast path instead of dropping them.
+                if q.front().is_some_and(|r| r.sample.is_some()) {
+                    break;
+                }
+                // Ragged prefill carries text ids only; a multimodal request needs the
+                // c=1 image path, so leave it (and everything behind it) queued.
+                if q.front().is_some_and(|r| r.mm.is_some()) {
+                    break;
+                }
+                let req = q.pop_front().unwrap();
+                if req.tx.is_closed() || req.cancel.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
+                if req.ids.is_empty() || req.max_new == 0 || req.ids.len() as u32 >= ctx_cap {
+                    set_gen_error(
+                        &req.error_out,
+                        &format!(
+                            "prompt length {} / max_new {} cannot be admitted to a batched slot (ctx {})",
+                            req.ids.len(),
+                            req.max_new,
+                            ctx_cap
+                        ),
+                    );
+                    continue;
+                }
+                publish_batched_disabled_prefix(eng_tok.as_ref(), &req);
+                let sl = free_slots.pop().unwrap();
+                to_admit.push((sl, req));
+            }
+        }
+
+        if !to_admit.is_empty() {
+            let mut ok = true;
+            for &(sl, _) in &to_admit {
+                if let Err(e) = call(BatchedSlotCall::Reset(sl)) {
+                    let msg = format!("{e:#}");
+                    eprintln!("reset_seq_slot failed: {msg}");
+                    for (_, req) in &to_admit {
+                        set_gen_error(&req.error_out, &msg);
+                    }
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let pairs: Vec<(usize, &[u32])> = to_admit.iter().map(|(sl, r)| (*sl, r.ids.as_slice())).collect();
+                match call(BatchedSlotCall::Prefill(&pairs)) {
+                    Ok(first_toks) => {
+                        if first_toks.len() != to_admit.len() {
+                            let msg = format!(
+                                "prefill_ragged_slots returned {} token(s) for {} request(s)",
+                                first_toks.len(),
+                                to_admit.len()
+                            );
+                            for (sl, req) in &to_admit {
+                                set_gen_error(&req.error_out, &msg);
+                                free_slots.push(*sl);
+                            }
+                        } else {
+                            for ((sl, req), tok0) in to_admit.into_iter().zip(first_toks) {
+                                if req.stops.contains(&tok0) || !req.tx.tokens().send(tok0).is_ok() || req.max_new <= 1 {
+                                    free_slots.push(sl);
+                                } else {
+                                    active.push(SlotState {
+                                        slot: sl,
+                                        cur_tok: tok0,
+                                        pos: req.ids.len() as u32,
+                                        emitted: 1,
+                                        max_new: req.max_new,
+                                        stops: req.stops,
+                                        error_out: req.error_out,
+                                        tx: req.tx.tokens().clone(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        // Fail only the requests being admitted; already-active slots run on
+                        // step_decode_slots (which surfaces its own errors if the device is
+                        // genuinely broken).
+                        let msg = format!("{e:#}");
+                        eprintln!("prefill_ragged_slots failed: {msg}");
+                        for (_, req) in &to_admit {
+                            set_gen_error(&req.error_out, &msg);
+                        }
+                        for (sl, _) in &to_admit {
+                            free_slots.push(*sl);
+                        }
+                    }
+                }
+            }
+        }
+
+        if active.is_empty() {
+            break;
+        }
+
+        let step_slots: Vec<usize> = active.iter().map(|s| s.slot).collect();
+        let step_toks: Vec<u32> = active.iter().map(|s| s.cur_tok).collect();
+        let step_pos: Vec<usize> = active.iter().map(|s| s.pos as usize).collect();
+        let preds = match call(BatchedSlotCall::Step(&step_slots, &step_toks, &step_pos)) {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = format!("{e:#}");
+                eprintln!("step_decode_slots failed: {msg}");
+                for st in &active {
+                    set_gen_error(&st.error_out, &msg);
+                }
+                break;
+            }
+        };
+
+        let mut next_active = Vec::with_capacity(active.len());
+        for (mut st, tok) in active.into_iter().zip(preds) {
+            st.pos += 1;
+            if st.stops.contains(&tok) || !st.tx.send(tok).is_ok() {
+                free_slots.push(st.slot);
+                continue;
+            }
+            st.emitted += 1;
+            if st.emitted >= st.max_new || st.pos + 1 >= ctx_cap {
+                free_slots.push(st.slot);
+                continue;
+            }
+            st.cur_tok = tok;
+            next_active.push(st);
+        }
+        active = next_active;
+    }
+}
+
 /// Drain `queue` continuously:
 /// - Single request alone -> runs full single-stream `chat_tokens` (adaptive DSpark + PLD!).
 /// - 2..=N concurrent requests -> packs them into `InklingGpu`'s multi-slot continuous batcher
@@ -5627,7 +5937,7 @@ pub fn drain_generation_queue(
                 }
             }
         }
-        let (q_len, has_queued_mm, front_is_sampled_cuda, front_is_sampled_inkling) = {
+        let (q_len, has_queued_mm, front_is_sampled_cuda, front_is_sampled_vulkan) = {
             let mut q = queue.lock().unwrap();
             // Drop dead (disconnected/cancelled) entries before counting so a lone live request
             // is not pushed into the multi-slot batcher by a stale entry, logging each dropped client.
@@ -5652,25 +5962,30 @@ pub fn drain_generation_queue(
                     false
                 }
             };
-            // The Vulkan Inkling multi-slot arm is argmax-only; sampled requests must take the
-            // c=1 fast path that honors temperature/top_p/top_k/min_p/seed.
-            let sampled_inkling = {
+            // The Vulkan multi-slot arms (Inkling, Qwen4) are argmax-only; sampled requests must
+            // take the c=1 fast path that honors temperature/top_p/top_k/min_p/seed.
+            let sampled_vulkan = {
                 #[cfg(feature = "vulkan")]
                 {
-                    matches!(&eng.backend, Backend::Vulkan { graph: ModelGraph::Inkling(..), .. })
-                        && q.front().is_some_and(|r| r.sample.is_some())
+                    matches!(
+                        &eng.backend,
+                        Backend::Vulkan {
+                            graph: ModelGraph::Inkling(..) | ModelGraph::Qwen4(..) | ModelGraph::Qwen35(..),
+                            ..
+                        }
+                    ) && q.front().is_some_and(|r| r.sample.is_some())
                 }
                 #[cfg(not(feature = "vulkan"))]
                 {
                     false
                 }
             };
-            (q.len(), is_mm, sampled_cuda, sampled_inkling)
+            (q.len(), is_mm, sampled_cuda, sampled_vulkan)
         };
         if q_len == 0 {
             break;
         }
-        if has_queued_mm || max_slots <= 1 || front_is_sampled_inkling || (q_len == 1 && !front_is_sampled_cuda) {
+        if has_queued_mm || max_slots <= 1 || front_is_sampled_vulkan || (q_len == 1 && !front_is_sampled_cuda) {
             let sjf = queue_policy_sjf() && !has_queued_mm;
             #[cfg(feature = "vulkan")]
             let by_work = sjf && preempt_prefill() && matches!(&eng.backend, Backend::Vulkan { graph: ModelGraph::Qwen4(..), .. });
@@ -6085,159 +6400,49 @@ pub fn drain_generation_queue(
             continue;
         }
 
-        // Multi-slot continuous batching path for InklingGpu!
+        // Multi-slot continuous batching for Vulkan engines (`--slots > 1`, greedy text-only).
         let eng_tok = eng.tok.clone();
         #[cfg(feature = "vulkan")]
         if let Backend::Vulkan { gpu, graph: ModelGraph::Inkling(ig, _), .. } = &mut eng.backend {
-            struct SlotState {
-                slot: usize,
-                cur_tok: u32,
-                pos: u32,
-                emitted: usize,
-                max_new: usize,
-                stops: Vec<u32>,
-                error_out: Option<Arc<Mutex<Option<String>>>>,
-                tx: tokio::sync::mpsc::UnboundedSender<u32>,
-            }
-            let mut free_slots: Vec<usize> = (0..max_slots).rev().collect();
-            let mut active: Vec<SlotState> = Vec::with_capacity(max_slots);
-
-            loop {
-                // Admit any waiting greedy requests into free slots & ragged-prefill them together!
-                let mut to_admit: Vec<(usize, QueuedGenReq)> = Vec::new();
-                {
-                    let mut q = queue.lock().unwrap();
-                    while !free_slots.is_empty() && !q.is_empty() {
-                        // This arm decodes greedily (kernels are argmax-only): leave sampled
-                        // requests queued for the c=1 fast path instead of dropping them.
-                        if q.front().is_some_and(|r| r.sample.is_some()) {
-                            break;
-                        }
-                        // Ragged prefill carries text ids only; a multimodal request needs the
-                        // c=1 image path, so leave it (and everything behind it) queued.
-                        if q.front().is_some_and(|r| r.mm.is_some()) {
-                            break;
-                        }
-                        let req = q.pop_front().unwrap();
-                        if req.tx.is_closed() || req.cancel.load(std::sync::atomic::Ordering::Acquire) {
-                            continue;
-                        }
-                        if req.ids.is_empty() || req.max_new == 0 || req.ids.len() as u32 >= ig.ctx {
-                            set_gen_error(
-                                &req.error_out,
-                                &format!(
-                                    "prompt length {} / max_new {} cannot be admitted to a batched slot (ctx {})",
-                                    req.ids.len(),
-                                    req.max_new,
-                                    ig.ctx
-                                ),
-                            );
-                            continue;
-                        }
-                        publish_batched_disabled_prefix(eng_tok.as_ref(), &req);
-                        let sl = free_slots.pop().unwrap();
-                        to_admit.push((sl, req));
-                    }
+            let ctx_cap = ig.ctx;
+            drive_batched_slots(ctx_cap, max_slots, queue, &eng_tok, &mut |c| match c {
+                BatchedSlotCall::Reset(s) => ig.reset_seq_slot(gpu, s).map(|_| Vec::new()),
+                BatchedSlotCall::Prefill(pairs) => ig.prefill_ragged_slots(gpu, pairs).map(|(v, _)| v),
+                BatchedSlotCall::Step(slots, toks, pos) => {
+                    let active: Vec<(usize, u32, u32)> = slots
+                        .iter()
+                        .zip(toks)
+                        .zip(pos)
+                        .map(|((&s, &t), &p)| (s, t, p as u32))
+                        .collect();
+                    ig.step_decode_slots(gpu, &active).map(|(v, _)| v)
                 }
-
-                if !to_admit.is_empty() {
-                    let mut ok = true;
-                    for &(sl, _) in &to_admit {
-                        if let Err(e) = ig.reset_seq_slot(gpu, sl) {
-                            let msg = format!("{e:#}");
-                            eprintln!("reset_seq_slot failed: {msg}");
-                            for (_, req) in &to_admit {
-                                set_gen_error(&req.error_out, &msg);
-                            }
-                            ok = false;
-                            break;
-                        }
-                    }
-                    if ok {
-                        let pairs: Vec<(usize, &[u32])> = to_admit.iter().map(|(sl, r)| (*sl, r.ids.as_slice())).collect();
-                        match ig.prefill_ragged_slots(gpu, &pairs) {
-                            Ok((first_toks, _)) => {
-                                if first_toks.len() != to_admit.len() {
-                                    let msg = format!(
-                                        "prefill_ragged_slots returned {} token(s) for {} request(s)",
-                                        first_toks.len(),
-                                        to_admit.len()
-                                    );
-                                    for (sl, req) in &to_admit {
-                                        set_gen_error(&req.error_out, &msg);
-                                        free_slots.push(*sl);
-                                    }
-                                } else {
-                                    for ((sl, req), tok0) in to_admit.into_iter().zip(first_toks) {
-                                        if req.stops.contains(&tok0) || !req.tx.tokens().send(tok0).is_ok() || req.max_new <= 1 {
-                                            free_slots.push(sl);
-                                        } else {
-                                            active.push(SlotState {
-                                                slot: sl,
-                                                cur_tok: tok0,
-                                                pos: req.ids.len() as u32,
-                                                emitted: 1,
-                                                max_new: req.max_new,
-                                                stops: req.stops,
-                                                error_out: req.error_out,
-                                                tx: req.tx.tokens().clone(),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                // Fail only the requests being admitted; already-active slots run on
-                                // step_decode_slots (which surfaces its own errors if the device is
-                                // genuinely broken).
-                                let msg = format!("{e:#}");
-                                eprintln!("prefill_ragged_slots failed: {msg}");
-                                for (_, req) in &to_admit {
-                                    set_gen_error(&req.error_out, &msg);
-                                }
-                                for (sl, _) in &to_admit {
-                                    free_slots.push(*sl);
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if active.is_empty() {
-                    break;
-                }
-
-                let step_in: Vec<(usize, u32, u32)> = active.iter().map(|s| (s.slot, s.cur_tok, s.pos)).collect();
-                let preds = match ig.step_decode_slots(gpu, &step_in) {
-                    Ok((p, _)) => p,
-                    Err(e) => {
-                        let msg = format!("{e:#}");
-                        eprintln!("step_decode_slots failed: {msg}");
-                        for st in &active {
-                            set_gen_error(&st.error_out, &msg);
-                        }
-                        break;
-                    }
-                };
-
-                let mut next_active = Vec::with_capacity(active.len());
-                for (mut st, tok) in active.into_iter().zip(preds) {
-                    st.pos += 1;
-                    if st.stops.contains(&tok) || !st.tx.send(tok).is_ok() {
-                        free_slots.push(st.slot);
-                        continue;
-                    }
-                    st.emitted += 1;
-                    if st.emitted >= st.max_new || st.pos + 1 >= ig.ctx {
-                        free_slots.push(st.slot);
-                        continue;
-                    }
-                    st.cur_tok = tok;
-                    next_active.push(st);
-                }
-                active = next_active;
-            }
+            });
             continue;
+        }
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan { gpu, graph: ModelGraph::Qwen4(q4, _), .. } = &mut eng.backend {
+            if q4.n_conc_slots() > 1 {
+                let ctx_cap = q4.ctx_cap();
+                drive_batched_slots(ctx_cap, max_slots, queue, &eng_tok, &mut |c| match c {
+                    BatchedSlotCall::Reset(s) => q4.reset_seq_slot(gpu, s).map(|_| Vec::new()),
+                    BatchedSlotCall::Prefill(pairs) => q4.prefill_ragged_slots(gpu, pairs),
+                    BatchedSlotCall::Step(slots, toks, pos) => q4.step_decode_slots(gpu, slots, toks, pos),
+                });
+                continue;
+            }
+        }
+        #[cfg(feature = "vulkan")]
+        if let Backend::Vulkan { gpu, graph: ModelGraph::Qwen35(q35, _), .. } = &mut eng.backend {
+            if q35.n_conc_slots() > 1 {
+                let ctx_cap = q35.ctx_cap();
+                drive_batched_slots(ctx_cap, max_slots, queue, &eng_tok, &mut |c| match c {
+                    BatchedSlotCall::Reset(s) => q35.reset_seq_slot(gpu, s).map(|_| Vec::new()),
+                    BatchedSlotCall::Prefill(pairs) => q35.prefill_ragged_slots(gpu, pairs),
+                    BatchedSlotCall::Step(slots, toks, pos) => q35.step_decode_slots(gpu, slots, toks, pos),
+                });
+                continue;
+            }
         }
 
         // Multi-slot continuous batching path for `InklingCuda` (`--slots 2..64`, greedy & stochastic sampling)!

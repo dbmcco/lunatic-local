@@ -8907,6 +8907,14 @@ extern "C" __global__ __launch_bounds__(256, 4) void gl_df2_transitions(const __
     const int32_t* top_ids = ((const int32_t*)a.p5) + (block_w > 0 ? ((int64_t)bi * steps * top_k) : 0);
     int64_t trans_stride = 16 + (int64_t)max(0, steps - 1) * 256;
     float* trans_out = ((float*)a.p8) + (block_w > 0 ? ((int64_t)bi * trans_stride) : 0);
+    float beta = 1.0f;
+    if (block_w == 0) {
+        if (frame[7] == 0x54524545u) {
+            beta = (step == 0) ? __uint_as_float(frame[4]) : __uint_as_float(frame[5]);
+        }
+    } else if (a.i4 != 0) {
+        beta = (step == 0) ? a.f0 : a.f1;
+    }
 
     int32_t pred_tok = (step == 0)
         ? (int32_t)((block_w > 0) ? frame[bi] : frame[1])
@@ -8940,7 +8948,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void gl_df2_transitions(const __
             }
             dot = lf_warp_sum(dot);
             if (lane == 0) {
-                trans_out[out_base + k] = dot;
+                trans_out[out_base + k] = dot * beta;
             }
         }
     }
@@ -9072,6 +9080,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void gl_df2_selector_tree(const 
     bool mode64 = (tree_nodes > 32u);
     const uint32_t* frame = (const uint32_t*)a.p0;
     float inv_temp = (frame[3] != 0u) ? __uint_as_float(frame[3]) : a.f0;
+    float log_gamma = (frame[7] == 0x54524545u) ? __uint_as_float(frame[6]) : a.f1;
     const float* top_v = (const float*)a.p4;
     const int32_t* top_i = (const int32_t*)a.p5;
     uint32_t* out_toks = (uint32_t*)a.p6;
@@ -9125,7 +9134,7 @@ extern "C" __global__ __launch_bounds__(256, 1) void gl_df2_selector_tree(const 
                 for (uint32_t k = 0; k < K; ++k) {
                     mass += __expf((s_scores[k] - bs) * inv_temp);
                 }
-                s_cutoff = path_score[node] - __logf(mass);
+                s_cutoff = path_score[node] - __logf(mass) + log_gamma;
             }
             __syncthreads();
 
@@ -9254,6 +9263,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_df2_selector_tree_batche
     uint32_t K = (uint32_t)a.i2;
     uint32_t tree_nodes = (uint32_t)max(2, min(32, a.i3));
     float inv_temp = a.f0;
+    float log_gamma = a.f1;
 
     int64_t trans_stride = 16 + (int64_t)max(0, (int)steps - 1) * 256;
     uint32_t anc = ((const uint32_t*)a.p0)[bi];
@@ -9296,7 +9306,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_df2_selector_tree_batche
                 for (uint32_t k = 0; k < K; ++k) {
                     mass += __expf((s_scores[k] - bs) * inv_temp);
                 }
-                s_cutoff = path_score[node] - __logf(mass);
+                s_cutoff = path_score[node] - __logf(mass) + log_gamma;
             }
             __syncthreads();
 
@@ -9377,6 +9387,48 @@ extern "C" __global__ __launch_bounds__(256, 2) void gl_df2_selector_tree_batche
     lf_pdl_launch();
 }
 
+// D7e. Zero-Sync Logical-Depth RNG Seed Mapper for Sampled (`T > 0`) Tree Verification:
+// - Single-slot (`i1 == 0`, `grid = [1, 1, 1], block = [64, 1, 1]`): reads `d_frame` (`p0`: `frame[2] == 1` u32 masks
+//   at `frame[3 + j]` or `frame[2] == 2` u64 masks at `((uint64_t*)(frame + 4))[j]`), computes `depth = popc(mask) - 1`,
+//   and writes `out_seeds[j] = depth_seeds[min(depth, 15)]` for `j < i0`.
+// - Multi-slot (`i1 > 0`, `grid = [B, 1, 1], block = [32, 1, 1]`): reads `d_row_tree_masks[bi * verify_w + wi]` (`p0`),
+//   computes `depth = popc(mask) - 1`, and writes `out_seeds[bi * verify_w + wi] = depth_seeds[bi * 16 + min(depth, 15)]`.
+extern "C" __global__ __launch_bounds__(64, 1) void gl_fill_tree_sample_seeds(const __grid_constant__ GlimmerDf2Args a) {
+    lf_pdl_wait();
+    const uint64_t* depth_seeds = (const uint64_t*)a.p1;
+    uint64_t* out_seeds = (uint64_t*)a.p2;
+    if (a.i1 <= 0) {
+        int j = (int)threadIdx.x;
+        if (j < a.i0) {
+            const uint32_t* frame = (const uint32_t*)a.p0;
+            uint32_t mode = frame[2];
+            uint32_t d = 0u;
+            if (mode == 2u) {
+                uint64_t mask = ((const uint64_t*)(frame + 4))[j];
+                d = (mask != 0ULL) ? (uint32_t)(__popcll(mask) - 1) : 0u;
+            } else if (mode == 1u) {
+                uint32_t mask = frame[3 + j];
+                d = (mask != 0u) ? (uint32_t)(__popc(mask) - 1) : 0u;
+            } else {
+                d = (uint32_t)j;
+            }
+            if (d > 15u) d = 15u;
+            out_seeds[j] = depth_seeds[d];
+        }
+    } else {
+        int bi = (int)blockIdx.x;
+        int wi = (int)threadIdx.x;
+        if (bi < a.i0 && wi < a.i1) {
+            int row = bi * a.i1 + wi;
+            uint32_t mask = ((const uint32_t*)a.p0)[row];
+            uint32_t d = (mask != 0u) ? (uint32_t)(__popc(mask) - 1) : (uint32_t)wi;
+            if (d > 15u) d = 15u;
+            out_seeds[row] = depth_seeds[(int64_t)bi * 16 + d];
+        }
+    }
+    lf_pdl_launch();
+}
+
 // D8f. Race-Free Multi-Slot Paged FP16 Tree KV Path Compaction (`grid = [n_layer * n_kv, n_compact_slots, 1], block = [512, 1, 1]`):
 // Compacts accepted root-to-leaf tree path `src = path[r]` -> `r` (`r in 0..count`, `count <= 16`) across both
 // per-slot `FP16` SWA-2048 rings (`p0`) and `256`-token paged `FP16` Global KV (`p1`, via `page_table` `p2`,
@@ -9405,6 +9457,46 @@ extern "C" __global__ __launch_bounds__(512, 1) void gl_commit_path_paged_batche
     const GlimmerPagedTreeCompactRec rec = ((const GlimmerPagedTreeCompactRec*)a.p3)[ci];
     uint32_t count = (uint32_t)max(0, min(16, rec.count));
     uint32_t src = (uint32_t)(((rec.packed_lo >> (4u * r)) & 15ULL) | (((rec.packed_hi >> (4u * r)) & 15ULL) << 4));
+
+    bool glob_q8 = (a.f0 > 0.5f);
+    if (layer >= n_swa_layers && glob_q8) {
+        int glob_slot = layer - n_swa_layers;
+        int64_t q8_stride = 2LL * n_kv * 34;
+        const uint32_t* k_in = nullptr;
+        const uint32_t* v_in = nullptr;
+        uint32_t* k_out = nullptr;
+        uint32_t* v_out = nullptr;
+        if (r < count && lane < 17u) {
+            uint32_t in_pos = (uint32_t)rec.p0 + src;
+            uint32_t out_pos = (uint32_t)rec.p0 + r;
+            uint32_t* glob_pool = (uint32_t*)a.p1;
+            const int32_t* pt = (const int32_t*)a.p2 + (int64_t)rec.slot_id * a.i5;
+            int in_page = pt[in_pos >> 8];
+            int out_page = pt[out_pos >> 8];
+            if (in_page >= 0 && out_page >= 0) {
+                k_in = glob_pool
+                    + (((int64_t)in_page * n_glob_layers + glob_slot) * 256 + (in_pos & 255u)) * q8_stride
+                    + (int64_t)kh * 34;
+                v_in = k_in + (int64_t)n_kv * 34;
+                k_out = glob_pool
+                    + (((int64_t)out_page * n_glob_layers + glob_slot) * 256 + (out_pos & 255u)) * q8_stride
+                    + (int64_t)kh * 34;
+                v_out = k_out + (int64_t)n_kv * 34;
+            }
+        }
+        uint2 vk = make_uint2(0u, 0u);
+        uint2 vv = make_uint2(0u, 0u);
+        if (k_in) {
+            vk = ((const uint2*)k_in)[lane];
+            vv = ((const uint2*)v_in)[lane];
+        }
+        __syncthreads();
+        if (k_out && src != r) {
+            ((uint2*)k_out)[lane] = vk;
+            ((uint2*)v_out)[lane] = vv;
+        }
+        return;
+    }
 
     uint32_t* in_u32 = nullptr;
     uint32_t* out_u32 = nullptr;

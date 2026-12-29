@@ -9,9 +9,10 @@ use crate::qwen4_config::{DFlash2Config, Qwen4HfConfig};
 use crate::qwen4_dflash2::Qwen4DFlash2;
 use crate::qwen4_weights::{Qwen4LayerWeights, Qwen4MixerWeights, Qwen4Weights};
 use crate::runner::{align256, env_flag, CudaOpts, CudaSampleCfg, CudaSpecStats};
+use crate::kv_snapshot::{self, Reader, Writer};
 use crate::runtime::{
-    host_kv_budget_bytes_net, Context, Device, DeviceBuffer, Event, Graph, GraphExec,
-    HostKvMode, HostMappedBuffer, Kernels, KvBuf, LaunchConfig, Sm, Stream,
+    copy_uva_async, host_kv_budget_bytes_net, Context, Device, DeviceBuffer, Event, Graph, GraphExec, HostKvMode,
+    HostMappedBuffer, Kernels, KvBuf, LaunchConfig, Sm, Stream,
 };
 use crate::tp::{Tp2Comm, TpRankEndpoints, TP2_DEFAULT_SYNCS_PER_STEP};
 use crate::weights::DevExperts;
@@ -20,7 +21,7 @@ use crate::host::{
     hc_down_splits, hc_split_limit, propose_periodic_history, verification_rows, verify_span,
     PromptCacheKeys, MAX_BATCH_SLOTS, MAX_BATCH_VERIFY_W, MAX_VERIFY_W,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const SAMPLE_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -641,6 +642,8 @@ pub struct Qwen4Cuda {
     prefill_stage_k: Option<DeviceBuffer>,
     prefill_stage_v: Option<DeviceBuffer>,
     prefill_stage_sc: Option<DeviceBuffer>,
+    /// `serve --kv-snapshot <file>`: dump slot 0 at shutdown, reload it at startup.
+    kv_snapshot: Option<(PathBuf, [u64; 3])>,
 }
 
 impl Qwen4Cuda {
@@ -1410,12 +1413,236 @@ impl Qwen4Cuda {
             prefill_stage_k,
             prefill_stage_v,
             prefill_stage_sc,
+            kv_snapshot: kv_snapshot::env_path(dir),
         })
     }
 
     pub fn device_name(&self) -> &str { &self.device_name }
     pub fn sm(&self) -> Sm { self.sm }
     pub fn has_draft(&self) -> bool { self.dflash2.is_some() || self.has_peer_df2 }
+
+    /// Length of the prefix `begin_prompt` would restore for `ids` (0 when none), without
+    /// touching the cache (`lookup` itself drops keys the prompt does not match).
+    pub fn reusable_prefix_len(&self, ids: &[u32]) -> usize {
+        let k = &self.prefix.keys;
+        if k.scoring || k.draft != self.has_draft() || !ids.starts_with(&k.boundary) {
+            return 0;
+        }
+        let end_exact = !k.end.is_empty() && ids == k.end.as_slice();
+        if end_exact { k.end.len() } else { k.boundary.len() }
+    }
+
+    fn kv_snapshot_header(&self, ident: [u64; 3]) -> kv_snapshot::Header {
+        kv_snapshot::Header {
+            engine: kv_snapshot::Engine::Hf,
+            ident,
+            ctx_cap: self.slot_ctx_cap,
+            kv_q8: self.opts.kv_fp8,
+            n_layers: self.slots[0].qsa.len(),
+            kv_tok_bytes: self.cfg.qsa_kv_dim() * if self.opts.kv_fp8 { 1 } else { 2 },
+            mtp: self.has_draft(),
+        }
+    }
+
+    /// Pinned staging for snapshot copies, sized to the largest region of one save or restore.
+    fn kv_snapshot_stage(&self, bytes: usize) -> Result<HostMappedBuffer> {
+        HostMappedBuffer::alloc_zeroed(&self.ctx, bytes.max(16))
+    }
+
+    /// Copy `bytes` from any device or UVA-mapped host address into the pinned stage.
+    /// `cuMemcpyAsync` accepts every pointer kind (`KvBuf` may be VRAM or host RAM under `--host-kv`).
+    fn read_device<'a>(&self, stage: &'a HostMappedBuffer, src: u64, bytes: usize) -> Result<&'a [u8]> {
+        ensure!(bytes <= stage.len(), "stage {} < {bytes}", stage.len());
+        copy_uva_async(stage.ptr(), src, bytes.max(1), &self.stream)?;
+        self.stream.synchronize()?;
+        Ok(&stage.host_slice()[..bytes])
+    }
+
+    /// Copy `src` from the pinned stage into any device or UVA-mapped host address.
+    fn write_device(&self, stage: &mut HostMappedBuffer, dst: u64, src: &[u8]) -> Result<()> {
+        ensure!(src.len() <= stage.len(), "stage {} < {}", stage.len(), src.len());
+        stage.host_slice_mut()[..src.len()].copy_from_slice(src);
+        // The stage is reused by the next region, so the DMA must finish before it is overwritten.
+        copy_uva_async(dst, stage.ptr(), src.len(), &self.stream)?;
+        self.stream.synchronize()
+    }
+
+    /// Bytes one prompt checkpoint occupies for this engine (same sizing as `save_prompt`).
+    fn checkpoint_capacity(&self) -> usize {
+        let hidden = self.scratch.mixed_bf16.ptr();
+        let regions = self.checkpoint_regions(hidden, self.prefix.keys.draft);
+        if self.has_draft() && !self.prefix.keys.draft {
+            self.checkpoint_regions(hidden, true).iter().map(|r| r.1).sum()
+        } else {
+            regions.iter().map(|r| r.1).sum()
+        }
+    }
+
+    /// The longest prompt checkpoint (its ids name the KV rows `[0..len)` of slot 0).
+    fn kv_snapshot_prompt(&self) -> Option<(&[u32], &PromptCheckpoint)> {
+        let b = (!self.prefix.keys.boundary.is_empty()).then_some((&self.prefix.keys.boundary[..], &self.prefix.boundary));
+        let e = (!self.prefix.keys.end.is_empty()).then_some((&self.prefix.keys.end[..], &self.prefix.end));
+        [b, e]
+            .into_iter()
+            .flatten()
+            .filter(|(_, c)| c.state.is_some())
+            .max_by_key(|(ids, _)| ids.len())
+    }
+
+    /// Dump slot 0's KV rows `[0..len)` for the longest saved prompt plus the two prompt checkpoints.
+    pub fn save_kv_snapshot(&mut self) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else { return Ok(false) };
+        let t0 = std::time::Instant::now();
+        let Some((ids, _)) = self.kv_snapshot_prompt() else {
+            eprintln!("Qwen4(HF): kv snapshot skipped: no prompt is cached");
+            return Ok(false);
+        };
+        let len = ids.len();
+        if len < 16 {
+            eprintln!("Qwen4(HF): kv snapshot skipped: no conversation is populated");
+            return Ok(false);
+        }
+        self.ctx.bind()?;
+        let header = self.kv_snapshot_header(ident);
+        let cfg = &self.cfg;
+        let kv_row = header.kv_tok_bytes;
+        let sc_row = if self.opts.kv_fp8 { 2 * cfg.num_key_value_heads * 2 } else { 0 };
+        let idx_hd = cfg.indexer_head_dim;
+        let blocks = len.div_ceil(cfg.indexer_compress_ratio as usize);
+        let stage = self.kv_snapshot_stage(
+            self.checkpoint_capacity().max(len * kv_row).max(len * sc_row).max(blocks * idx_hd),
+        )?;
+        let mut w = Writer::new(&header);
+        w.usize(len);
+        // `lookup` drops keys saved under other flags, so the flags travel with them.
+        w.bool(self.prefix.keys.scoring);
+        w.bool(self.prefix.keys.draft);
+        w.tokens(ids);
+        let slot = &self.slots[0];
+        for q in &slot.qsa {
+            w.bytes(self.read_device(&stage, q.k_cache.ptr(), len * kv_row)?);
+            w.bytes(self.read_device(&stage, q.v_cache.ptr(), len * kv_row)?);
+            if sc_row > 0 {
+                w.bytes(self.read_device(&stage, q.kv_scales.ptr(), len * sc_row)?);
+            }
+            let max_pools = (q.idx_k_pool_and_sc.len() - 64) / (idx_hd + 2);
+            ensure!(blocks <= max_pools, "index pool needs {blocks} blocks, slot holds {max_pools}");
+            w.bytes(self.read_device(&stage, q.idx_k_pool_and_sc.ptr(), blocks * idx_hd)?);
+            let sc_off = max_pools * idx_hd;
+            w.bytes(self.read_device(&stage, q.idx_k_pool_and_sc.ptr() + sc_off as u64, blocks * 2)?);
+        }
+        for which in [true, false] {
+            let (ids, ck) = if which { (&self.prefix.keys.boundary[..], &self.prefix.boundary) } else { (&self.prefix.keys.end[..], &self.prefix.end) };
+            let state = ck.state.as_ref();
+            w.bool(state.is_some());
+            let Some(state) = state else { continue };
+            w.usize(ids.len());
+            w.tokens(ids);
+            for p in ck.previous {
+                w.u64(p.map_or(u64::MAX, |p| p as u64));
+            }
+            w.usize(state.len());
+            w.bytes(self.read_device(&stage, state.ptr(), state.len())?);
+        }
+        let bytes = w.finish();
+        kv_snapshot::write_atomic(&path, &bytes)?;
+        let (b_len, e_len) = (self.prefix.keys.boundary.len(), self.prefix.keys.end.len());
+        eprintln!(
+            "Qwen4(HF): saved kv snapshot {} ({len} tokens; checkpoints boundary@{b_len} end@{e_len}; {:.1} MiB) in {:.1} ms",
+            path.display(),
+            bytes.len() as f64 / (1u64 << 20) as f64,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(true)
+    }
+
+    /// Reload the dumped KV rows and prompt checkpoints into slot 0. A missing file is a cold
+    /// start; a mismatched or corrupt file resets the engine cold.
+    pub fn restore_kv_snapshot(&mut self) -> Result<bool> {
+        let Some((path, ident)) = self.kv_snapshot.clone() else { return Ok(false) };
+        let t0 = std::time::Instant::now();
+        let header = self.kv_snapshot_header(ident);
+        let bytes = match kv_snapshot::load(&path, &header) {
+            Ok(Some(b)) => b,
+            Ok(None) => return Ok(false),
+            Err(e) => {
+                eprintln!("Qwen4(HF): kv snapshot {} ignored: {e:#}", path.display());
+                return Ok(false);
+            }
+        };
+        let len = match self.apply_kv_snapshot(&bytes, header.kv_tok_bytes) {
+            Ok(len) => len,
+            Err(e) => {
+                eprintln!("Qwen4(HF): kv snapshot {} ignored: {e:#}", path.display());
+                self.reset()?;
+                return Ok(false);
+            }
+        };
+        eprintln!(
+            "Qwen4(HF): restored kv snapshot {} ({len} tokens, {:.1} MiB) in {:.1} ms",
+            path.display(),
+            bytes.len() as f64 / (1u64 << 20) as f64,
+            t0.elapsed().as_secs_f64() * 1e3
+        );
+        Ok(true)
+    }
+
+    fn apply_kv_snapshot(&mut self, bytes: &[u8], kv_row: usize) -> Result<usize> {
+        self.ctx.bind()?;
+        let mut r = Reader::new(bytes)?;
+        let len = r.usize()?;
+        ensure!(len >= 16 && len < self.slot_ctx_cap, "snapshot holds {len} tokens (slot ctx {})", self.slot_ctx_cap);
+        self.prefix.keys.scoring = r.bool()?;
+        self.prefix.keys.draft = r.bool()?;
+        ensure!(!self.prefix.keys.draft || self.has_draft(), "snapshot was written with a drafter; this run has none");
+        let ids = r.tokens(len)?;
+        let cfg = &self.cfg;
+        let sc_row = if self.opts.kv_fp8 { 2 * cfg.num_key_value_heads * 2 } else { 0 };
+        let idx_hd = cfg.indexer_head_dim;
+        let blocks = len.div_ceil(cfg.indexer_compress_ratio as usize);
+        let mut stage = self.kv_snapshot_stage(self.checkpoint_capacity().max(len * kv_row))?;
+        self.reset()?;
+        for q in &self.slots[0].qsa {
+            self.write_device(&mut stage, q.k_cache.ptr(), r.bytes(len * kv_row)?)?;
+            self.write_device(&mut stage, q.v_cache.ptr(), r.bytes(len * kv_row)?)?;
+            if sc_row > 0 {
+                self.write_device(&mut stage, q.kv_scales.ptr(), r.bytes(len * sc_row)?)?;
+            }
+            let max_pools = (q.idx_k_pool_and_sc.len() - 64) / (idx_hd + 2);
+            ensure!(blocks <= max_pools, "index pool needs {blocks} blocks, slot holds {max_pools}");
+            self.write_device(&mut stage, q.idx_k_pool_and_sc.ptr(), r.bytes(blocks * idx_hd)?)?;
+            self.write_device(&mut stage, q.idx_k_pool_and_sc.ptr() + (max_pools * idx_hd) as u64, r.bytes(blocks * 2)?)?;
+        }
+        self.stream.synchronize()?;
+        for which in [true, false] {
+            if !r.bool()? {
+                continue;
+            }
+            let n = r.usize()?;
+            ensure!(n <= len, "checkpoint holds {n} of {len} tokens");
+            let cids = r.tokens(n)?;
+            ensure!(ids[..n] == cids[..], "checkpoint tokens are not the saved conversation's prefix");
+            let previous = [r.u64()?, r.u64()?].map(|v| (v != u64::MAX).then_some(v as u32));
+            let n_state = r.usize()?;
+            ensure!(n_state == self.checkpoint_capacity(), "checkpoint state is {n_state} bytes, this engine needs {}", self.checkpoint_capacity());
+            let state = r.bytes(n_state)?.to_vec();
+            ensure!(state.len() <= stage.len(), "checkpoint state {} > stage {}", state.len(), stage.len());
+            let buf = DeviceBuffer::alloc(&self.ctx, state.len())?;
+            self.write_device(&mut stage, buf.ptr(), &state)?;
+            let (key_ids, ck) = if which { (&mut self.prefix.keys.boundary, &mut self.prefix.boundary) } else { (&mut self.prefix.keys.end, &mut self.prefix.end) };
+            key_ids.clear();
+            key_ids.extend_from_slice(&cids);
+            if let Some(old) = ck.state.take() {
+                self.vram_used -= old.len();
+            }
+            ck.previous = previous;
+            self.vram_used += state.len();
+            ck.state = Some(buf);
+        }
+        r.finish()?;
+        self.stream.synchronize()?;
+        Ok(len)
+    }
     pub fn kv_fp8(&self) -> bool { self.opts.kv_fp8 }
     pub fn host_kv_enabled(&self) -> bool { self.host_kv_enabled }
     pub fn host_kv_bytes(&self) -> usize { self.host_kv_bytes }

@@ -6710,3 +6710,393 @@ fn tiled_q4k_engine_refuses_nvfp4_targets() -> Result<()> {
     assert!(msg.contains("per-tensor `.scale`"), "unexpected error: {msg}");
     Ok(())
 }
+
+/// Verifies zero-sync depth-seeded `T > 0` sampled tree verification (Tree-16, Tree-32, Tree-64)
+/// and `LUNATIC_GLIMMER_TREE_{BETA0,BETA_DEEP,GAMMA}` calibration (including explicit `0.0` beta).
+#[test]
+fn glimmer_tree16_tree32_tree64_sampled_and_beta_parity() -> Result<()> {
+    if !has_cuda_gpu() {
+        eprintln!("skipping glimmer_tree16_tree32_tree64_sampled_and_beta_parity: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    if !sm.has_nvfp4_hw() {
+        eprintln!("skipping glimmer_tree16_tree32_tree64_sampled_and_beta_parity: requires sm_120+");
+        return Ok(());
+    }
+
+    let tmp = tempfile::tempdir()?;
+    let tgt_p = tmp.path().join("glimmer_tsamp.gguf");
+    let tgt_qsc_p = tmp.path().join("glimmer_tsamp.qsc");
+    let df_p = tmp.path().join("dflash_tsamp.gguf");
+    let df_qsc_p = tmp.path().join("dflash_tsamp.qsc");
+
+    let sample_cfg = CudaSampleCfg {
+        temp: 0.6,
+        top_k: 20,
+        top_p: 0.95,
+        min_p: 0.0,
+    };
+    let seed = 42_042u64;
+    let prompt: Vec<u32> = (0..36u32).map(|i| (i * 5 + 3) % 200).collect(); // len 36 > n_swa=32
+
+    // Baseline target to get exact 24-token seeded T=0.6 sequence
+    write_controlled_markov_pair(&tgt_p, &df_p, 256, &[], -15.0, &[], &[], [0.0; 4])?;
+    let g0 = Gguf::open(&tgt_p)?;
+    sidecar::build(&g0, &tgt_qsc_p, 4096)?;
+    let sc0 = Sidecar::open(&tgt_qsc_p)?;
+    let (plain_sampled, ref_follow) = {
+        unsafe { std::env::set_var("LUNATIC_SUFFIX", "0") };
+        let _g_suf = EnvVarGuard("LUNATIC_SUFFIX");
+        let mut plain = GlimmerCuda::open_default(&g0, &sc0, 256, 64, true, None, 0, Some(0))?;
+        let (ids, st) = plain.generate_stream(&prompt, 24, Some((&sample_cfg, seed)), &mut |_| true)?;
+        assert_eq!(st.drafted, 0);
+        let follow = plain.step_m1(*ids.last().unwrap(), plain.pos())?;
+        (ids, follow)
+    };
+    assert_eq!(plain_sampled.len(), 24);
+    drop(sc0);
+    drop(g0);
+
+    // Place `plain_sampled[1]` at physical node `>= 16` via 14 decoys + 1 sharp depth-2 decoy `d[0] -> d[1]`,
+    // and `plain_sampled[2]` as a sharp child of `plain_sampled[1]` (`+12.0` transition).
+    let used: HashSet<u32> = plain_sampled.iter().copied().collect();
+    let decoys: Vec<u32> = (20u32..240).filter(|t| !used.contains(t)).take(14).collect();
+    let (t0, t1, t2) = (plain_sampled[0], plain_sampled[1], plain_sampled[2]);
+    let mut unary: Vec<(u32, f32)> = decoys
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| (d, 4.40 - (i as f32) * 0.02))
+        .collect();
+    unary.push((t1, 4.00));
+    if t2 != t1 {
+        unary.push((t2, 3.90));
+    }
+    let mut preds = vec![
+        (decoys[0], [12.0, 0.0, 0.0, 0.0]),
+        (t1, [0.0, 12.0, 0.0, 0.0]),
+    ];
+    if t0 != t1 && t0 != decoys[0] {
+        preds.push((t0, [0.0, 0.0, 0.0, 0.0]));
+    }
+    let mut succs = vec![(decoys[1], [1.0, 0.0, 0.0, 0.0])];
+    if t2 == t1 {
+        succs.push((t1, [0.0, 1.0, 0.0, 0.0]));
+    } else {
+        succs.push((t2, [0.0, 1.0, 0.0, 0.0]));
+    }
+    write_controlled_markov_pair(&tgt_p, &df_p, 256, &unary, -2.0, &preds, &succs, [0.0; 4])?;
+    let g = Gguf::open(&tgt_p)?;
+    let dg = Gguf::open(&df_p)?;
+    sidecar::build(&g, &tgt_qsc_p, 4096)?;
+    sidecar::build(&dg, &df_qsc_p, 4096)?;
+    let sc = Sidecar::open(&tgt_qsc_p)?;
+    let dsc = Sidecar::open(&df_qsc_p)?;
+
+    // 1. Check explicit `BETA_DEEP=0.0` vs `1.0` actually alters the proposed tree (not silently 1.0!)
+    {
+        let ctx = Context::primary(&dev)?;
+        let stream = Stream::new(&ctx, 0)?;
+        let kernels = Kernels::load_auto(&ctx, sm)?;
+        let emb_bytes = g.tensor_bytes("token_embd.weight")?.to_vec();
+        let embed_w = MemBuffer::upload_host_mapped_or_device(&ctx, &emb_bytes)?;
+        let w_out = QscLinear::upload_full(&ctx, &sc, "output.weight", None, false)?;
+        let d_dummy_taps = cuda::runtime::DeviceBuffer::alloc(&ctx, 64 * 1024)?;
+        let d_dst_toks = cuda::runtime::DeviceBuffer::alloc(&ctx, 256)?;
+        let d_dst_frame = cuda::runtime::DeviceBuffer::alloc(&ctx, 256)?;
+        let mut df2 = GlimmerDFlash2Cuda::open(&dg, &dsc, &g, &ctx, &stream, &w_out, 32, d_dummy_taps.ptr(), None)?;
+        let mut blk_b1 = Vec::new();
+        let mut par_b1 = vec![0u32; 32];
+        let mut blk_b0 = Vec::new();
+        let mut par_b0 = vec![0u32; 32];
+        {
+            unsafe {
+                std::env::set_var("LUNATIC_GLIMMER_TREE_BETA0", "1.0");
+                std::env::set_var("LUNATIC_GLIMMER_TREE_BETA_DEEP", "1.0");
+                std::env::set_var("LUNATIC_GLIMMER_TREE_TEMP", "1.0");
+            }
+            let _g0 = EnvVarGuard("LUNATIC_GLIMMER_TREE_BETA0");
+            let _g1 = EnvVarGuard("LUNATIC_GLIMMER_TREE_BETA_DEEP");
+            let _g2 = EnvVarGuard("LUNATIC_GLIMMER_TREE_TEMP");
+            df2.enqueue_propose_tree_block(
+                &kernels, &stream, &embed_w, &w_out, t0, prompt.len(), 32,
+                d_dst_toks.ptr(), d_dst_frame.ptr(),
+            )?;
+            stream.synchronize()?;
+            df2.read_proposed_tree(32, &mut blk_b1, &mut par_b1)?;
+        }
+        {
+            unsafe {
+                std::env::set_var("LUNATIC_GLIMMER_TREE_BETA0", "1.0");
+                std::env::set_var("LUNATIC_GLIMMER_TREE_BETA_DEEP", "0.0");
+                std::env::set_var("LUNATIC_GLIMMER_TREE_TEMP", "1.0");
+            }
+            let _g0 = EnvVarGuard("LUNATIC_GLIMMER_TREE_BETA0");
+            let _g1 = EnvVarGuard("LUNATIC_GLIMMER_TREE_BETA_DEEP");
+            let _g2 = EnvVarGuard("LUNATIC_GLIMMER_TREE_TEMP");
+            df2.enqueue_propose_tree_block(
+                &kernels, &stream, &embed_w, &w_out, t0, prompt.len(), 32,
+                d_dst_toks.ptr(), d_dst_frame.ptr(),
+            )?;
+            stream.synchronize()?;
+            df2.read_proposed_tree(32, &mut blk_b0, &mut par_b0)?;
+        }
+        assert_ne!(
+            (&blk_b1, &par_b1),
+            (&blk_b0, &par_b0),
+            "BETA_DEEP=0.0 must alter the proposed tree vs BETA_DEEP=1.0"
+        );
+    }
+
+    // 2. Verify T=0.6 seeded exact 24/24 parity across TREE=0 (linear), 16, 32, 64, and calibrated beta/gamma;
+    //    and confirm TREE=32 catches `t1` (placed at physical node >= 16) + `t2` on round 1!
+    unsafe {
+        std::env::set_var("LUNATIC_SUFFIX", "0");
+        std::env::set_var("LUNATIC_GLIMMER_TREE_TEMP", "1.0");
+    }
+    let _g_suf = EnvVarGuard("LUNATIC_SUFFIX");
+    let _g_tt = EnvVarGuard("LUNATIC_GLIMMER_TREE_TEMP");
+
+    let mut acc_linear = 0usize;
+    let mut acc_tree16 = 0usize;
+    let mut acc_tree32 = 0usize;
+    for &(tree_env, b0, bd, gam) in &[
+        ("0", "1.0", "1.0", "1.0"),
+        ("16", "1.0", "1.0", "1.0"),
+        ("32", "1.0", "1.0", "1.0"),
+        ("64", "1.0", "1.0", "1.0"),
+        ("32", "0.5", "0.5", "0.9"),
+        ("32", "0.0", "0.0", "1.0"),
+    ] {
+        unsafe {
+            std::env::set_var("LUNATIC_GLIMMER_TREE", tree_env);
+            std::env::set_var("LUNATIC_GLIMMER_TREE_BETA0", b0);
+            std::env::set_var("LUNATIC_GLIMMER_TREE_BETA_DEEP", bd);
+            std::env::set_var("LUNATIC_GLIMMER_TREE_GAMMA", gam);
+        }
+        let _gt = EnvVarGuard("LUNATIC_GLIMMER_TREE");
+        let _gb0 = EnvVarGuard("LUNATIC_GLIMMER_TREE_BETA0");
+        let _gbd = EnvVarGuard("LUNATIC_GLIMMER_TREE_BETA_DEEP");
+        let _gg = EnvVarGuard("LUNATIC_GLIMMER_TREE_GAMMA");
+
+        let mut eng = GlimmerCuda::open_default(&g, &sc, 256, 64, true, Some((&dg, &dsc)), 15, Some(0))?;
+        let (got, st) = eng.generate_stream(&prompt, 24, Some((&sample_cfg, seed)), &mut |_| true)?;
+        let follow = eng.step_m1(*got.last().unwrap(), eng.pos())?;
+        assert_eq!(
+            got, plain_sampled,
+            "T=0.6 seeded 24/24 parity failed for TREE={tree_env} beta=({b0},{bd}) gamma={gam}"
+        );
+        assert_eq!(
+            follow, ref_follow,
+            "post-compaction step_m1 diverged for TREE={tree_env} beta=({b0},{bd}) gamma={gam}"
+        );
+        if tree_env == "0" {
+            acc_linear = st.accepted;
+        } else if tree_env == "16" {
+            acc_tree16 = st.accepted;
+        } else if tree_env == "32" && b0 == "1.0" {
+            acc_tree32 = st.accepted;
+        }
+    }
+    assert!(
+        acc_tree32 >= 2 && acc_tree32 > acc_linear && acc_tree32 > acc_tree16,
+        "sampled Tree-32 must accept >=2 tokens from slot >= 16 missed by linear/Tree-16: tree32={acc_tree32} tree16={acc_tree16} linear={acc_linear}"
+    );
+    Ok(())
+}
+
+/// Bit-exact CPU-oracle parity for `Q8_0` global KV (`34` u32s/head) tree compaction in both
+/// single-slot `gl_commit_path` (`f0 = 1.0`) and multi-slot `gl_commit_path_paged_batched`
+/// (`f0 = 1.0`, straddling a 256-token page boundary + SWA ring wrap). Runs on every `sm_86+` GPU.
+#[test]
+fn gl_commit_path_glob_q8_and_paged_match_cpu_oracle() -> Result<()> {
+    if !has_cuda_gpu() {
+        eprintln!("skipping gl_commit_path_glob_q8_and_paged_match_cpu_oracle: no CUDA GPU");
+        return Ok(());
+    }
+    let dev = Device::get(0)?;
+    let sm = Sm::from_cc(dev.compute_capability()?);
+    let ctx = Context::primary(&dev)?;
+    ctx.bind()?;
+    let stream = Stream::new(&ctx, 0)?;
+    let kernels = Kernels::load_auto(&ctx, sm)?;
+
+    let n_swa_l = 2usize;
+    let n_glob_l = 2usize;
+    let n_layer = n_swa_l + n_glob_l;
+    let nkv = 2usize;
+    let swa_ring_len = 64usize;
+    let ctx_cap = 128usize;
+    let swa_stride = 2 * nkv * 64; // u32s/tok
+    let glob_stride = 2 * nkv * 34; // Q8_0 u32s/tok
+    let tap_u4 = 64usize; // 64 uint4s = 256 u32s per tap row
+
+    // 1. Single-slot `gl_commit_path` with `f0 = 1.0` (`glob_q8`) + SWA wrap at pos = 58
+    let pos = 58usize;
+    let path = [0usize, 2, 5, 7, 11, 14];
+    let count = path.len();
+    let mut h_swa: Vec<u32> = (0..(n_swa_l * swa_ring_len * swa_stride) as u32)
+        .map(|i| i.wrapping_mul(2654435761).wrapping_add(17))
+        .collect();
+    let mut h_glob: Vec<u32> = (0..(n_glob_l * ctx_cap * glob_stride) as u32)
+        .map(|i| i.wrapping_mul(2246822519).wrapping_add(91))
+        .collect();
+    let mut h_taps: Vec<u32> = (0..(16 * tap_u4 * 4) as u32)
+        .map(|i| i.wrapping_mul(3266489917).wrapping_add(3))
+        .collect();
+    let mut exp_swa = h_swa.clone();
+    let mut exp_glob = h_glob.clone();
+    let mut exp_taps = h_taps.clone();
+    for l in 0..n_swa_l {
+        let base = l * swa_ring_len * swa_stride;
+        let snap = exp_swa[base..base + swa_ring_len * swa_stride].to_vec();
+        for (r, &src) in path.iter().enumerate() {
+            let in_r = (pos + src) % swa_ring_len;
+            let out_r = (pos + r) % swa_ring_len;
+            exp_swa[base + out_r * swa_stride..base + (out_r + 1) * swa_stride]
+                .copy_from_slice(&snap[in_r * swa_stride..(in_r + 1) * swa_stride]);
+        }
+    }
+    for l in 0..n_glob_l {
+        let base = l * ctx_cap * glob_stride;
+        let snap = exp_glob[base..base + ctx_cap * glob_stride].to_vec();
+        for (r, &src) in path.iter().enumerate() {
+            let in_r = pos + src;
+            let out_r = pos + r;
+            exp_glob[base + out_r * glob_stride..base + (out_r + 1) * glob_stride]
+                .copy_from_slice(&snap[in_r * glob_stride..(in_r + 1) * glob_stride]);
+        }
+    }
+    {
+        let snap = exp_taps.clone();
+        let row_u32 = tap_u4 * 4;
+        for (r, &src) in path.iter().enumerate() {
+            exp_taps[r * row_u32..(r + 1) * row_u32]
+                .copy_from_slice(&snap[src * row_u32..(src + 1) * row_u32]);
+        }
+    }
+
+    let d_swa = cuda::runtime::DeviceBuffer::alloc(&ctx, h_swa.len() * 4)?;
+    let d_glob = cuda::runtime::DeviceBuffer::alloc(&ctx, h_glob.len() * 4)?;
+    let d_taps = cuda::runtime::DeviceBuffer::alloc(&ctx, h_taps.len() * 4)?;
+    d_swa.write(0, bytemuck::cast_slice(&h_swa))?;
+    d_glob.write(0, bytemuck::cast_slice(&h_glob))?;
+    d_taps.write(0, bytemuck::cast_slice(&h_taps))?;
+    let mut packed_lo = 0u64;
+    for (r, &src) in path.iter().enumerate() {
+        packed_lo |= ((src as u64) & 15) << (4 * r);
+    }
+    let mut args = cuda::params::AsrOpArgs {
+        b0: d_swa.ptr(),
+        b1: d_glob.ptr(),
+        b2: d_taps.ptr(),
+        b3: packed_lo,
+        b4: nkv as u64,
+        b5: tap_u4 as u64,
+        b6: 0,
+        a0: pos as u32,
+        a1: count as u32,
+        a2: n_swa_l as u32,
+        a3: n_layer as u32,
+        a4: swa_ring_len as u32,
+        a5: ctx_cap as u32,
+        f0: 1.0,
+        ..Default::default()
+    };
+    let grid = (n_layer * nkv + tap_u4.div_ceil(32)) as u32;
+    unsafe {
+        kernels.launch("gl_commit_path", &cuda::runtime::LaunchConfig::new([grid, 1, 1], [512, 1, 1], &stream), &mut args)?;
+    }
+    stream.synchronize()?;
+    d_swa.read(0, bytemuck::cast_slice_mut(&mut h_swa))?;
+    d_glob.read(0, bytemuck::cast_slice_mut(&mut h_glob))?;
+    d_taps.read(0, bytemuck::cast_slice_mut(&mut h_taps))?;
+    assert_eq!(h_swa, exp_swa, "single-slot SWA compaction mismatch");
+    assert_eq!(h_glob, exp_glob, "single-slot Q8_0 global KV compaction mismatch");
+    assert_eq!(h_taps, exp_taps, "single-slot taps compaction mismatch");
+
+    // 2. Multi-slot `gl_commit_path_paged_batched` with `f0 = 1.0` (`glob_q8`), crossing 256-tok page boundary!
+    let n_slots = 2usize;
+    let n_pages = 4usize;
+    let max_pages = 2usize;
+    let p_pos = 250usize; // path[0..6] spans 250..264 -> pages 0 and 1!
+    let slot_id = 1usize;
+    let page_table: [i32; 4] = [0, 1, 3, 2]; // slot 1 -> logical page 0 is phys 3, logical page 1 is phys 2
+    let mut hp_swa: Vec<u32> = (0..(n_slots * n_swa_l * swa_ring_len * swa_stride) as u32)
+        .map(|i| i.wrapping_mul(1664525).wrapping_add(1013904223))
+        .collect();
+    let mut hp_glob: Vec<u32> = (0..(n_pages * n_glob_l * 256 * glob_stride) as u32)
+        .map(|i| i.wrapping_mul(1103515245).wrapping_add(12345))
+        .collect();
+    let mut exp_p_swa = hp_swa.clone();
+    let mut exp_p_glob = hp_glob.clone();
+    for l in 0..n_swa_l {
+        let base = (slot_id * n_swa_l + l) * swa_ring_len * swa_stride;
+        let snap = exp_p_swa[base..base + swa_ring_len * swa_stride].to_vec();
+        for (r, &src) in path.iter().enumerate() {
+            let in_r = (p_pos + src) % swa_ring_len;
+            let out_r = (p_pos + r) % swa_ring_len;
+            exp_p_swa[base + out_r * swa_stride..base + (out_r + 1) * swa_stride]
+                .copy_from_slice(&snap[in_r * swa_stride..(in_r + 1) * swa_stride]);
+        }
+    }
+    {
+        let snap = exp_p_glob.clone();
+        for l in 0..n_glob_l {
+            for (r, &src) in path.iter().enumerate() {
+                let in_p = p_pos + src;
+                let out_p = p_pos + r;
+                let in_pg = page_table[slot_id * max_pages + (in_p >> 8)] as usize;
+                let out_pg = page_table[slot_id * max_pages + (out_p >> 8)] as usize;
+                let in_off = ((in_pg * n_glob_l + l) * 256 + (in_p & 255)) * glob_stride;
+                let out_off = ((out_pg * n_glob_l + l) * 256 + (out_p & 255)) * glob_stride;
+                exp_p_glob[out_off..out_off + glob_stride]
+                    .copy_from_slice(&snap[in_off..in_off + glob_stride]);
+            }
+        }
+    }
+    let d_pswa = cuda::runtime::DeviceBuffer::alloc(&ctx, hp_swa.len() * 4)?;
+    let d_pglob = cuda::runtime::DeviceBuffer::alloc(&ctx, hp_glob.len() * 4)?;
+    let d_pt = cuda::runtime::DeviceBuffer::alloc(&ctx, page_table.len() * 4)?;
+    let rec = cuda::params::GlimmerPagedTreeCompactRec {
+        slot_id: slot_id as i32,
+        p0: p_pos as i32,
+        count: count as i32,
+        _pad: 0,
+        packed_lo,
+        packed_hi: 0,
+    };
+    let d_recs = cuda::runtime::DeviceBuffer::alloc(&ctx, std::mem::size_of::<cuda::params::GlimmerPagedTreeCompactRec>())?;
+    d_pswa.write(0, bytemuck::cast_slice(&hp_swa))?;
+    d_pglob.write(0, bytemuck::cast_slice(&hp_glob))?;
+    d_pt.write(0, bytemuck::cast_slice(&page_table))?;
+    d_recs.write(0, bytemuck::bytes_of(&rec))?;
+    let mut ca = cuda::params::GlimmerDf2Args {
+        p0: d_pswa.ptr(),
+        p1: d_pglob.ptr(),
+        p2: d_pt.ptr(),
+        p3: d_recs.ptr(),
+        i0: 1,
+        i1: n_swa_l as i32,
+        i2: n_glob_l as i32,
+        i3: nkv as i32,
+        i4: swa_ring_len as i32,
+        i5: max_pages as i32,
+        f0: 1.0,
+        ..Default::default()
+    };
+    unsafe {
+        kernels.launch(
+            "gl_commit_path_paged_batched",
+            &cuda::runtime::LaunchConfig::new([(n_layer * nkv) as u32, 1, 1], [512, 1, 1], &stream),
+            &mut ca,
+        )?;
+    }
+    stream.synchronize()?;
+    d_pswa.read(0, bytemuck::cast_slice_mut(&mut hp_swa))?;
+    d_pglob.read(0, bytemuck::cast_slice_mut(&mut hp_glob))?;
+    assert_eq!(hp_swa, exp_p_swa, "paged SWA compaction mismatch");
+    assert_eq!(hp_glob, exp_p_glob, "paged Q8_0 global KV compaction across page boundary mismatch");
+    Ok(())
+}
