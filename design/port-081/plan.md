@@ -62,3 +62,14 @@ Four new failures, all upstream's own tests in files byte-identical to v0.8.1
 - build a release artifact from `port/v081`, test on a side port, then swap prod and update
   `serve_default.sh` (prod/v081 tag + LUNATIC_BIN path).
 - the lane's supervisor/plist fix from this morning is separate and live.
+
+## Artifact and cutover (08:44 ET)
+
+- `cargo build --release --locked --features metal --bin lunatic-local` in the worktree: 44.45 s.
+  sha256 b3bca55b32785934d81c56fe8ccfc11447bd3cab432bbf76aca1eeec5f7a534f; `lunatic-local 0.8.1`.
+- Installed at `lunatic/target/prod-b3bca55b/release/lunatic-local` (mode 700).
+- Live on 8099 via `serve_default.sh prod`: READY after 9 s, pid 53448, chat ok, four companion
+  openings re-warmed, vision answer correct on a synthetic PNG, serving line
+  "ctx 262144, metal4 (mtp+burst+f16gdn), vision=mmproj". Rollback: `serve_default.sh v080` (prod-c7a2a0ca).
+- No side-port run: the live model held 26.4 GB of the 96 GB machine (91 GB used), so a second
+  model was not safe; gated on the test run plus live checks.
